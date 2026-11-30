@@ -273,6 +273,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
 
 
 def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
+    if args.review_for and not args.resolve_seat:
+        raise ValueError("--review-for requires --resolve-seat")
     repo_root = resolve_repo_root(args.repo)
     if args.set_kv:
         u_path = user_config_path()
@@ -281,13 +283,17 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
             if "=" not in str(item):
                 raise ValueError(f"--set requires KEY=VALUE, got {item!r}")
             k_raw, v_raw = str(item).split("=", 1)
-            keys = [p.strip() for p in k_raw.split(".") if p.strip()]
-            if not keys:
+            keys = [p.strip() for p in k_raw.split(".")]
+            if not keys or any(not p for p in keys):
                 raise ValueError(f"Invalid --set key: {k_raw!r}")
+            if v_raw.strip().lower() in ("nan", "inf", "-inf", "+inf", "infinity", "-infinity", "+infinity"):
+                raise ValueError(f"Non-finite --set value: {v_raw!r}")
             try:
                 val: Any = json.loads(v_raw)
             except ValueError:
                 val = v_raw
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"Non-finite --set value: {v_raw!r}")
             cur: Any = cfg
             for k in keys[:-1]:
                 if not isinstance(cur.get(k), dict):
@@ -310,6 +316,8 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
     if args.show:
         _emit(load_config(repo_root), as_json, lambda c: print(json.dumps(c, indent=2, sort_keys=True), flush=True))
         return 0
+    if args.non_interactive and (u_path := user_config_path()).exists():
+        validate_config(_deep_merge(default_config(), _read_layer(u_path)))
     in_s = io.StringIO("") if args.non_interactive else sys.stdin
     out_s = io.StringIO() if as_json else sys.stdout
     cfg = run_interactive_setup(in_s, out_s)
@@ -415,14 +423,17 @@ def _dispatch(args: argparse.Namespace) -> int:
             validate_ident(args.name, "worker")
             if not isinstance(args.brief, str) or not args.brief.strip():
                 raise ValueError("Worker brief must be non-empty")
+            if args.review_for is not None and args.runner is not None:
+                raise ValueError("--review-for and --runner are mutually exclusive")
             existing = store.get_worker(args.name)
             if existing is not None and existing["state"] != "killed":
                 raise ValueError(f"Worker {args.name!r} already exists in state {existing['state']!r}")
             meta, cfg = store.get_meta(), load_config(repo_root)
-            role_spec = (cfg.get("roles") or {}).get(args.role) or {} if args.role else {}
+            eff_role = args.role or ("reviewer" if args.review_for is not None else None)
+            role_spec = (cfg.get("roles") or {}).get(eff_role) or {} if eff_role else {}
             if args.review_for is not None:
-                seat = resolve_review_seat(cfg, args.role or "reviewer", args.review_for)
-                resolved_runner = args.runner or seat.runner
+                seat = resolve_review_seat(cfg, eff_role or "reviewer", args.review_for)
+                resolved_runner = seat.runner
                 resolved_model = _validate_cli_arg(args.model, "model") if args.model is not None else seat.model
             else:
                 resolved_runner = args.runner or str(role_spec.get("runner") or meta["default_runner"])
@@ -443,7 +454,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 model=resolved_model, workspace_path=str(repo_root), permission_mode=perm_mode, session_id="",
                 fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0,
                 timeout_sec=t_sec, allow_write=allow_w, allow_subagents=bool(args.allow_subagents), swarm_dir=str(swarm_dir)))
-            wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or sw_cfg.get("worktree_root") or "") or None)
+            wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or "") or None)
             wt_path, branch, b_owned = wm.create_v2(
                 repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id,
                 branch=args.branch, detach=bool(args.detach), worktree_root=wt_root)

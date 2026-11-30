@@ -976,11 +976,12 @@ class TestCli(unittest.TestCase):
         self.assertEqual(shown["review_policy"], "cross-vendor-if-available")
         self.assertFalse(shown["runners"]["codex"]["enabled"])
 
-        # Invalid --set syntax or invalid config value exits 1
-        code, _, err = self._run_cli(["config", "--set", "missing_equals"])
-        self.assertEqual(code, 1)
-        code, _, err = self._run_cli(["config", "--set", "review_policy=invalid_policy"])
-        self.assertEqual(code, 1)
+        # Invalid --set syntax, empty segment, non-finite float, or invalid config value exits 1 (M5)
+        for bad_set in ("missing_equals", "roles..builder.model=sonnet", "roles.builder.timeout_sec=NaN",
+                        "roles.builder.timeout_sec=Infinity", "roles.builder.timeout_sec=1e999", "review_policy=invalid_policy"):
+            code, _, _ = self._run_cli(["config", "--set", bad_set])
+            self.assertEqual(code, 1, f"Expected exit 1 for --set {bad_set}")
+        self.assertEqual(self._run_cli(["config", "--review-for", "claude"])[0], 1)
 
         # 4. --resolve-seat falls back to same-family when codex is disabled, and fails under strict-cross-vendor (EDGE-1)
         code, out, err = self._run_cli(
@@ -996,6 +997,12 @@ class TestCli(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("swarmctl config", err)
+
+        # 5. M2: --non-interactive fails closed on malformed existing user config instead of wiping it
+        cfg_file.write_text("{corrupt json", encoding="utf-8")
+        code, _, err = self._run_cli(["config", "--non-interactive"])
+        self.assertEqual(code, 1)
+        self.assertEqual(cfg_file.read_text(encoding="utf-8"), "{corrupt json")
 
     def test_inspect_resume_init_worktree_hygiene_and_no_900(self) -> None:
         # EDGE-9: zero hardcoded 900.0 in cli.py
@@ -1109,12 +1116,20 @@ class TestCli(unittest.TestCase):
         wovr = json.loads(out)
         self.assertEqual((wovr["timeout_sec"], wovr["stall_timeout_sec"]), (3600.0, 90.0))
 
-        # --review-for resolves seat via resolve_review_seat (and fails under strict-cross-vendor when no 2nd runner)
+        # M3 & M4: --review-for conflicts with --runner; --review-for without --role inherits roles.reviewer.timeout_sec
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wconflict", "--brief", "b", "--review-for", "claude", "--runner", "claude", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("mutually exclusive", err)
+
+        self._run_cli(["config", "--set", "roles.reviewer.timeout_sec=1500"])
         code, out, err = self._run_cli(
             ["--repo", str(self.repo), "add", "wrev", "--brief", "review", "--review-for", "claude", "--no-wake", "--json"]
         )
         self.assertEqual(code, 0, err)
-        self.assertEqual((json.loads(out)["runner"], json.loads(out)["model"]), ("claude", "sonnet"))
+        wrev = json.loads(out)
+        self.assertEqual((wrev["runner"], wrev["model"], wrev["timeout_sec"]), ("claude", "sonnet", 1500.0))
 
         self._run_cli(["config", "--set", "review_policy=strict-cross-vendor"])
         code, _, err = self._run_cli(
@@ -1147,20 +1162,34 @@ class TestCli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("already checked out", err)
 
-        # Rollback on DB failure with --branch slice/keep preserves user branch slice/keep
+        # Rollback on DB failure with --branch slice/keep removes worktree and preserves user branch slice/keep (L7)
         _git(self.repo, "branch", "slice/keep")
         code, _, _ = self._run_cli([
             "--repo", str(self.repo), "add", "wroll", "--brief", "rollback test",
             "--workspace", "share", "--branch", "slice/keep", "--fork", "nonexistent", "--no-wake",
         ])
         self.assertEqual(code, 1)
+        self.assertFalse((ext_root / "default" / "wroll").exists())
         self.assertEqual(_git(self.repo, "show-ref", "--verify", "refs/heads/slice/keep").returncode, 0)
 
-        # Killing worker on --branch slice/demo removes worktree but NEVER deletes slice/demo (EDGE-5)
-        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", w48, "--force", "--json"])
+        # Non-force kill of clean worker on --branch slice/demo removes worktree and NEVER deletes slice/demo (EDGE-5)
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", w48, "--json"])
         self.assertEqual(code, 0, err)
         self.assertFalse((ext_root / "default" / w48).exists())
         self.assertEqual(_git(self.repo, "show-ref", "--verify", "refs/heads/slice/demo").returncode, 0)
+
+        # H1: swarm initialized without worktree_root ignores post-init swarmctl.worktree_root config changes in add & kill
+        self._run_cli(["--repo", str(self.repo), "--swarm", "noext", "init"])
+        self._run_cli(["config", "--set", f"swarmctl.worktree_root={ext_root}"])
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "--swarm", "noext", "add", "wnoext", "--brief", "b",
+            "--workspace", "share", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(Path(json.loads(out)["workspace_path"]), self.repo / ".swarm" / "noext" / "worktrees" / "wnoext")
+        code, _, err = self._run_cli(["--repo", str(self.repo), "--swarm", "noext", "kill", "wnoext", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.repo / ".swarm" / "noext" / "worktrees" / "wnoext").exists())
 
         # 2. --detach worktree with unreferenced commit: non-force kill refuses in waiting state; --force rescues ref (EDGE-5)
         code, out, err = self._run_cli([
