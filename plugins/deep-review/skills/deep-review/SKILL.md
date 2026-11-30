@@ -55,12 +55,19 @@ Dispatch one fresh, read-only reviewer per requested axis:
 - **Claude Code:** Send a single message with one `Agent` call per requested axis, with
   `subagent_type` `deep-review:axis-reviewer` (it carries only the tools a review needs,
   starting at a fraction of a general-purpose agent's context; fall back to
-  general-purpose only if that agent type is unavailable).
+  general-purpose only if that agent type is unavailable). When `swarmctl` is available,
+  resolve reviewer seats via shared config (`~/.config/ai-plugins/config.json` or
+  `.ai-plugins.json`, configured with `swarmctl config --resolve-seat reviewer --review-for claude`)
+  and honor `review_policy` (`cross-vendor-if-available`, `same-family-ok`,
+  `strict-cross-vendor`) — never assume a second vendor or Codex subscription exists
+  when unconfigured.
 - **Other harnesses (Antigravity, Codex CLI, Gemini CLI, Cursor, OpenCode, etc.):**
   Spawn one fresh read-only subagent/worker per requested axis in parallel using your
   harness's native mechanism (e.g., Antigravity `swarm` or `invoke_subagent`, or
-  whatever subagent tool is available). For cross-vendor review, pin the reviewers to a
-  different model family than the author.
+  `swarmctl` honoring `~/.config/ai-plugins/config.json` and `review_policy`). For
+  cross-vendor review when configured, pin the reviewers to a different model family
+  than the author; on single-subscription setups, fall back cleanly to a fresh
+  same-family reviewer and record the model receipt.
 - **Single-agent harnesses (no subagent tool):** Run each requested axis sequentially as
   an isolated pass, reading only that axis's rubric module during its pass before
   aggregating in Step 4.
