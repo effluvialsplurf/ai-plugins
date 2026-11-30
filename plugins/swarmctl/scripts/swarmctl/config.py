@@ -10,8 +10,9 @@ import os
 import shutil
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, TextIO
 
 KNOWN_RUNNERS = ("claude", "codex", "gemini", "opencode", "custom")
 REVIEW_POLICIES = ("cross-vendor-if-available", "same-family-ok", "strict-cross-vendor")
@@ -149,3 +150,72 @@ def preflight_runner(
         raise PreflightError(runner, f"not authenticated (missing ~/{'/'.join(auth)})", f"log in to {runner}, or {CONFIG_HINT}")
     if clock() - start > PREFLIGHT_BUDGET_SEC:
         raise PreflightError(runner, f"preflight exceeded {PREFLIGHT_BUDGET_SEC}s")
+
+
+@dataclass(frozen=True)
+class ReviewSeat:
+    runner: str
+    model: str
+    same_family_fallback: bool
+
+
+def _model_for(cfg: Mapping[str, Any], role: str, runner: str) -> str:
+    spec = (cfg.get("roles") or {}).get(role) or {}
+    if spec.get("runner") == runner and spec.get("model"):
+        return str(spec["model"])
+    return str((cfg.get("runners", {}).get(runner) or {}).get("default_model") or "")
+
+
+def resolve_review_seat(
+    cfg: Mapping[str, Any], role: str, builder_runner: str, *,
+    which: Callable[[str], Optional[str]] = shutil.which, home: Optional[Any] = None,
+) -> ReviewSeat:
+    policy = cfg.get("review_policy")
+    if policy not in REVIEW_POLICIES:
+        raise ConfigError(f"review_policy must be one of {', '.join(REVIEW_POLICIES)}")
+    if policy == "same-family-ok":
+        spec = (cfg.get("roles") or {}).get(role) or {}
+        runner = spec.get("runner") or builder_runner
+        return ReviewSeat(runner, _model_for(cfg, role, runner), False)
+    for runner in KNOWN_RUNNERS:
+        if runner == builder_runner:
+            continue
+        try:
+            preflight_runner(runner, cfg, which=which, home=home)
+        except PreflightError:
+            continue
+        return ReviewSeat(runner, _model_for(cfg, role, runner), False)
+    if policy == "strict-cross-vendor":
+        raise RuntimeError(f"strict-cross-vendor: no enabled runner other than {builder_runner!r} passed preflight; {CONFIG_HINT}")
+    return ReviewSeat(builder_runner, _model_for(cfg, role, builder_runner), True)
+
+
+def _ask(stdin: TextIO, stdout: TextIO, prompt: str, default: str) -> str:
+    stdout.write(f"{prompt} [{default}]: ")
+    stdout.flush()
+    line = stdin.readline()
+    return line.strip() or default
+
+
+def run_interactive_setup(
+    stdin: TextIO, stdout: TextIO, *, which: Callable[[str], Optional[str]] = shutil.which,
+    home: Optional[Any] = None,
+) -> dict[str, Any]:
+    """Prompt for optional extra runners and review policy; writes the user config (EOF/blank -> defaults)."""
+    cfg = default_config()
+    stdout.write("swarmctl config: Claude is always enabled.\n")
+    for runner in KNOWN_RUNNERS[1:]:
+        if _ask(stdin, stdout, f"Enable {runner}? (y/n)", "n").lower().startswith("y"):
+            cfg["runners"][runner] = {"enabled": True}
+            try:
+                preflight_runner(runner, cfg, which=which, home=home)
+            except PreflightError as exc:
+                stdout.write(f"warning: {exc}\n")
+    policy = _ask(stdin, stdout, f"Review policy ({'|'.join(REVIEW_POLICIES)})", cfg["review_policy"])
+    if policy not in REVIEW_POLICIES:
+        stdout.write(f"warning: unknown policy {policy!r}; using {cfg['review_policy']}\n")
+    else:
+        cfg["review_policy"] = policy
+    path = save_user_config(cfg, home=home)
+    stdout.write(f"saved {path}\n")
+    return cfg

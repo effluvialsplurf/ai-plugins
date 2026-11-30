@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
@@ -138,6 +139,66 @@ class TestPreflight(Base):
         with mock.patch.object(socket, "socket", side_effect=AssertionError("network")), \
                 mock.patch.object(subprocess, "Popen", side_effect=AssertionError("subprocess")):
             C.preflight_runner("claude", self.cfg(), which=_which("claude"), home=self.home)
+
+
+def _enabled(cfg, *names):
+    for n in names:
+        cfg["runners"][n] = {"enabled": True, "default_model": n + "-m"}
+    return cfg
+
+
+class TestSeat(Base):
+    def test_cross_vendor_picks_other_runner(self) -> None:
+        cfg = _enabled(C.default_config(), "codex")
+        (self.home / ".codex").mkdir()
+        (self.home / ".codex" / "auth.json").write_text("{}")
+        seat = C.resolve_review_seat(cfg, "reviewer", "claude", which=_which("claude", "codex"), home=self.home)
+        self.assertEqual(seat, C.ReviewSeat("codex", "codex-m", False))
+
+    def test_cross_vendor_falls_back_same_family_no_codex(self) -> None:  # CUJ-1
+        seat = C.resolve_review_seat(C.default_config(), "reviewer", "claude", which=_which("claude", "codex"), home=self.home)
+        self.assertEqual(seat, C.ReviewSeat("claude", "sonnet", True))
+
+    def test_cross_vendor_skips_unauthenticated(self) -> None:
+        cfg = _enabled(C.default_config(), "codex", "gemini")
+        seat = C.resolve_review_seat(cfg, "reviewer", "claude", which=_which("claude", "codex", "gemini"), home=self.home)
+        self.assertEqual(seat.runner, "gemini")
+
+    def test_strict_raises_with_hint(self) -> None:  # EDGE-1
+        cfg = C.default_config()
+        cfg["review_policy"] = "strict-cross-vendor"
+        with self.assertRaisesRegex(RuntimeError, "swarmctl config"):
+            C.resolve_review_seat(cfg, "reviewer", "claude", which=_which("claude"), home=self.home)
+
+    def test_same_family_ok_uses_role(self) -> None:
+        cfg = C.default_config()
+        cfg["review_policy"] = "same-family-ok"
+        self.assertEqual(C.resolve_review_seat(cfg, "reviewer", "codex"), C.ReviewSeat("claude", "sonnet", False))
+
+
+class TestSetup(Base):
+    def run_setup(self, text, which=None):
+        out = io.StringIO()
+        cfg = C.run_interactive_setup(io.StringIO(text), out, which=which or _which("claude"), home=self.home)
+        return cfg, out.getvalue()
+
+    def test_eof_saves_claude_only_defaults(self) -> None:  # CUJ-1
+        cfg, out = self.run_setup("")
+        self.assertEqual(cfg, C.default_config())
+        self.assertEqual(C.load_config(self.repo, home=self.home), cfg)
+        self.assertIn("saved", out)
+
+    def test_enable_codex_warns_when_unavailable_but_saves(self) -> None:
+        cfg, out = self.run_setup("y\nn\nn\nn\nstrict-cross-vendor\n")
+        self.assertTrue(cfg["runners"]["codex"]["enabled"])
+        self.assertEqual(cfg["review_policy"], "strict-cross-vendor")
+        self.assertIn("warning: runner 'codex'", out)
+        self.assertTrue(C.load_config(self.repo, home=self.home)["runners"]["codex"]["enabled"])
+
+    def test_bad_policy_keeps_default(self) -> None:
+        cfg, out = self.run_setup("n\nn\nn\nn\nbogus\n")
+        self.assertEqual(cfg["review_policy"], "cross-vendor-if-available")
+        self.assertIn("unknown policy", out)
 
 
 if __name__ == "__main__":
