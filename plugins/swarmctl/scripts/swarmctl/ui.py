@@ -42,7 +42,7 @@ async function poll(){
   const actLines = [];
   for(const [w,t] of Object.entries(d.log_tails||{})){
     for(const e of (t.events||[])) actLines.push(`[${w}#T${t.turn} ${e.kind}] ${e.summary}`);
-    if(typeof t.next_offset === "number"){ logOffsets[w] = {turn: t.turn||0, offset: t.next_offset}; logOffset = t.next_offset; }
+    if(typeof t.next_offset === "number"){ logOffsets[w] = {turn: t.turn||0, offset: t.next_offset}; }
   }
   if(actLines.length) appendCapped(document.getElementById("activity-panel"), actLines);
   if((d.messages||[]).length){

@@ -12,11 +12,13 @@ from .config import (
 )
 from .store import SwarmStore, _public_worker, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
+from .ui import open_readonly_db, serve_ui
+from .watch import run_watch
 from .worktree import WorkspaceManager
 
 CLAUDE_MODELS: tuple[str, ...] = ("sonnet", "opus", "haiku")
 CLAUDE_MODELS_ALL: tuple[str, ...] = ("sonnet", "opus", "haiku", "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5")
-_BATCH_LIMIT, _KILL_POLL_SEC, _KILL_GRACE_SEC = 200, 0.05, 3.0
+_BATCH_LIMIT, _KILL_POLL_SEC, _KILL_GRACE_SEC, _WAIT_PROBE_SEC = 200, 0.05, 3.0, 1.0
 _WORKER_ENV_KEYS = ("SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT")
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
@@ -95,6 +97,22 @@ def _wake_supervisor_best_effort(swarm_dir: Path) -> None:
         print(f"warning: failed to wake supervisor: {exc}", file=sys.stderr)
 
 
+def _resolve_wait_timeout(repo_root: Path, default_runner: str = "") -> float:
+    cfg = load_config(repo_root)
+    waits = (cfg.get("swarmctl") or {}).get("wait_timeout_sec") or {}
+    orch_runner = str(((cfg.get("roles") or {}).get("orchestrator") or {}).get("runner") or "")
+    cfg_runner = str(cfg.get("default_runner") or "")
+    host = (
+        os.environ.get("SWARMCTL_HOST")
+        or (cfg_runner if cfg_runner and cfg_runner != "claude" else "")
+        or (orch_runner if orch_runner and orch_runner != "claude" else "")
+        or (default_runner if default_runner and default_runner != "claude" else "")
+        or cfg_runner
+        or "default"
+    )
+    return float(waits.get(host, waits.get("default", 300.0)))
+
+
 def _drain_since(store: SwarmStore, since: int, limit: int = _BATCH_LIMIT) -> tuple[list[dict[str, Any]], int]:
     cursor, msgs, head = int(since), [], int(since)
     while True:
@@ -159,12 +177,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sub(sub, "read", ("--since", {"type": int, "default": None}), ("--limit", {"type": int, "default": 20}),
              ("--seqs", {"default": None}), ("--status", {"action": "store_true", "default": False}))
     p_wait = _add_sub(sub, "wait", ("--for", {"required": True, "dest": "for_name"}), ("--since", {"type": int, "required": True}),
-                      ("--timeout", {"type": float, "default": 45.0}), ("--poll-sec", {"type": float, "default": 0.2}))
+                      ("--timeout", {"type": float, "default": None}), ("--poll-sec", {"type": float, "default": 0.2}))
     m_grp = p_wait.add_mutually_exclusive_group()
     m_grp.add_argument("--mentions-only", action="store_true", dest="mentions_only", default=True)
     m_grp.add_argument("--no-mentions-only", action="store_false", dest="mentions_only")
     _add_sub(sub, "tail", ("--since", {"type": int, "default": None}), ("--follow", {"action": "store_true", "default": False}),
              ("--poll-sec", {"type": float, "default": 0.2}))
+    _add_sub(sub, "ui", ("--host", {"default": "127.0.0.1"}), ("--port", {"type": int, "default": 0}),
+             ("--open", {"action": "store_true", "default": False, "dest": "open_browser"}))
+    _add_sub(sub, "watch", ("--worker", {"default": None}), ("--interval", {"type": float, "default": 1.0}),
+             ("--once", {"action": "store_true", "default": False}))
     _add_sub(sub, "supervise", ("--daemon", {"action": "store_true", "default": False}), ("--idle-timeout", {"type": float, "default": 60.0}),
              ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),
              ("--kill-grace", {"type": float, "default": 3.0}))
@@ -332,7 +354,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     swarm_id = args.swarm if args.swarm is not None else (os.environ.get("SWARMCTL_SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
-    if worker_mode and cmd in ("init", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume"):
+    if worker_mode and cmd in ("init", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume", "ui", "watch"):
         raise PermissionError(f"Worker role cannot execute `swarmctl {cmd}`")
 
     if cmd == "config":
@@ -391,6 +413,14 @@ def _dispatch(args: argparse.Namespace) -> int:
                                     default_model=args.model, max_concurrent=args.max_concurrent,
                                     max_turns=args.max_turns, worktree_root=wt_root)
         _emit(meta, as_json, lambda m: print(f"Initialized swarm {m['swarm_id']!r} at {swarm_dir}", flush=True))
+        return 0
+
+    if cmd == "watch":
+        return run_watch(swarm_dir, worker=args.worker, interval=args.interval, once=bool(args.once), as_json=as_json)
+
+    if cmd == "ui":
+        open_readonly_db(swarm_dir).close()
+        serve_ui(swarm_dir, host=args.host, port=args.port, open_browser=bool(args.open_browser))
         return 0
 
     with _open_existing_store(swarm_dir) as store:
@@ -517,9 +547,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             for_name = str(args.for_name).strip()
             if not for_name or for_name.startswith("@"):
                 raise ValueError("--for must be a valid non-empty agent name without leading '@'")
-            timeout = _finite_float(args.timeout, "--timeout", min_val=0.0)
+            timeout = (_finite_float(args.timeout, "--timeout", min_val=0.0) if args.timeout is not None
+                       else _resolve_wait_timeout(repo_root, str(store.get_meta().get("default_runner") or "")))
             poll_sec = _finite_float(args.poll_sec, "--poll-sec", min_val=0.0, strict_gt=True)
-            deadline = time.monotonic() + timeout
+            deadline, next_probe = time.monotonic() + timeout, 0.0
             cursor, all_msgs = int(args.since), []
             while True:
                 batch, head = _drain_since(store, cursor)
@@ -530,9 +561,13 @@ def _dispatch(args: argparse.Namespace) -> int:
                     _emit({"messages": all_msgs, "timed_out": False, "head_seq": head}, as_json,
                           lambda d: print("\n".join(f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}" for m in d["messages"]), flush=True))
                     return 0
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     _emit({"messages": [], "timed_out": True, "head_seq": head}, as_json, lambda _: None)
                     return 0
+                if not worker_mode and now >= next_probe:
+                    _wake_supervisor_best_effort(swarm_dir)
+                    next_probe = time.monotonic() + _WAIT_PROBE_SEC
                 time.sleep(min(poll_sec, max(0.0, deadline - time.monotonic())))
         if cmd == "tail":
             poll_sec = _finite_float(args.poll_sec, "--poll-sec", min_val=0.0, strict_gt=True)
