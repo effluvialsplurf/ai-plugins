@@ -4,9 +4,10 @@ from __future__ import annotations
 import http.client, io, json, sqlite3, tempfile, threading, unittest
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from swarmctl.store import SwarmStore
-from swarmctl.ui import SchemaVersionError, create_ui_server, open_readonly_db, read_worker_log_slice
+from swarmctl.ui import SchemaVersionError, build_snapshot, create_ui_server, open_readonly_db, read_worker_log_slice
 from swarmctl.watch import run_watch
 
 
@@ -52,7 +53,7 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
         srv, _ = self._start_server(token="sec-tok-123")
         try:
             port = srv.server_port
-            for verb in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            for verb in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"):
                 code, hdrs, _ = self._request(port, verb, "/api/snapshot?token=sec-tok-123")
                 self.assertEqual((code, hdrs.get("allow")), (405, "GET, HEAD"))
                 self.assertFalse(any(k.startswith("access-control-") for k in hdrs))
@@ -62,6 +63,7 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
                 self.assertFalse(any(k.startswith("access-control-") for k in hdrs))
             self.assertEqual(self._request(port, "GET", "/api/snapshot")[0], 403)
             self.assertEqual(self._request(port, "GET", "/api/snapshot?token=wrong-token")[0], 403)
+            self.assertEqual(self._request(port, "GET", "/api/snapshot", {"X-Swarm-Token": " sec-tok-123 "})[0], 403)
             code, hdrs, _ = self._request(port, "GET", "/api/snapshot", {"X-Swarm-Token": "sec-tok-123"})
             self.assertEqual(code, 200)
             self.assertFalse(any(k.startswith("access-control-") for k in hdrs))
@@ -95,16 +97,20 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
 
     def test_spa_snapshot_delta_and_worker_logs_endpoints(self) -> None:
         log_dir = self.swarm_dir / "logs" / "alpha"
-        log_dir.mkdir(parents=True, exist_ok=True)
+        beta_dir = self.swarm_dir / "logs" / "beta"
+        log_dir.mkdir(parents=True, exist_ok=True); beta_dir.mkdir(parents=True, exist_ok=True)
         line1 = json.dumps({"type": "system", "subtype": "init", "session_id": "sid-1"}) + "\n"
         line2 = json.dumps({"type": "tool_use", "name": "Read"}) + "\n"
         (log_dir / "turn-1.jsonl").write_text(line1 + line2 + '{"type": "text", "text": "incomplete', encoding="utf-8")
+        b_line1 = json.dumps({"type": "text", "text": "short"}) + "\n"
+        (beta_dir / "turn-1.jsonl").write_text(b_line1, encoding="utf-8")
         srv, _ = self._start_server(token="uitok")
         try:
             port = srv.server_port
-            code, _, html_bytes = self._request(port, "GET", "/?token=uitok")
+            code, hdrs, html_bytes = self._request(port, "GET", "/?token=uitok")
             html = html_bytes.decode("utf-8")
             self.assertEqual(code, 200)
+            self.assertIn("default-src 'none'", hdrs.get("content-security-policy", ""))
             self.assertTrue("/api/snapshot" in html and "500" in html and "http://" not in html and "https://" not in html)
             self.assertEqual(self._request(port, "HEAD", "/?token=uitok")[2], b"")
             code, _, snap_bytes = self._request(port, "GET", "/api/snapshot?since=0&log_offset=0&token=uitok")
@@ -113,23 +119,53 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
             for w in snap["workers"]:
                 self.assertTrue("worker_token" not in w and "transcript_seed" not in w)
             self.assertEqual((snap["usage_totals"]["alpha"]["input_tokens"], snap["usage_totals"]["beta"]["turns"]), (1200, 0))
-            alpha_tail = snap["log_tails"]["alpha"]
-            self.assertEqual((alpha_tail["turn"], len(alpha_tail["lines"]), alpha_tail["next_offset"]), (1, 2, len((line1 + line2).encode("utf-8"))))
-            _, _, delta_bytes = self._request(port, "GET", f"/api/snapshot?since={snap['head_seq']}&log_offset={alpha_tail['next_offset']}&token=uitok")
+            a_tail, b_tail = snap["log_tails"]["alpha"], snap["log_tails"]["beta"]
+            self.assertEqual((a_tail["turn"], len(a_tail["lines"]), a_tail["next_offset"]), (1, 2, len((line1 + line2).encode("utf-8"))))
+            lo_q = quote(json.dumps({"alpha": {"turn": 1, "offset": a_tail["next_offset"]}, "beta": {"turn": 1, "offset": b_tail["next_offset"]}}))
+            _, _, delta_bytes = self._request(port, "GET", f"/api/snapshot?since={snap['head_seq']}&log_offsets={lo_q}&token=uitok")
             delta = json.loads(delta_bytes.decode("utf-8"))
-            self.assertEqual((delta["messages"], delta["log_tails"]["alpha"]["lines"]), ([], []))
-            (log_dir / "turn-2.jsonl").write_text(json.dumps({"type": "text", "text": "turn 2 started"}) + "\n", encoding="utf-8")
-            roll = read_worker_log_slice(self.swarm_dir, "alpha", offset=99999)
-            self.assertEqual((roll["turn"], roll["offset"], len(roll["lines"])), (2, 0, 1))
+            self.assertEqual((delta["messages"], delta["log_tails"]["alpha"]["lines"], delta["log_tails"]["beta"]["lines"]), ([], [], []))
+            t2_text = (json.dumps({"type": "text", "text": "x" * 200}) + "\n") * 2
+            (log_dir / "turn-2.jsonl").write_text(t2_text, encoding="utf-8")
+            _, _, roll_bytes = self._request(port, "GET", f"/api/snapshot?since={snap['head_seq']}&log_offsets={lo_q}&token=uitok")
+            r_tail = json.loads(roll_bytes.decode("utf-8"))["log_tails"]["alpha"]
+            self.assertEqual((r_tail["turn"], r_tail["offset"], len(r_tail["lines"])), (2, 0, 2))
             code, _, log_bytes = self._request(port, "GET", "/api/workers/alpha/logs?turn=1&offset=0&token=uitok")
             self.assertEqual((code, len(json.loads(log_bytes.decode("utf-8"))["lines"])), (200, 2))
+            huge = str(1 << 80)
             for bad_path in ("/api/workers/..%2Fetc/logs?token=uitok", "/api/workers/../logs?token=uitok",
                              "/api/workers/coordinator/logs?token=uitok", "/api/workers/alpha/logs?turn=0&token=uitok",
-                             "/api/workers/alpha/logs?offset=-1&token=uitok"):
+                             "/api/workers/alpha/logs?offset=-1&token=uitok", f"/api/snapshot?since={huge}&token=uitok",
+                             f"/api/workers/alpha/logs?offset={huge}&token=uitok"):
                 self.assertEqual(self._request(port, "GET", bad_path)[0], 400)
             self.assertEqual(self._request(port, "GET", "/api/workers/nonexistent/logs?token=uitok")[0], 404)
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_oversized_jsonl_line_symlink_isolation_and_watch_tail(self) -> None:
+        log_dir = self.swarm_dir / "logs" / "alpha"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        big_line = json.dumps({"type": "text", "text": "A" * 70000}) + "\n"
+        after_line = json.dumps({"type": "tool_use", "name": "Bash"}) + "\n"
+        (log_dir / "turn-1.jsonl").write_text(big_line + after_line, encoding="utf-8")
+        s1 = read_worker_log_slice(self.swarm_dir, "alpha", offset=0)
+        self.assertEqual((s1["events"][0]["kind"], s1["next_offset"]), ("truncated", len(big_line.encode("utf-8"))))
+        s2 = read_worker_log_slice(self.swarm_dir, "alpha", offset=s1["next_offset"])
+        self.assertEqual(s2["events"][0]["summary"], "tool_use Bash")
+        h_out = io.StringIO()
+        self.assertEqual(run_watch(self.swarm_dir, worker="alpha", once=True, as_json=False, out=h_out), 0)
+        self.assertIn("[alpha#T1 tool_use] tool_use Bash", h_out.getvalue())
+        beta_log = self.swarm_dir / "logs" / "beta"
+        beta_log.symlink_to("/tmp")
+        snap = build_snapshot(self.swarm_dir)
+        self.assertEqual(snap["log_tails"]["beta"].get("error"), "invalid_log_path")
+        self.assertTrue(snap["log_tails"]["alpha"]["exists"])
+        beta_log.unlink()
+        with SwarmStore(self.swarm_dir / "board.db") as st:
+            for i in range(205):
+                st.post_message("coordinator", f"msg-{i}")
+        capped = build_snapshot(self.swarm_dir, since=0)
+        self.assertEqual((len(capped["messages"]), capped["messages"][-1]["seq"]), (200, capped["head_seq"]))
 
     def test_run_watch_once_json_human_filter_and_loop(self) -> None:
         log_dir = self.swarm_dir / "logs" / "alpha"

@@ -48,7 +48,7 @@ def run_watch(swarm_dir: Path | str, *, worker: str | None = None, interval: flo
     try:
         while True:
             _ = clock_fn()
-            snap = build_snapshot(swarm_dir, since=0, log_offset=0, worker=worker)
+            snap = build_snapshot(swarm_dir, since=0, log_offset=0, worker=worker, tail=True)
             print(json.dumps(snap) if as_json else _format_human_watch(snap), file=stream, flush=True)
             if once:
                 return 0
