@@ -1,14 +1,20 @@
 """Single-instance flock-locked lazy local supervisor (`ADR-3`, `INV-2..6`, `D5..D8`)."""
 from __future__ import annotations
 
-import argparse, fcntl, json, os, signal, subprocess, sys, time
-from dataclasses import dataclass
+import argparse, fcntl, json, os, re, signal, subprocess, sys, time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
-from .adapters import BaseAdapter, TurnRequest, format_prompt_delta, get_adapter
-from .store import SwarmStore
+from .adapters import BaseAdapter, StreamEvent, StreamParser, TurnRequest, format_prompt_delta, get_adapter
+from .store import SwarmStore, _now_iso
 from .worktree import WorkspaceManager
+
+
+KEEP_TURN_LOGS = 20
+_LOG_CHUNK = 1 << 20
+_TURN_LOG_RE = re.compile(r"turn-([1-9][0-9]*)\.jsonl$")
 
 
 @dataclass
@@ -19,6 +25,90 @@ class _ActiveTurn:
     started_at: float
     before_turn_count: int
     term_sent_at: float | None = None
+    turn_no: int = 1
+    turn_start_seq: int = 0
+    log: BinaryIO | None = None
+    parser: StreamParser = field(default_factory=StreamParser)
+    read_off: int = 0
+    last_byte_at: float = 0.0
+    events: list[StreamEvent] = field(default_factory=list)
+    sid: str = ""
+    reason: str = ""
+
+
+def _open_turn_log(sdir: Path, name: str, n: int) -> BinaryIO:
+    """Open `logs/<name>/turn-<n>.jsonl` (truncating); prune older logs by unlink only (never rename an open fd)."""
+    d = sdir / "logs" / name
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    others = sorted((int(m.group(1)), f) for f in d.iterdir() if (m := _TURN_LOG_RE.match(f.name)) and int(m.group(1)) != n)
+    for _, f in others[: max(0, len(others) - (KEEP_TURN_LOGS - 1))]:
+        f.unlink(missing_ok=True)
+    return open(d / f"turn-{n}.jsonl", "wb")
+
+
+def _close_log(t: _ActiveTurn) -> None:
+    if t.log is not None:
+        try:
+            t.log.close()
+        except OSError:
+            pass
+        t.log = None
+
+
+def _drain(store: SwarmStore, name: str, t: _ActiveTurn, clock: Callable[[], float]) -> None:
+    """Mirror new child stdout bytes via pread (child's write offset untouched) into the log + StreamParser."""
+    files = getattr(t.proc, "_swarm_temp_files", ())
+    if not files or t.log is None:
+        return
+    start, sid = t.read_off, ""
+    try:
+        while chunk := os.pread(files[0].fileno(), _LOG_CHUNK, t.read_off):
+            t.log.write(chunk)
+            t.read_off += len(chunk)
+            evs = t.parser.feed_chunk(chunk)
+            t.events += evs
+            sid = next((e.session_id for e in evs if e.event_type == "init" and e.session_id), sid)
+    except (OSError, ValueError):
+        pass
+    if t.read_off > start:
+        t.log.flush()
+        t.sid, t.last_byte_at = sid or t.sid, clock()
+        store.update_worker_session(name, sid, log_offset=t.read_off, last_activity_at=_now_iso())
+
+
+def _alert(store: SwarmStore, tag: str, body: str) -> None:
+    store.post_message("system", f"[{tag}] {body} @coordinator")
+
+
+def _iso(epoch: float | None) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds") if epoch else ""
+
+
+def _finish_turn(store: SwarmStore, name: str, t: _ActiveTurn, res: Any, max_turns: int, model: str) -> None:
+    """Terminal-path classifier: 429 park > worker error > max_turns > clean exit (+ silent-turn summary)."""
+    evs, dmax, n = t.events, t.req.delivered_max_seq, t.turn_no
+    result = next((e for e in reversed(evs) if e.event_type == "result"), None)
+    hits = [e for e in evs if e.event_type == "rate_limit" and e.rate_limited]
+    if (result is not None and result.rate_limited) or (res.exit_code != 0 and hits):
+        reset = next((e.rate_limit_reset for e in [result, *reversed(hits)] if e is not None and e.rate_limit_reset), None)
+        until = _iso(reset)
+        store.set_rate_limit(f"worker {name} hit a rate limit", until, worker_name=name)
+        return _alert(store, "rate-limited", f"worker {name} parked until {until or 'unknown'}; run swarmctl resume")
+    if res.exit_code != 0 or (result is not None and result.is_error):
+        err = (res.error_text.strip() or str(result.payload.get("result") or "" if result else "") or f"Runner exited with code {res.exit_code}")[:500]
+        store.mark_stopped(name, dmax, error=err)
+        return _alert(store, "worker-error", f"worker {name} exit {res.exit_code}: {err[:200]}")
+    if result is not None and result.usage:
+        store.record_turn_usage(name, n, model=model, cost_usd=result.cost_usd or 0.0, duration_ms=int(result.duration_ms or 0), exit_code=0, **result.usage)
+    if n >= max_turns:
+        store.mark_stopped(name, dmax, error=f"Reached max_turns ({max_turns})")
+        return _alert(store, "circuit-breaker", f"worker {name} halted: reached max_turns ({max_turns})")
+    store.complete_turn(name, dmax, session_id=res.session_id or t.sid)
+    with store._read_tx() as conn:
+        posted = conn.execute("SELECT COUNT(*) FROM messages WHERE sender = ? AND seq > ?", (name, t.turn_start_seq)).fetchone()[0]
+    if not posted:
+        text = next((e.last_text for e in reversed(evs) if e.last_text), None) or res.output_text
+        _alert(store, "turn-summary", f"worker {name} finished turn {n} silently: {(text or '').strip()[:400] or '(no output)'}")
 
 
 def _reap_zombie_pid(pid: int) -> None:
@@ -112,11 +202,13 @@ def _reap_pgid_step(
 
 def _has_pending_work(store: SwarmStore) -> bool:
     with store._read_tx() as conn:
-        meta = conn.execute("SELECT max_turns FROM meta WHERE id = 1").fetchone()
+        meta = conn.execute("SELECT max_turns, rate_limited_at FROM meta WHERE id = 1").fetchone()
         if meta is None:
             return False
         if int(conn.execute("SELECT COUNT(*) FROM workers WHERE state IN ('working', 'killing')").fetchone()[0]) > 0:
             return True
+        if str(meta["rate_limited_at"] or "").strip():
+            return False  # parked until `resume`: queued deltas must not keep the daemon spinning
         row = conn.execute(
             """SELECT 1 FROM workers w
             JOIN messages m ON m.seq > w.last_seen_seq AND m.sender != w.name
@@ -130,7 +222,7 @@ def _has_pending_work(store: SwarmStore) -> bool:
 
 def ensure_supervisor(
     swarm_dir: Path | str, *, idle_timeout_sec: float = 60.0, tick_sec: float = 0.25,
-    turn_timeout_sec: float = 900.0, kill_grace_sec: float = 3.0,
+    turn_timeout_sec: float | None = None, kill_grace_sec: float = 3.0,
 ) -> int | None:
     sdir = Path(swarm_dir).resolve()
     sdir.mkdir(parents=True, exist_ok=True)
@@ -150,8 +242,10 @@ def ensure_supervisor(
     target_cmd = [
         sys.executable, "-m", "swarmctl.supervisor", f"--swarm-dir={sdir}",
         "--idle-timeout", str(idle_timeout_sec), "--tick-sec", str(tick_sec),
-        "--turn-timeout", str(turn_timeout_sec), "--kill-grace", str(kill_grace_sec),
+        "--kill-grace", str(kill_grace_sec),
     ]
+    if turn_timeout_sec is not None:
+        target_cmd += ["--turn-timeout", str(turn_timeout_sec)]
     trampoline = (
         "import json, subprocess, sys; "
         "p = subprocess.Popen(json.loads(sys.argv[1]), stdin=subprocess.DEVNULL, "
@@ -167,9 +261,10 @@ def ensure_supervisor(
 
 def run_supervisor_loop(
     swarm_dir: Path | str, *, idle_timeout_sec: float = 60.0, tick_sec: float = 0.25,
-    turn_timeout_sec: float = 900.0, kill_grace_sec: float = 3.0,
+    turn_timeout_sec: float | None = None, kill_grace_sec: float = 3.0,
     adapter_factory: Callable[[str], Any] = get_adapter, workspace_manager: WorkspaceManager | None = None,
     max_ticks: int | None = None, on_before_unlock_check: Callable[[], None] | None = None,
+    clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     sdir = Path(swarm_dir).resolve()
     sdir.mkdir(parents=True, exist_ok=True)
@@ -185,7 +280,7 @@ def run_supervisor_loop(
         idle_since, ticks = None, 0
         try:
             while True:
-                now, meta = time.monotonic(), store.get_meta()
+                now, meta = clock(), store.get_meta()
                 workers_by_name = {w["name"]: w for w in store.list_workers(include_killed=False)}
 
                 for name, w in list(workers_by_name.items()):
@@ -204,18 +299,21 @@ def run_supervisor_loop(
                             continue
                     if turn is not None:
                         active.pop(name, None)
+                        _close_log(turn)
                         turn.adapter.cleanup_turn(turn.proc)
                     orphan_killing_term_at.pop(name, None)
                     if w["workspace_mode"] == "share":
                         try:
-                            wm.remove(meta["repo_root"], w["workspace_path"], w["branch_name"], "share", force=False)
+                            wm.remove(meta["repo_root"], w["workspace_path"], w["branch_name"], "share", force=False,
+                                      branch_owned=bool(w["branch_owned"]), worktree_root=meta["worktree_root"] or None)
                         except (RuntimeError, ValueError, OSError) as exc:
-                            store.post_message("system", f"[dirty-worktree] worker {name} preserved dirty worktree at {w['workspace_path']}: {exc}")
+                            _alert(store, "dirty-worktree", f"worker {name} preserved dirty worktree at {w['workspace_path']}: {exc}")
                     store.mark_killed(name)
 
                 for name, w in list(workers_by_name.items()):
                     if w["state"] == "working" and name not in active and not _is_pid_alive(w["pid"]):
                         store.mark_stopped(name, store.read_board(limit=0)["head_seq"], error=f"Orphan worker PID {w['pid']} died unexpectedly")
+                        _alert(store, "circuit-breaker", f"worker {name} halted: orphan PID {w['pid']} died unexpectedly")
 
                 for name, turn in list(active.items()):
                     w_curr = store.get_worker(name)
@@ -225,31 +323,36 @@ def run_supervisor_loop(
                         dead, turn.term_sent_at = _reap_pgid_step(turn.proc.pid, turn.proc, turn.term_sent_at, now, kill_grace_sec)
                         if dead:
                             active.pop(name, None)
+                            _close_log(turn)
                             turn.adapter.cleanup_turn(turn.proc)
                         continue
+                    if turn.term_sent_at is None:
+                        _drain(store, name, turn, clock)
                     if turn.term_sent_at is None and turn.proc.poll() is not None:
                         active.pop(name, None)
+                        _drain(store, name, turn, clock)
+                        turn.events += turn.parser.finish()
+                        _close_log(turn)
                         res = turn.adapter.collect_turn(turn.proc, turn.req, timed_out=False)
                         _signal_pgid(turn.proc.pid, None, signal.SIGKILL)
                         _reap_zombie_pid(turn.proc.pid)
-                        if res.exit_code == 0:
-                            max_turns = int(store.get_meta()["max_turns"])
-                            if turn.before_turn_count + 1 >= max_turns:
-                                store.mark_stopped(name, turn.req.delivered_max_seq, error=f"Reached max_turns ({max_turns})")
-                                store.post_message("system", f"[circuit-breaker] worker {name} halted: reached max_turns ({max_turns})")
-                            else:
-                                store.complete_turn(name, turn.req.delivered_max_seq, session_id=res.session_id)
-                        else:
-                            err = (res.error_text.strip() or f"Runner exited with code {res.exit_code}")[:500]
-                            store.mark_stopped(name, turn.req.delivered_max_seq, error=err)
-                    elif now - turn.started_at >= float(turn.req.timeout_sec):
+                        _finish_turn(store, name, turn, res, int(store.get_meta()["max_turns"]), str(w_curr["model"]))
+                        continue
+                    if not turn.reason:
+                        if now - turn.started_at >= float(w_curr["timeout_sec"]):
+                            turn.reason = f"turn exceeded timeout ({w_curr['timeout_sec']}s)"
+                        elif now - turn.last_byte_at >= float(w_curr["stall_timeout_sec"]):
+                            turn.reason = f"stalled: no output for {w_curr['stall_timeout_sec']}s"
+                    if turn.reason:
                         dead, turn.term_sent_at = _reap_pgid_step(turn.proc.pid, turn.proc, turn.term_sent_at, now, kill_grace_sec)
                         if not dead:
                             continue
                         active.pop(name, None)
+                        _close_log(turn)
                         turn.adapter.cleanup_turn(turn.proc)
-                        store.mark_stopped(name, turn.req.delivered_max_seq, error=f"Turn exceeded timeout ({turn.req.timeout_sec}s)")
-                        store.post_message("system", f"[circuit-breaker] worker {name} halted: turn exceeded timeout ({turn.req.timeout_sec}s)")
+                        cap = turn.reason[0].upper() + turn.reason[1:]
+                        store.mark_stopped(name, turn.req.delivered_max_seq, error=cap)
+                        _alert(store, "circuit-breaker", f"worker {name} halted: {turn.reason}")
 
                 for w in store.claim_runnable_workers():
                     w_name = w["name"]
@@ -260,7 +363,8 @@ def run_supervisor_loop(
                         permission_mode=str(w["permission_mode"]), session_id=str(w["session_id"]),
                         fork_session_id=str(w["fork_session_id"]), transcript_seed=str(w["transcript_seed"]),
                         prompt_delta=format_prompt_delta(w, msgs), delivered_max_seq=int(w["delivered_max_seq"]),
-                        timeout_sec=float(turn_timeout_sec),
+                        timeout_sec=float(w["timeout_sec"]), allow_write=tuple(json.loads(w["allow_write_json"] or "[]")),
+                        allow_subagents=bool(w["allow_subagents"]), swarm_dir=str(sdir),
                     )
                     proc: subprocess.Popen[bytes] | None = None
                     adapter: BaseAdapter | None = None
@@ -268,7 +372,12 @@ def run_supervisor_loop(
                         adapter = adapter_factory(req.runner)
                         proc = adapter.start_turn(req)
                         store.set_worker_pid(w_name, proc.pid)
-                        active[w_name] = _ActiveTurn(req=req, adapter=adapter, proc=proc, started_at=time.monotonic(), before_turn_count=int(w["turn_count"]))
+                        t0 = clock()
+                        active[w_name] = turn = _ActiveTurn(
+                            req=req, adapter=adapter, proc=proc, started_at=t0, before_turn_count=int(w["turn_count"]),
+                            turn_no=int(w["turn_count"]) + 1, turn_start_seq=int(w["turn_start_seq"]), last_byte_at=t0,
+                        )
+                        turn.log = _open_turn_log(sdir, w_name, turn.turn_no)
                     except (PermissionError, ValueError, OSError, BaseException) as exc:
                         if proc is not None and adapter is not None:
                             _signal_pgid(proc.pid, proc, signal.SIGKILL)
@@ -279,7 +388,10 @@ def run_supervisor_loop(
                             adapter.cleanup_turn(proc)
                         if not isinstance(exc, (PermissionError, ValueError, OSError)):
                             raise
+                        if (t_bad := active.pop(w_name, None)) is not None:
+                            _close_log(t_bad)
                         store.mark_stopped(w_name, req.delivered_max_seq, error=str(exc)[:500])
+                        _alert(store, "circuit-breaker", f"worker {w_name} halted: spawn failed: {str(exc)[:200]}")
 
                 if not active and not _has_pending_work(store):
                     idle_since = idle_since or now
@@ -301,9 +413,10 @@ def run_supervisor_loop(
                 ticks += 1
                 if max_ticks is not None and ticks >= max_ticks:
                     return 0
-                time.sleep(tick_sec)
+                sleep(tick_sec)
         finally:
             for turn in list(active.values()):
+                _close_log(turn)
                 turn.adapter.cleanup_turn(turn.proc)
             store.close()
     finally:
@@ -314,7 +427,7 @@ def _main() -> int:
     p = argparse.ArgumentParser(description="swarmctl lazy local supervisor")
     for flag, kw in [
         ("--swarm-dir", {"required": True}), ("--idle-timeout", {"type": float, "default": 60.0}),
-        ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": 900.0}),
+        ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),
         ("--kill-grace", {"type": float, "default": 3.0}),
     ]:
         p.add_argument(flag, **kw)  # type: ignore[arg-type]

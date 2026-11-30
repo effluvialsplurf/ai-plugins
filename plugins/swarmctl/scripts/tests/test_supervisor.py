@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -143,7 +144,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(w1_final["state"], "waiting")
         self.assertIsNone(w1_final["pid"])
         self.assertEqual(w1_final["turn_count"], 2)
-        self.assertEqual(w1_final["last_seen_seq"], 3)
+        self.assertGreaterEqual(w1_final["last_seen_seq"], 3)  # system turn-summaries may follow
         self.assertEqual(w1_final["session_id"], "sid-w1-1")
         self.assertEqual(w2_final["state"], "waiting")
         self.assertIsNone(w2_final["pid"])
@@ -320,7 +321,7 @@ class TestSupervisor(unittest.TestCase):
         dirty_notices = [m for m in msgs if m["sender"] == "system" and "[dirty-worktree]" in m["body"]]
         self.assertEqual(len(dirty_notices), 1)
         self.assertIn("w-dirty", dirty_notices[0]["body"])
-        self.assertEqual(dirty_notices[0]["mentions"], [])
+        self.assertEqual(dirty_notices[0]["mentions"], ["coordinator"])
 
     def test_edge2_crash_recovery_orphan_dead_pid_and_adapter_permission_error(self) -> None:
         self.store.init_swarm("default", str(self.root), max_concurrent=4)
@@ -355,7 +356,8 @@ class TestSupervisor(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
 
-        head_seq = self.store.read_board(limit=0)["head_seq"]
+        msgs = self.store.read_board(since=0, limit=50)["messages"]
+        head_seq = max(m["seq"] for m in msgs if m["sender"] != "system")
         for name, expected_err_substr in [
             ("w-crash", "fatal crash"),
             ("w-perm", "does not support enforced 'readonly' guardrails"),
@@ -366,8 +368,11 @@ class TestSupervisor(unittest.TestCase):
             self.assertEqual(w["state"], "stopped")
             self.assertIsNone(w["pid"])
             self.assertEqual(w["turn_count"], 1)
-            self.assertEqual(w["last_seen_seq"], head_seq)
+            self.assertGreaterEqual(w["last_seen_seq"], head_seq)  # alerts posted by system may precede a claim
             self.assertIn(expected_err_substr, w["last_error"])
+        alerts = {(m["body"].split("]")[0] + "]", n) for m in msgs if m["sender"] == "system" and m["mentions"] == ["coordinator"]
+                  for n in ("w-crash", "w-perm", "w-orphan") if f"worker {n} " in m["body"]}
+        self.assertEqual(alerts, {("[worker-error]", "w-crash"), ("[circuit-breaker]", "w-perm"), ("[circuit-breaker]", "w-orphan")})
 
     def test_edge2_flock_exclusivity_ensure_supervisor_and_unlock_check_relock(self) -> None:
         self.store.init_swarm("default", str(self.root))
@@ -446,7 +451,7 @@ class TestSupervisor(unittest.TestCase):
     def test_edge3_self_mention_ignored_timeout_and_max_turns_circuit_breakers(self) -> None:
         self.store.init_swarm("default", str(self.root), max_concurrent=4, max_turns=2)
         w_self = self.store.add_worker("w-self", "post self mention")
-        self.store.add_worker("w-timeout", "will timeout")
+        self.store.add_worker("w-timeout", "will timeout", timeout_sec=0.1)
         self.store.add_worker("w-max", "will reach max_turns=2")
 
         stub = self._make_stub(
@@ -464,7 +469,6 @@ class TestSupervisor(unittest.TestCase):
             self.swarm_dir,
             idle_timeout_sec=0.05,
             tick_sec=0.02,
-            turn_timeout_sec=0.1,
             kill_grace_sec=0.05,
             adapter_factory=factory,
         )
@@ -477,7 +481,6 @@ class TestSupervisor(unittest.TestCase):
             self.swarm_dir,
             idle_timeout_sec=0.05,
             tick_sec=0.02,
-            turn_timeout_sec=0.5,
             kill_grace_sec=0.05,
             adapter_factory=factory,
         )
@@ -509,7 +512,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertIn("worker w-timeout halted: turn exceeded timeout", bodies)
         self.assertIn("worker w-max halted: reached max_turns (2)", bodies)
         for m in cb_msgs:
-            self.assertEqual(m["mentions"], [])
+            self.assertEqual(m["mentions"], ["coordinator"])
 
         # Also verify w-self posting @all does not wake w-self itself
         self.store.mark_killing("w-timeout")
@@ -543,8 +546,8 @@ class TestSupervisor(unittest.TestCase):
         #   before timeout when tick runs, it completes cleanly (state='waiting') rather than timing out.
         # - w-ext-killed is marked 'killed' externally while active, and supervisor reaps it & exits cleanly.
         self.store.init_swarm("default", str(self.root), max_concurrent=4)
-        self.store.add_worker("w-fast", "fast worker")
-        self.store.add_worker("w-ext-killed", "externally killed worker")
+        self.store.add_worker("w-fast", "fast worker", timeout_sec=0.04)
+        self.store.add_worker("w-ext-killed", "externally killed worker", timeout_sec=0.04)
 
         ext_flag = self.root / "ext_started"
         stub = self._make_stub(
@@ -577,7 +580,6 @@ class TestSupervisor(unittest.TestCase):
             self.swarm_dir,
             idle_timeout_sec=0.05,
             tick_sec=0.05,
-            turn_timeout_sec=0.04,
             kill_grace_sec=0.02,
             adapter_factory=factory,
         )
@@ -590,6 +592,177 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(w_fast["state"], "waiting")
         self.assertEqual(w_fast["turn_count"], 1)
         self.assertEqual(w_ext["state"], "killed")
+
+
+    # ---- SLICE-6: stream mirror, watchdogs, alerts, wiring ----
+    _EV_INIT = {"type": "system", "subtype": "init", "session_id": "sid-1"}
+    _EV_TEXT = {"type": "assistant", "message": {"content": [{"type": "text", "text": "x" * 600}]}}
+    _EV_RES = {"type": "result", "result": "ok", "usage": {"input_tokens": 7, "output_tokens": 3}, "total_cost_usd": 0.5, "duration_ms": 9}
+
+    def _stream_stub(self, body: str) -> object:
+        pre = f"import json, os, sys, time\nfrom pathlib import Path\n_ = sys.stdin.read()\nagent = os.environ['SWARMCTL_AGENT']\n"
+        pre += f"def emit(o):\n    sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()\n"
+        stub = self._make_stub("stub_stream.py", pre + body)
+        return lambda r: ClaudeAdapter(binary=str(stub))
+
+    def _alerts(self) -> list[dict]:
+        return [m for m in self.store.read_board(since=0, limit=100)["messages"] if m["sender"] == "system"]
+
+    def test_turn_log_mirror_and_prune(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("w", "task")
+        logs = self.swarm_dir / "logs" / "w"
+        logs.mkdir(parents=True)
+        for n in range(2, 27):
+            (logs / f"turn-{n}.jsonl").write_text("old", encoding="utf-8")
+        ino = (logs / "turn-26.jsonl").stat().st_ino
+        evs = [self._EV_INIT, self._EV_TEXT, self._EV_RES]
+        fac = self._stream_stub(f"for o in {evs!r}:\n    emit(o)\n")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        want = "".join(json.dumps(o) + "\n" for o in evs).encode()
+        self.assertEqual((logs / "turn-1.jsonl").read_bytes(), want)
+        self.assertEqual(len(list(logs.glob("turn-*.jsonl"))), 20)
+        self.assertFalse((logs / "turn-7.jsonl").exists())
+        self.assertEqual((logs / "turn-8.jsonl").read_text(encoding="utf-8"), "old")
+        self.assertEqual((logs / "turn-26.jsonl").stat().st_ino, ino)
+        w = self.store.get_worker("w")
+        assert w is not None
+        self.assertEqual((w["log_offset"], w["session_id"], w["turn_count"]), (len(want), "sid-1", 1))
+
+    def test_early_sid_split_chunk_init(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("w", "task")
+        g1, g2, half = (self.root / n for n in ("g1", "g2", "half"))
+        line = json.dumps(self._EV_INIT | {"session_id": "sid-early"})
+        fac = self._stream_stub(
+            f"line = {line!r} + '\\n'\nsys.stdout.write(line[:20]); sys.stdout.flush()\nPath({str(half)!r}).write_text('1')\n"
+            f"while not Path({str(g1)!r}).exists(): time.sleep(0.01)\nsys.stdout.write(line[20:]); sys.stdout.flush()\n"
+            f"while not Path({str(g2)!r}).exists(): time.sleep(0.01)\nemit({self._EV_RES!r})\n")
+        obs: dict = {}
+
+        def poke() -> None:
+            s2, end = SwarmStore(self.db_path), time.monotonic() + 5
+            while not half.exists() and time.monotonic() < end:
+                time.sleep(0.01)
+            time.sleep(0.1)  # several ticks with only half an init line
+            w = s2.get_worker("w")
+            assert w is not None
+            obs["half_sid"] = w["session_id"]
+            g1.write_text("1")
+            while time.monotonic() < end and not (s2.get_worker("w") or {}).get("session_id"):
+                time.sleep(0.01)
+            w = s2.get_worker("w")
+            assert w is not None
+            obs["mid"] = (w["state"], w["session_id"], w["log_offset"])
+            g2.write_text("1")
+            s2.close()
+
+        t = threading.Thread(target=poke)
+        t.start()
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        t.join(timeout=5)
+        self.assertEqual(obs["half_sid"], "")
+        self.assertEqual(obs["mid"], ("working", "sid-early", len(line) + 1))
+
+    def _hang_run(self, **wkw: object) -> tuple[int, dict]:
+        """Silent worker + fake clock (+1s per tick once the child is up): deterministic watchdog trigger."""
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("w", "task", **wkw)  # type: ignore[arg-type]
+        pidf, now = self.root / "pid", [0.0]
+        fac = self._stream_stub(f"Path({str(pidf)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n")
+
+        def sleep(_: float) -> None:
+            now[0] += 1.0 if pidf.exists() else 0.0
+            time.sleep(0.02)
+
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.5, tick_sec=0.01, kill_grace_sec=2.0,
+                            adapter_factory=fac, clock=lambda: now[0], sleep=sleep)
+        pid = int(pidf.read_text())
+        w = self.store.get_worker("w")
+        assert w is not None
+        return pid, w
+
+    def test_stall_watchdog_kills_pgid(self) -> None:
+        pid, w = self._hang_run(stall_timeout_sec=3.0)
+        self.assertFalse(_is_pid_alive(pid))
+        self.assertEqual(w["state"], "stopped")
+        (a,) = self._alerts()
+        self.assertTrue(a["body"].startswith("[circuit-breaker]") and "stalled" in a["body"])
+        self.assertEqual(a["mentions"], ["coordinator"])
+
+    def test_per_worker_timeout_no_900(self) -> None:
+        pid, w = self._hang_run(timeout_sec=2.0)
+        self.assertFalse(_is_pid_alive(pid))
+        self.assertIn("exceeded timeout (2.0s)", w["last_error"])
+        self.assertNotIn("900.0", (Path(__file__).resolve().parents[1] / "swarmctl" / "supervisor.py").read_text(encoding="utf-8"))
+
+    def test_429_parks_without_turn_count(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("w", "task")
+        ok = self.root / "ok"
+        limited = {"type": "result", "is_error": True, "api_error_status": 429, "result": "usage limit reached|1893456000"}
+        fac = self._stream_stub(
+            f"emit({self._EV_INIT!r})\nif Path({str(ok)!r}).exists():\n    emit({self._EV_RES!r})\n    sys.exit(0)\nemit({limited!r})\nsys.exit(1)\n")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        w, until = self.store.get_worker("w"), datetime.fromtimestamp(1893456000, timezone.utc).isoformat(timespec="seconds")
+        assert w is not None
+        self.assertEqual((w["state"], w["turn_count"], w["session_id"]), ("waiting", 0, "sid-1"))
+        self.assertTrue(self.store.get_meta()["rate_limited_at"])
+        (a,) = self._alerts()
+        self.assertTrue(a["body"].startswith("[rate-limited]") and until in a["body"] and a["mentions"] == ["coordinator"])
+        self.store.post_message("coordinator", "@w more")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        self.assertEqual(self.store.get_worker("w")["turn_count"], 0)  # type: ignore[index]
+        self.store.clear_rate_limit()
+        ok.write_text("1")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        self.assertEqual(self.store.get_worker("w")["turn_count"], 1)  # type: ignore[index]
+
+    def test_silent_exit0_turn_summary_and_usage(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("quiet", "task")
+        talk = self.store.add_worker("talk", "task")
+        fac = self._stream_stub(
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\nfrom swarmctl import SwarmStore\n"
+            f"if agent == 'talk':\n    SwarmStore({str(self.db_path)!r}).post_message(agent, 'hi', token=os.environ['SWARMCTL_WORKER_TOKEN'])\n"
+            f"for o in [{self._EV_INIT!r}, {self._EV_TEXT!r}, {self._EV_RES!r}]:\n    emit(o)\n")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        sums = [m for m in self._alerts() if m["body"].startswith("[turn-summary]")]
+        self.assertEqual(len(sums), 1)
+        self.assertIn("quiet", sums[0]["body"])
+        self.assertIn("x" * 400, sums[0]["body"])
+        self.assertNotIn("x" * 401, sums[0]["body"])
+        self.assertEqual(sums[0]["mentions"], ["coordinator"])
+        for name in ("quiet", "talk"):
+            ins = self.store.inspect_worker(name)
+            self.assertEqual((ins["turn_usage"][0]["turn_no"], ins["turn_usage"][0]["input_tokens"]), (1, 7))
+            self.assertEqual(ins["usage_totals"]["output_tokens"], 3)
+        self.assertNotIn(talk["worker_token"], json.dumps(self._alerts()))
+
+    def test_request_fields_and_remove_kwargs(self) -> None:
+        wt = self.root / ".swarm" / "wt"
+        wt.mkdir(parents=True)
+        self.store.init_swarm("default", str(self.root), worktree_root=str(self.root / "wtroot"))
+        self.store.add_worker("w", "t", workspace_mode="share", workspace_path=str(wt), branch_name="b", branch_owned=0,
+                              allow_write=["a/b"], allow_subagents=1)
+        seen: dict = {}
+        stub = self._make_stub("stub_ok.py", "import sys\n_ = sys.stdin.read()\n")
+
+        class Spy(ClaudeAdapter):
+            def start_turn(self, req: TurnRequest) -> subprocess.Popen:
+                seen["req"] = req
+                return super().start_turn(req)
+
+        class SpyWM(WorkspaceManager):
+            def remove(self, *a: object, **kw: object) -> None:
+                seen["remove"] = kw
+
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=lambda r: Spy(binary=str(stub)))
+        req = seen["req"]
+        self.assertEqual((req.allow_write, req.allow_subagents, req.swarm_dir, req.timeout_sec), (("a/b",), True, str(self.swarm_dir), 1800.0))
+        self.store.mark_killing("w")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, workspace_manager=SpyWM())
+        self.assertEqual(seen["remove"], {"force": False, "branch_owned": False, "worktree_root": str(self.root / "wtroot")})
 
 
 if __name__ == "__main__":
