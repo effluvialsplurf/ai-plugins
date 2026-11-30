@@ -58,7 +58,16 @@ class TestCli(unittest.TestCase):
         _git(self.repo, "commit", "-m", "initial commit")
         self.swarm_dir = self.repo / ".swarm" / "default"
         self.db_path = self.swarm_dir / "board.db"
+        self.home = (Path(self.tmp.name) / "home").resolve()
+        self.home.mkdir()
+        self.fakebin = (Path(self.tmp.name) / "fakebin").resolve()
+        self.fakebin.mkdir()
+        stub_claude = self.fakebin / "claude"
+        stub_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub_claude.chmod(0o755)
         self._saved_env = dict(os.environ)
+        os.environ["HOME"] = str(self.home)
+        os.environ["PATH"] = f"{self.fakebin}{os.pathsep}{os.environ.get('PATH', '')}"
         for k in ("SWARMCTL_SWARM", "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT"):
             os.environ.pop(k, None)
 
@@ -935,6 +944,121 @@ class TestCli(unittest.TestCase):
         st = json.loads(r_status.stdout)
         self.assertEqual(st["head_seq"], 2)
         self.assertEqual([w["name"] for w in st["workers"]], ["wsym"])
+
+    def test_config_interactive_noninteractive_set_show_and_resolve_seat(self) -> None:
+        # 1. --non-interactive writes default user config (0600) without initialized swarm
+        code, out, err = self._run_cli(["config", "--non-interactive", "--json"], cwd=Path(self.tmp.name))
+        self.assertEqual(code, 0, err)
+        cfg = json.loads(out)
+        self.assertEqual(cfg["default_runner"], "claude")
+        self.assertEqual(cfg["review_policy"], "cross-vendor-if-available")
+        cfg_file = self.home / ".config" / "ai-plugins" / "config.json"
+        self.assertTrue(cfg_file.is_file())
+        self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
+
+        # 2. Interactive setup via stdin updates runners & review_policy
+        with patch.object(sys, "stdin", io.StringIO("y\nn\nn\nn\nsame-family-ok\n")):
+            code, out, err = self._run_cli(["config", "--json"], cwd=Path(self.tmp.name))
+        self.assertEqual(code, 0, err)
+        cfg2 = json.loads(out)
+        self.assertTrue(cfg2["runners"]["codex"]["enabled"])
+        self.assertEqual(cfg2["review_policy"], "same-family-ok")
+
+        # 3. --set updates dotted keys & --show outputs merged 4-layer config
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "config",
+            "--set", "review_policy=cross-vendor-if-available",
+            "--set", "runners.codex.enabled=false",
+            "--show", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        shown = json.loads(out)
+        self.assertEqual(shown["review_policy"], "cross-vendor-if-available")
+        self.assertFalse(shown["runners"]["codex"]["enabled"])
+
+        # Invalid --set syntax or invalid config value exits 1
+        code, _, err = self._run_cli(["config", "--set", "missing_equals"])
+        self.assertEqual(code, 1)
+        code, _, err = self._run_cli(["config", "--set", "review_policy=invalid_policy"])
+        self.assertEqual(code, 1)
+
+        # 4. --resolve-seat falls back to same-family when codex is disabled, and fails under strict-cross-vendor (EDGE-1)
+        code, out, err = self._run_cli(
+            ["--repo", str(self.repo), "config", "--resolve-seat", "reviewer", "--review-for", "claude", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        seat = json.loads(out)
+        self.assertEqual((seat["runner"], seat["model"], seat["same_family_fallback"]), ("claude", "sonnet", True))
+
+        self._run_cli(["config", "--set", "review_policy=strict-cross-vendor"])
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "config", "--resolve-seat", "reviewer", "--review-for", "claude"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("swarmctl config", err)
+
+    def test_inspect_resume_init_worktree_hygiene_and_no_900(self) -> None:
+        # EDGE-9: zero hardcoded 900.0 in cli.py
+        cli_src = (Path(__file__).resolve().parents[1] / "swarmctl" / "cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("900.0", cli_src)
+
+        ext_root = (Path(self.tmp.name) / "ext_wt").resolve()
+        code, out, err = self._run_cli(
+            ["--repo", str(self.repo), "init", "--worktree-root", str(ext_root), "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        meta = json.loads(out)
+        self.assertEqual(meta["worktree_root"], str(ext_root))
+        self.assertTrue((self.repo / ".swarm" / ".gdignore").is_file())
+        self.assertTrue((ext_root / ".gdignore").is_file())
+        excl = _git(self.repo, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+        excl_path = Path(excl) if Path(excl).is_absolute() else (self.repo / excl)
+        self.assertIn("/.swarm/", excl_path.read_text(encoding="utf-8").splitlines())
+
+        # Add w1 + forked w2 (with transcript_seed), record turn usage, then inspect
+        self._run_cli(["--repo", str(self.repo), "add", "w1", "--brief", "seed brief", "--no-wake"])
+        self._run_cli(["--repo", str(self.repo), "add", "w2", "--brief", "child", "--fork", "w1", "--no-wake"])
+        with SwarmStore(self.db_path) as store:
+            store.record_turn_usage("w2", 1, model="sonnet", input_tokens=120, output_tokens=30, cost_usd=0.015, duration_ms=500)
+            w2_tok = str(store.get_worker("w2")["worker_token"])
+
+        code, out, err = self._run_cli(["--repo", str(self.repo), "inspect", "w2", "--json"])
+        self.assertEqual(code, 0, err)
+        insp = json.loads(out)
+        self.assertEqual(insp["name"], "w2")
+        self.assertIn("seed brief", insp["transcript_seed"])
+        self.assertNotIn("worker_token", insp)
+        self.assertNotIn(w2_tok, out)
+        self.assertEqual(insp["usage_totals"]["input_tokens"], 120)
+        self.assertEqual(len(insp["turn_usage"]), 1)
+
+        code_h, out_h, err_h = self._run_cli(["--repo", str(self.repo), "inspect", "w2"])
+        self.assertEqual(code_h, 0, err_h)
+        self.assertIn("Worker: w2", out_h)
+        self.assertNotIn(w2_tok, out_h)
+
+        # Unknown worker inspect exits 1
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "inspect", "ghost"])[0], 1)
+
+        # Rate limit pause -> resume clears rate_limited_* and wakes supervisor
+        with SwarmStore(self.db_path) as store:
+            store.set_rate_limit("429 limit", "2026-12-01T00:00:00Z", worker_name="w1")
+            self.assertEqual(store.claim_runnable_workers(), [])
+
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_wake:
+            code, out, err = self._run_cli(["--repo", str(self.repo), "resume", "--json"])
+            self.assertEqual(code, 0, err)
+            resumed = json.loads(out)
+            self.assertEqual(resumed["rate_limited_at"], "")
+            self.assertEqual(resumed["rate_limit_reason"], "")
+            mock_wake.assert_called_once_with(self.swarm_dir)
+
+        # Worker mode blocks config, inspect, and resume
+        w_env = {"SWARMCTL_ROLE": "worker", "SWARMCTL_AGENT": "w2", "SWARMCTL_WORKER_TOKEN": w2_tok}
+        for sub_argv in (["config", "--show"], ["inspect", "w1"], ["resume"]):
+            c_w, _, err_w = self._run_cli(["--repo", str(self.repo), *sub_argv], env=w_env)
+            self.assertEqual(c_w, 1)
+            self.assertIn("Worker role cannot execute", err_w)
 
 
 if __name__ == "__main__":

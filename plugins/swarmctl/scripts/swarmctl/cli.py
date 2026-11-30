@@ -1,11 +1,15 @@
 """UNIX CLI subcommands, worker-role auth guardrails, and output formatting (`ADR-5`, `BR-5`, `BR-7`, `INV-7`, `INV-8`)."""
 from __future__ import annotations
 
-import argparse, fcntl, json, math, os, re, signal, sqlite3, subprocess, sys, time
+import argparse, fcntl, io, json, math, os, re, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, get_adapter
+from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
+from .config import (
+    ROLES, _deep_merge, _read_layer, default_config, load_config, preflight_runner,
+    resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
+)
 from .store import SwarmStore, _public_worker, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
 from .worktree import WorkspaceManager
@@ -128,7 +132,15 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(fl, **kw)  # type: ignore[arg-type]
     sub = p.add_subparsers(dest="subcommand", required=True)
     _add_sub(sub, "init", ("--title", {"default": ""}), ("--runner", {"default": "claude"}), ("--model", {"default": ""}),
-             ("--max-concurrent", {"type": int, "default": 4}), ("--max-turns", {"type": int, "default": 25}))
+             ("--max-concurrent", {"type": int, "default": 4}), ("--max-turns", {"type": int, "default": 25}),
+             ("--worktree-root", {"default": None, "dest": "worktree_root"}))
+    _add_sub(sub, "config", ("--show", {"action": "store_true", "default": False}),
+             ("--non-interactive", {"action": "store_true", "default": False, "dest": "non_interactive"}),
+             ("--set", {"action": "append", "default": None, "dest": "set_kv"}),
+             ("--resolve-seat", {"choices": list(ROLES), "default": None, "dest": "resolve_seat"}),
+             ("--review-for", {"default": None, "dest": "review_for"}))
+    _add_sub(sub, "inspect", ("name", {}))
+    _add_sub(sub, "resume", ("--no-wake", {"action": "store_true", "default": False}))
     _add_sub(sub, "add", ("name", {}), ("--brief", {"required": True}), ("--workspace", {"choices": ["inherit", "share"], "default": "inherit"}),
              ("--model", {"default": None}), ("--runner", {"default": None}), ("--fork", {"default": None}),
              ("--unsafe", {"action": "store_true", "default": False}), ("--no-wake", {"action": "store_true", "default": False}))
@@ -149,7 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sub(sub, "tail", ("--since", {"type": int, "default": None}), ("--follow", {"action": "store_true", "default": False}),
              ("--poll-sec", {"type": float, "default": 0.2}))
     _add_sub(sub, "supervise", ("--daemon", {"action": "store_true", "default": False}), ("--idle-timeout", {"type": float, "default": 60.0}),
-             ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": 900.0}),
+             ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),
              ("--kill-grace", {"type": float, "default": 3.0}))
     _add_sub(sub, "mcp", ("--agent", {"default": None}), ("--role", {"choices": ["coordinator", "worker"], "default": None}))
     return p
@@ -249,14 +261,63 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 print(f"warning: post-kill supervisor check failed: {exc}", file=sys.stderr)
 
 
+def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    if args.set_kv:
+        u_path = user_config_path()
+        cfg = validate_config(_deep_merge(default_config(), _read_layer(u_path))) if u_path.exists() else default_config()
+        for item in args.set_kv:
+            if "=" not in str(item):
+                raise ValueError(f"--set requires KEY=VALUE, got {item!r}")
+            k_raw, v_raw = str(item).split("=", 1)
+            keys = [p.strip() for p in k_raw.split(".") if p.strip()]
+            if not keys:
+                raise ValueError(f"Invalid --set key: {k_raw!r}")
+            try:
+                val: Any = json.loads(v_raw)
+            except ValueError:
+                val = v_raw
+            cur: Any = cfg
+            for k in keys[:-1]:
+                if not isinstance(cur.get(k), dict):
+                    cur[k] = {}
+                cur = cur[k]
+            cur[keys[-1]] = val
+        saved = save_user_config(cfg)
+        if not args.show and not args.resolve_seat:
+            _emit(load_config(repo_root), as_json, lambda _: print(f"saved {saved}", flush=True))
+            return 0
+    if args.resolve_seat:
+        cfg = load_config(repo_root)
+        builder = args.review_for or str(cfg.get("default_runner") or "claude")
+        seat = resolve_review_seat(cfg, args.resolve_seat, builder)
+        data = {"role": args.resolve_seat, "builder_runner": builder, "runner": seat.runner,
+                "model": seat.model, "same_family_fallback": seat.same_family_fallback}
+        _emit(data, as_json, lambda d: print(
+            f"role={d['role']} runner={d['runner']} model={d['model']} same_family_fallback={d['same_family_fallback']}", flush=True))
+        return 0
+    if args.show:
+        _emit(load_config(repo_root), as_json, lambda c: print(json.dumps(c, indent=2, sort_keys=True), flush=True))
+        return 0
+    in_s = io.StringIO("") if args.non_interactive else sys.stdin
+    out_s = io.StringIO() if as_json else sys.stdout
+    cfg = run_interactive_setup(in_s, out_s)
+    if as_json:
+        _emit(cfg, True)
+    return 0
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     cmd = str(args.subcommand)
     as_json = bool(args.json_global or getattr(args, "json_sub", False))
     swarm_id = args.swarm if args.swarm is not None else (os.environ.get("SWARMCTL_SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
-    if worker_mode and cmd in ("init", "add", "model", "kill", "title", "supervise"):
+    if worker_mode and cmd in ("init", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume"):
         raise PermissionError(f"Worker role cannot execute `swarmctl {cmd}`")
+
+    if cmd == "config":
+        return _handle_config(args, as_json)
 
     if cmd == "models":
         if args.repo is not None:
@@ -303,13 +364,29 @@ def _dispatch(args: argparse.Namespace) -> int:
         get_adapter(args.runner)
         if args.model:
             _validate_cli_arg(args.model, "model")
+        cfg = load_config(repo_root)
+        wt_root = str(args.worktree_root if args.worktree_root is not None else (cfg.get("swarmctl", {}).get("worktree_root") or ""))
+        WorkspaceManager().ensure_repo_hygiene(repo_root, worktree_root=wt_root or None)
         with SwarmStore(swarm_dir / "board.db") as store:
             meta = store.init_swarm(swarm_id, str(repo_root), title=args.title, default_runner=args.runner,
-                                    default_model=args.model, max_concurrent=args.max_concurrent, max_turns=args.max_turns)
+                                    default_model=args.model, max_concurrent=args.max_concurrent,
+                                    max_turns=args.max_turns, worktree_root=wt_root)
         _emit(meta, as_json, lambda m: print(f"Initialized swarm {m['swarm_id']!r} at {swarm_dir}", flush=True))
         return 0
 
     with _open_existing_store(swarm_dir) as store:
+        if cmd == "inspect":
+            _emit(store.inspect_worker(args.name), as_json, lambda w: print(
+                f"Worker: {w['name']} ({w['state']}, {w['runner']} {_sanitize_human(w['model'])})\n"
+                f"  turns: {w['turn_count']} (logged={w['usage_totals']['turns']} cost=${w['usage_totals']['cost_usd']:.4f})\n"
+                f"  timeout: {w['timeout_sec']}s (stall={w['stall_timeout_sec']}s)", flush=True))
+            return 0
+        if cmd == "resume":
+            meta = store.clear_rate_limit()
+            if not args.no_wake:
+                _wake_supervisor_best_effort(swarm_dir)
+            _emit(meta, as_json, lambda m: print(f"Resumed swarm {m['swarm_id']!r}", flush=True))
+            return 0
         if cmd == "title":
             _emit(store.set_title(args.title), as_json, lambda m: print(f"Swarm {m['swarm_id']}: {_sanitize_human(m['title'])}", flush=True))
             return 0
@@ -442,12 +519,13 @@ def _dispatch(args: argparse.Namespace) -> int:
                 return 0
         if cmd == "supervise":
             store.get_meta()
-            kw = dict(
+            kw: dict[str, Any] = dict(
                 idle_timeout_sec=_finite_float(args.idle_timeout, "--idle-timeout", min_val=0.0),
                 tick_sec=_finite_float(args.tick_sec, "--tick-sec", min_val=0.0, strict_gt=True),
-                turn_timeout_sec=_finite_float(args.turn_timeout, "--turn-timeout", min_val=0.0, strict_gt=True),
                 kill_grace_sec=_finite_float(args.kill_grace, "--kill-grace", min_val=0.0),
             )
+            if args.turn_timeout is not None:
+                kw["turn_timeout_sec"] = _finite_float(args.turn_timeout, "--turn-timeout", min_val=0.0, strict_gt=True)
             if args.daemon:
                 pid = _safe_ensure_supervisor(swarm_dir, **kw)
                 _emit({"pid": pid, "already_running": pid is None}, as_json,
