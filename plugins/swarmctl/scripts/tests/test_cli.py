@@ -1060,6 +1060,133 @@ class TestCli(unittest.TestCase):
             self.assertEqual(c_w, 1)
             self.assertIn("Worker role cannot execute", err_w)
 
+    def test_add_role_preflight_timeouts_allow_write_subagents_and_review_for(self) -> None:
+        self._run_cli(["--repo", str(self.repo), "init"])
+
+        # EDGE-1: unconfigured codex fails <2s pre-worktree with swarmctl config hint
+        t0 = time.monotonic()
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wcodex", "--brief", "b", "--runner", "codex", "--workspace", "share", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIn("swarmctl config", err)
+        self.assertFalse((self.swarm_dir / "worktrees" / "wcodex").exists())
+        with SwarmStore(self.db_path) as st:
+            self.assertIsNone(st.get_worker("wcodex"))
+
+        # EDGE-2: invalid --allow-write ../escape.md rejected pre-worktree even in share mode
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wesc", "--brief", "b", "--allow-write", "../escape.md", "--workspace", "share", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse((self.swarm_dir / "worktrees" / "wesc").exists())
+
+        # Invalid --timeout / --stall-timeout rejected
+        for bad_flags in (["--timeout", "0"], ["--timeout", "-5"], ["--stall-timeout", "0"]):
+            code, _, _ = self._run_cli(["--repo", str(self.repo), "add", "wbad", "--brief", "b", *bad_flags, "--no-wake"])
+            self.assertEqual(code, 1)
+
+        # --role builder resolves runner=claude, model=sonnet, timeout_sec=2400.0; repeatable --allow-write & --allow-subagents persist
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wbld", "--brief", "build it", "--role", "builder",
+            "--allow-write", "docs/specs/a.md", "--allow-write", ".loop/a/plan.md",
+            "--allow-subagents", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        wbld = json.loads(out)
+        self.assertEqual((wbld["runner"], wbld["model"], wbld["timeout_sec"], wbld["stall_timeout_sec"]),
+                         ("claude", "sonnet", 2400.0, 180.0))
+        self.assertEqual(json.loads(wbld["allow_write_json"]), ["docs/specs/a.md", ".loop/a/plan.md"])
+        self.assertEqual(wbld["allow_subagents"], 1)
+
+        # Explicit --timeout > role timeout > default 1800.0
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wovr", "--brief", "b", "--role", "builder",
+            "--timeout", "3600", "--stall-timeout", "90", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        wovr = json.loads(out)
+        self.assertEqual((wovr["timeout_sec"], wovr["stall_timeout_sec"]), (3600.0, 90.0))
+
+        # --review-for resolves seat via resolve_review_seat (and fails under strict-cross-vendor when no 2nd runner)
+        code, out, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wrev", "--brief", "review", "--review-for", "claude", "--no-wake", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual((json.loads(out)["runner"], json.loads(out)["model"]), ("claude", "sonnet"))
+
+        self._run_cli(["config", "--set", "review_policy=strict-cross-vendor"])
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wrev2", "--brief", "review", "--review-for", "claude", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("swarmctl config", err)
+
+    def test_add_and_kill_branch_owned_detach_rescue_and_external_worktree_root(self) -> None:
+        ext_root = (Path(self.tmp.name) / "wt_ext").resolve()
+        self._run_cli(["--repo", str(self.repo), "init", "--worktree-root", str(ext_root)])
+
+        # 1. 48-char worker name + --branch slice/demo creates branch_owned=0 worktree under external worktree_root (CUJ-4)
+        w48 = "w" + "a" * 47
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", w48, "--brief", "user branch work",
+            "--workspace", "share", "--branch", "slice/demo", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        w_data = json.loads(out)
+        self.assertEqual(w_data["branch_name"], "slice/demo")
+        self.assertEqual(w_data["branch_owned"], 0)
+        self.assertEqual(Path(w_data["workspace_path"]), ext_root / "default" / w48)
+
+        # Split-brain checkout of slice/demo refused (EDGE-5)
+        code, _, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wsplit", "--brief", "dup branch",
+            "--workspace", "share", "--branch", "slice/demo", "--no-wake",
+        ])
+        self.assertEqual(code, 1)
+        self.assertIn("already checked out", err)
+
+        # Rollback on DB failure with --branch slice/keep preserves user branch slice/keep
+        _git(self.repo, "branch", "slice/keep")
+        code, _, _ = self._run_cli([
+            "--repo", str(self.repo), "add", "wroll", "--brief", "rollback test",
+            "--workspace", "share", "--branch", "slice/keep", "--fork", "nonexistent", "--no-wake",
+        ])
+        self.assertEqual(code, 1)
+        self.assertEqual(_git(self.repo, "show-ref", "--verify", "refs/heads/slice/keep").returncode, 0)
+
+        # Killing worker on --branch slice/demo removes worktree but NEVER deletes slice/demo (EDGE-5)
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", w48, "--force", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse((ext_root / "default" / w48).exists())
+        self.assertEqual(_git(self.repo, "show-ref", "--verify", "refs/heads/slice/demo").returncode, 0)
+
+        # 2. --detach worktree with unreferenced commit: non-force kill refuses in waiting state; --force rescues ref (EDGE-5)
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wdet", "--brief", "detached work",
+            "--workspace", "share", "--detach", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        wt_det = Path(json.loads(out)["workspace_path"])
+        (wt_det / "detached.txt").write_text("rescue me\n", encoding="utf-8")
+        _git(wt_det, "add", "detached.txt")
+        _git(wt_det, "commit", "-m", "detached commit")
+        det_sha = _git(wt_det, "rev-parse", "HEAD").stdout.strip()
+
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "wdet"])
+        self.assertEqual(code, 1)
+        self.assertIn("refs/swarm-rescue/", err)
+        self.assertTrue(wt_det.exists())
+        with SwarmStore(self.db_path) as st:
+            self.assertEqual(st.get_worker("wdet")["state"], "waiting")
+
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "wdet", "--force", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse(wt_det.exists())
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/swarm-rescue/").stdout
+        self.assertIn(det_sha, refs)
+
 
 if __name__ == "__main__":
     unittest.main()

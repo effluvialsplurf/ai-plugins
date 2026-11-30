@@ -18,3 +18,5 @@ Read this file first after a compaction or fresh session. Keep entries to 1 line
 ## Progress Log
 - `2026-11-30` initialized `cli-config-add-flags` on `slice/cli-config-add-flags` (from `epic/swarmctl-v2`)
 - `2026-11-30` drafted `docs/specs/cli-config-add-flags.md` (74 lines) and `.loop/cli-config-add-flags/goldfish-report.md`
+- `2026-11-30` C1 (`fbe86f0`): wired `config`/`inspect`/`resume` CLI subcommands, `init --worktree-root` + `ensure_repo_hygiene`, and dropped hardcoded `900.0` (`gate: PASS 225 tests`)
+- `2026-11-30` C2: wired `add` v2 flags (`--role`, `--review-for`, `--branch`, `--detach`, `--timeout`, `--stall-timeout`, `--allow-write`, `--allow-subagents`), pre-worktree `preflight_runner`, `create_v2`, and `kill` `branch_owned`/detach guards

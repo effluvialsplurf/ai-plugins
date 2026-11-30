@@ -143,6 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sub(sub, "resume", ("--no-wake", {"action": "store_true", "default": False}))
     _add_sub(sub, "add", ("name", {}), ("--brief", {"required": True}), ("--workspace", {"choices": ["inherit", "share"], "default": "inherit"}),
              ("--model", {"default": None}), ("--runner", {"default": None}), ("--fork", {"default": None}),
+             ("--role", {"choices": list(ROLES), "default": None}), ("--review-for", {"default": None, "dest": "review_for"}),
+             ("--branch", {"default": None}), ("--detach", {"action": "store_true", "default": False}),
+             ("--timeout", {"type": float, "default": None}), ("--stall-timeout", {"type": float, "default": None, "dest": "stall_timeout"}),
+             ("--allow-write", {"action": "append", "default": None, "dest": "allow_write"}),
+             ("--allow-subagents", {"action": "store_true", "default": False, "dest": "allow_subagents"}),
              ("--unsafe", {"action": "store_true", "default": False}), ("--no-wake", {"action": "store_true", "default": False}))
     _add_sub(sub, "status")
     _add_sub(sub, "models", ("--all", {"action": "store_true", "default": False, "dest": "all_models"}))
@@ -169,7 +174,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, timeout: float) -> dict[str, Any]:
     _finite_float(timeout, "--timeout", min_val=0.0)
-    repo_root, wm = Path(store.get_meta()["repo_root"]).resolve(), WorkspaceManager()
+    meta, wm = store.get_meta(), WorkspaceManager()
+    repo_root, wt_root = Path(meta["repo_root"]).resolve(), (str(meta.get("worktree_root") or "") or None)
     w = store.get_worker(name)
     if w is None:
         raise ValueError(f"Unknown worker: {name!r}")
@@ -180,6 +186,7 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
         is_clean, dirty_out = wm.verify_clean(wt_path)
         if not is_clean:
             raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {wt_path} (merge changes or pass --force):\n{dirty_out}")
+        wm._guard_detached_head(repo_root, wt_path, False)
     swarm_dir.mkdir(parents=True, exist_ok=True)
     lock_f = open(swarm_dir / "supervisor.lock", "a+", encoding="utf-8")
     holds_lock, should_wake = False, False
@@ -198,7 +205,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 curr = store.get_worker(name)
                 if curr is not None and curr["state"] == "killed":
                     if force and curr["workspace_mode"] == "share":
-                        wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True)
+                        wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True,
+                                  branch_owned=bool(curr.get("branch_owned", 1)), worktree_root=wt_root)
                     return _public_worker(curr)
                 try:
                     fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -215,7 +223,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
         curr_wt = Path(w_curr["workspace_path"])
         if w_curr["state"] == "killed":
             if force and w_curr["workspace_mode"] == "share":
-                wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=True)
+                wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=True,
+                          branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
                 should_wake = True
                 return _public_worker(w_curr)
             raise ValueError(f"Worker {name!r} is already killed")
@@ -223,6 +232,7 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
             is_clean, dirty_out = wm.verify_clean(curr_wt)
             if not is_clean:
                 raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {curr_wt} (merge changes or pass --force):\n{dirty_out}")
+            wm._guard_detached_head(repo_root, curr_wt, False)
         pid = int(w_curr["pid"] or 0)
         tok = str(w_curr["worker_token"])
         if pid > 0 and _is_pid_alive(pid) and not _verify_pid_worker_token(pid, tok):
@@ -244,7 +254,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 if _is_pid_alive(pid):
                     raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
         if w_curr["workspace_mode"] == "share":
-            wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=force)
+            wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=force,
+                      branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
         return store.mark_killed(name)
     finally:
         if holds_lock:
@@ -407,27 +418,46 @@ def _dispatch(args: argparse.Namespace) -> int:
             existing = store.get_worker(args.name)
             if existing is not None and existing["state"] != "killed":
                 raise ValueError(f"Worker {args.name!r} already exists in state {existing['state']!r}")
-            meta = store.get_meta()
-            resolved_runner = args.runner or str(meta["default_runner"])
-            resolved_model = str(meta["default_model"]) if args.model is None else _validate_cli_arg(args.model, "model")
+            meta, cfg = store.get_meta(), load_config(repo_root)
+            role_spec = (cfg.get("roles") or {}).get(args.role) or {} if args.role else {}
+            if args.review_for is not None:
+                seat = resolve_review_seat(cfg, args.role or "reviewer", args.review_for)
+                resolved_runner = args.runner or seat.runner
+                resolved_model = _validate_cli_arg(args.model, "model") if args.model is not None else seat.model
+            else:
+                resolved_runner = args.runner or str(role_spec.get("runner") or meta["default_runner"])
+                resolved_model = (_validate_cli_arg(args.model, "model") if args.model is not None
+                                  else str(role_spec.get("model") or meta["default_model"]))
             if resolved_model:
                 _validate_cli_arg(resolved_model, "model")
+            sw_cfg = cfg.get("swarmctl") or {}
+            t_sec = (_finite_float(args.timeout, "--timeout", min_val=0.0, strict_gt=True) if args.timeout is not None
+                     else float(role_spec.get("timeout_sec") or sw_cfg.get("default_timeout_sec") or 1800.0))
+            s_sec = (_finite_float(args.stall_timeout, "--stall-timeout", min_val=0.0, strict_gt=True) if args.stall_timeout is not None
+                     else float(sw_cfg.get("stall_timeout_sec") or 180.0))
+            allow_w = tuple(_validate_write_path(p) for p in (args.allow_write or ()))
+            preflight_runner(resolved_runner, cfg)
             perm_mode = "unsafe" if args.unsafe else ("readonly" if args.workspace == "inherit" else "edit")
             get_adapter(resolved_runner).build_command(TurnRequest(
                 swarm_id=swarm_id, worker_name=args.name, worker_token="dry-run-token", runner=resolved_runner,
                 model=resolved_model, workspace_path=str(repo_root), permission_mode=perm_mode, session_id="",
-                fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0))
-            wm = WorkspaceManager()
-            wt_path, branch = wm.create(repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id)
+                fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0,
+                timeout_sec=t_sec, allow_write=allow_w, allow_subagents=bool(args.allow_subagents), swarm_dir=str(swarm_dir)))
+            wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or sw_cfg.get("worktree_root") or "") or None)
+            wt_path, branch, b_owned = wm.create_v2(
+                repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id,
+                branch=args.branch, detach=bool(args.detach), worktree_root=wt_root)
             created_wt = args.workspace == "share"
             try:
-                raw_w = store.add_worker(args.name, args.brief, runner=resolved_runner, model=resolved_model,
-                                         workspace_mode=args.workspace, workspace_path=str(wt_path),
-                                         branch_name=branch, permission_mode=perm_mode, fork_from=args.fork)
+                raw_w = store.add_worker(
+                    args.name, args.brief, runner=resolved_runner, model=resolved_model,
+                    workspace_mode=args.workspace, workspace_path=str(wt_path), branch_name=branch,
+                    permission_mode=perm_mode, fork_from=args.fork, timeout_sec=t_sec, stall_timeout_sec=s_sec,
+                    branch_owned=int(b_owned), allow_write=allow_w, allow_subagents=int(bool(args.allow_subagents)))
             except Exception:
                 if created_wt:
                     try:
-                        wm.remove(repo_root, wt_path, branch, "share", force=True)
+                        wm.remove(repo_root, wt_path, branch, "share", force=True, branch_owned=b_owned, worktree_root=wt_root)
                     except Exception:
                         pass
                 raise
