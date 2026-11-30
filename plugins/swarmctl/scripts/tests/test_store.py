@@ -27,13 +27,14 @@ class TestSwarmStore(unittest.TestCase):
         self.assertEqual(validate_ident("default", "swarm"), "default")
         self.assertEqual(validate_ident("s_1-a", "swarm"), "s_1-a")
         self.assertEqual(validate_ident("worker-1", "worker"), "worker-1")
+        self.assertEqual(validate_ident("a" * 48, "worker"), "a" * 48)
 
         for bad_swarm in ["", "../evil", "UPPER", "-start", "_start", "a" * 33, "bad/id", "default\n", "s1\r\n"]:
             with self.assertRaises(ValueError, msg=f"expected failure for {bad_swarm!r}"):
                 validate_ident(bad_swarm, "swarm")
 
         for bad_worker in [
-            "", "../evil", "UPPER", "-w", "a" * 25, "all", "coordinator", "system",
+            "", "../evil", "UPPER", "-w", "a" * 49, "all", "coordinator", "system",
             "w1\n", "coordinator\n", "all\n", "system\n",
         ]:
             with self.assertRaises(ValueError, msg=f"expected failure for {bad_worker!r}"):
@@ -42,8 +43,9 @@ class TestSwarmStore(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_ident("valid", "unknown_kind")
 
-        mentions = parse_mentions("hi @worker-1, email user@example.com, @all and @worker-1 again (@UPPER ignored)")
-        self.assertEqual(mentions, ["worker-1", "all"])
+        long_name = "w" + ("_x" * 23) + "9"  # 48 chars
+        mentions = parse_mentions(f"hi @worker-1, @{long_name}, email user@example.com, @all and @worker-1 again (@UPPER @{'z'*49} ignored)")
+        self.assertEqual(mentions, ["worker-1", long_name, "all"])
 
     def test_init_add_worker_and_read_board_modes(self) -> None:
         with self.assertRaises(RuntimeError):
@@ -272,16 +274,29 @@ class TestSwarmStore(unittest.TestCase):
         self.assertIn("=== Initial Brief ===", child_cross["transcript_seed"])
         self.assertEqual(self.store.get_transcript_seed("parent", max_bytes=-5), "")
 
-        # Coordinator fork also populates transcript_seed; unknown fork_from fails
+        #Coordinator fork also populates transcript_seed; unknown fork_from fails
         child_coord = self.store.add_worker("child-coord", "help coord", fork_from="coordinator")
         self.assertTrue(child_coord["transcript_seed"].startswith("=== Initial Brief ==="))
+        # EDGE-7: list_workers and read_board(status=True) strip transcript_seed; get_worker_internal keeps it
+        for pub_w in self.store.list_workers():
+            self.assertNotIn("transcript_seed", pub_w)
+            self.assertNotIn("worker_token", pub_w)
+        for pub_w in self.store.read_board(status=True)["workers"]:
+            self.assertNotIn("transcript_seed", pub_w)
+            self.assertNotIn("worker_token", pub_w)
+        internal_cross = self.store.get_worker_internal("child-cross")
+        assert internal_cross is not None
+        self.assertIn("=== Initial Brief ===", internal_cross["transcript_seed"])
+        self.assertTrue(internal_cross["worker_token"])
+
         with self.assertRaises(ValueError):
             self.store.add_worker("child-bad", "bad fork", fork_from="missing-worker")
 
         # Claim and complete turn 1 on child-cross -> clears transcript_seed
         claimed_cross = [w for w in self.store.claim_runnable_workers() if w["name"] == "child-cross"][0]
         done_cross = self.store.complete_turn("child-cross", delivered_max_seq=claimed_cross["delivered_max_seq"])
-        self.assertEqual(done_cross["transcript_seed"], "")
+        self.assertNotIn("transcript_seed", done_cross)
+        self.assertEqual(self.store.get_worker_internal("child-cross")["transcript_seed"], "")
 
         # Complete child-coord turn too so board is idle
         for w in list(self.store.list_workers()):
@@ -322,6 +337,81 @@ class TestSwarmStore(unittest.TestCase):
             self.store.switch_model("child-same", "opus")
         with self.assertRaises(ValueError):
             self.store.mark_killing("child-same")
+
+    def test_v1_to_v2_concurrent_migration_and_v2_worker_fields(self) -> None:
+        v1_db = self.root / ".swarm" / "legacy" / "board.db"
+        v1_db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(v1_db))
+        conn.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK(id = 1), swarm_id TEXT NOT NULL,
+              title TEXT DEFAULT '', repo_root TEXT NOT NULL, default_runner TEXT DEFAULT 'claude',
+              default_model TEXT DEFAULT '', max_concurrent INTEGER DEFAULT 4, max_turns INTEGER DEFAULT 25);
+            CREATE TABLE workers (name TEXT PRIMARY KEY, runner TEXT NOT NULL, model TEXT DEFAULT '',
+              state TEXT NOT NULL CHECK(state IN ('waiting','working','killing','stopped','killed')),
+              workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('inherit','share')),
+              workspace_path TEXT NOT NULL, branch_name TEXT DEFAULT '',
+              permission_mode TEXT NOT NULL CHECK(permission_mode IN ('readonly','edit','unsafe')),
+              session_id TEXT DEFAULT '', fork_session_id TEXT DEFAULT '', transcript_seed TEXT DEFAULT '',
+              worker_token TEXT NOT NULL, last_seen_seq INTEGER DEFAULT 0, turn_count INTEGER DEFAULT 0,
+              pid INTEGER, last_error TEXT DEFAULT '', updated_at TEXT NOT NULL);
+            CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
+              body TEXT NOT NULL, mentions_json TEXT NOT NULL, created_at TEXT NOT NULL);
+            INSERT INTO meta VALUES (1, 'legacy', 'Old Title', '/tmp/repo', 'claude', 'sonnet', 4, 25);
+            INSERT INTO workers VALUES ('old-w', 'claude', 'sonnet', 'waiting', 'inherit', '/tmp/repo', '',
+              'readonly', 'sid-1', '', 'old-seed', 'tok-1', 1, 2, NULL, '', '2026-11-30T00:00:00Z');
+            """
+        )
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+        conn.close()
+
+        barrier = threading.Barrier(16)
+        errors: list[Exception] = []
+
+        def open_and_check() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                with SwarmStore(v1_db) as st:
+                    m = st.get_meta()
+                    w = st.get_worker_internal("old-w")
+                    if m["supervisor_version"] != 2 or w is None or w["timeout_sec"] != 1800.0:
+                        raise AssertionError(f"Unexpected migrated state: {m}, {w}")
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_and_check) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+        self.assertEqual(errors, [])
+
+        with SwarmStore(v1_db) as st:
+            ver = st._conn().execute("PRAGMA user_version").fetchone()[0]
+            self.assertEqual(ver, 2)
+            # Verify v1 CHECK constraints still enforced after additive migration
+            with self.assertRaises(sqlite3.IntegrityError):
+                with st._write_tx() as c:
+                    c.execute("UPDATE workers SET state = 'bogus' WHERE name = 'old-w'")
+            m2 = st.init_swarm("legacy", "/tmp/repo", worktree_root="/tmp/wt", supervisor_version=2)
+            self.assertEqual(m2["worktree_root"], "/tmp/wt")
+            self.assertEqual(m2["supervisor_version"], 2)
+            w48 = "w-" + ("a" * 46)
+            added = st.add_worker(
+                w48, "48-char worker", timeout_sec=2400.0, stall_timeout_sec=120.0,
+                branch_owned=False, allow_write=["docs/a.md", "b.md"], allow_subagents=True,
+            )
+            self.assertEqual(added["timeout_sec"], 2400.0)
+            self.assertEqual(added["stall_timeout_sec"], 120.0)
+            self.assertEqual(added["branch_owned"], 0)
+            self.assertEqual(added["allow_write_json"], '["docs/a.md", "b.md"]')
+            self.assertEqual(added["allow_subagents"], 1)
+            for bad_to in (0, -5, float("nan"), float("inf"), True):
+                with self.assertRaises(ValueError):
+                    st.add_worker("w-bad-to", "brief", timeout_sec=bad_to)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    st.add_worker("w-bad-stall", "brief", stall_timeout_sec=bad_to)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

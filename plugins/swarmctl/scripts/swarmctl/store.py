@@ -3,13 +3,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import hmac, json, re, secrets, sqlite3, threading
+import hmac, json, math, re, secrets, sqlite3, threading
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 SWARM_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
-WORKER_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,23}\Z")
-MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,23})(?![A-Za-z0-9_-])")
+WORKER_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,47})(?![A-Za-z0-9_-])")
 RESERVED_WORKER_NAMES = frozenset({"all", "coordinator", "system"})
 UNAUTH_SENDERS = frozenset({"coordinator", "system", "human"})
 VALID_STATES = frozenset({"waiting", "working", "killing", "stopped", "killed"})
@@ -17,10 +17,24 @@ VALID_WORKSPACE_MODES = frozenset({"inherit", "share"})
 VALID_PERMISSION_MODES = frozenset({"readonly", "edit", "unsafe"})
 MAX_SEED_BYTES = 4096
 
+_META_V2_COLS = (
+    ("worktree_root", "TEXT DEFAULT ''"), ("supervisor_version", "INTEGER DEFAULT 2"),
+    ("rate_limited_at", "TEXT DEFAULT ''"), ("rate_limited_until", "TEXT DEFAULT ''"),
+    ("rate_limit_reason", "TEXT DEFAULT ''"),
+)
+_WORKER_V2_COLS = (
+    ("timeout_sec", "REAL DEFAULT 1800.0"), ("stall_timeout_sec", "REAL DEFAULT 180.0"),
+    ("branch_owned", "INTEGER DEFAULT 1"), ("allow_write_json", "TEXT DEFAULT '[]'"),
+    ("allow_subagents", "INTEGER DEFAULT 0"), ("turn_started_at", "TEXT DEFAULT ''"),
+    ("turn_start_seq", "INTEGER DEFAULT 0"), ("log_offset", "INTEGER DEFAULT 0"),
+    ("last_activity_at", "TEXT DEFAULT ''"),
+)
 _SCHEMA_STMTS = (
     """CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK(id = 1), swarm_id TEXT NOT NULL,
       title TEXT DEFAULT '', repo_root TEXT NOT NULL, default_runner TEXT DEFAULT 'claude',
-      default_model TEXT DEFAULT '', max_concurrent INTEGER DEFAULT 4, max_turns INTEGER DEFAULT 25)""",
+      default_model TEXT DEFAULT '', max_concurrent INTEGER DEFAULT 4, max_turns INTEGER DEFAULT 25,
+      worktree_root TEXT DEFAULT '', supervisor_version INTEGER DEFAULT 2,
+      rate_limited_at TEXT DEFAULT '', rate_limited_until TEXT DEFAULT '', rate_limit_reason TEXT DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS workers (name TEXT PRIMARY KEY, runner TEXT NOT NULL, model TEXT DEFAULT '',
       state TEXT NOT NULL CHECK(state IN ('waiting','working','killing','stopped','killed')),
       workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('inherit','share')),
@@ -28,14 +42,35 @@ _SCHEMA_STMTS = (
       permission_mode TEXT NOT NULL CHECK(permission_mode IN ('readonly','edit','unsafe')),
       session_id TEXT DEFAULT '', fork_session_id TEXT DEFAULT '', transcript_seed TEXT DEFAULT '',
       worker_token TEXT NOT NULL, last_seen_seq INTEGER DEFAULT 0, turn_count INTEGER DEFAULT 0,
-      pid INTEGER, last_error TEXT DEFAULT '', updated_at TEXT NOT NULL)""",
+      pid INTEGER, last_error TEXT DEFAULT '', updated_at TEXT NOT NULL,
+      timeout_sec REAL DEFAULT 1800.0, stall_timeout_sec REAL DEFAULT 180.0, branch_owned INTEGER DEFAULT 1,
+      allow_write_json TEXT DEFAULT '[]', allow_subagents INTEGER DEFAULT 0, turn_started_at TEXT DEFAULT '',
+      turn_start_seq INTEGER DEFAULT 0, log_offset INTEGER DEFAULT 0, last_activity_at TEXT DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
       body TEXT NOT NULL, mentions_json TEXT NOT NULL, created_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS turn_usage (id INTEGER PRIMARY KEY AUTOINCREMENT,
+      worker_name TEXT NOT NULL, turn_no INTEGER NOT NULL, model TEXT DEFAULT '',
+      input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
+      cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0,
+      cost_usd REAL DEFAULT 0.0, duration_ms INTEGER DEFAULT 0,
+      exit_code INTEGER DEFAULT 0, created_at TEXT NOT NULL)""",
+    """CREATE VIEW IF NOT EXISTS worker_usage_totals AS
+      SELECT worker_name, COUNT(*) AS turns,
+        COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+        COALESCE(SUM(cost_usd), 0.0) AS cost_usd, COALESCE(SUM(duration_ms), 0) AS duration_ms
+      FROM turn_usage GROUP BY worker_name""",
 )
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pos_finite(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+        raise ValueError(f"{name} must be a finite number > 0")
+    return float(val)
 
 
 def validate_ident(value: str, kind: str) -> str:
@@ -57,7 +92,7 @@ def _msg_from_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _public_worker(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in dict(row).items() if k != "worker_token"}
+    return {k: v for k, v in dict(row).items() if k not in ("worker_token", "transcript_seed")}
 
 
 class SwarmStore:
@@ -66,8 +101,18 @@ class SwarmStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local, self._lock, self._conns = threading.local(), threading.Lock(), []
         with self._write_tx() as conn:
-            for stmt in _SCHEMA_STMTS:
-                conn.execute(stmt)
+            self._migrate(conn)
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        for stmt in _SCHEMA_STMTS:
+            conn.execute(stmt)
+        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 2:
+            for tbl, cols in (("meta", _META_V2_COLS), ("workers", _WORKER_V2_COLS)):
+                existing = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                for col, cdef in cols:
+                    if col not in existing:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {cdef}")
+            conn.execute("PRAGMA user_version = 2")
 
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -133,7 +178,8 @@ class SwarmStore:
     def __exit__(self, *exc: Any) -> None: self.close()
 
     def init_swarm(self, swarm_id: str, repo_root: str, title: str = "", default_runner: str = "claude",
-                   default_model: str = "", max_concurrent: int = 4, max_turns: int = 25) -> dict[str, Any]:
+                   default_model: str = "", max_concurrent: int = 4, max_turns: int = 25, *,
+                   worktree_root: str = "", supervisor_version: int = 2) -> dict[str, Any]:
         validate_ident(swarm_id, "swarm")
         if max_concurrent < 1 or max_turns < 1:
             raise ValueError("max_concurrent and max_turns must be >= 1")
@@ -142,11 +188,16 @@ class SwarmStore:
             if row is not None:
                 if row["swarm_id"] != swarm_id:
                     raise ValueError(f"Store already initialized for swarm {row['swarm_id']!r}")
-                conn.execute("UPDATE meta SET title = ?, default_model = ? WHERE id = 1",
-                             (title or row["title"], default_model or row["default_model"]))
+                conn.execute(
+                    "UPDATE meta SET title = ?, default_model = ?, worktree_root = ?, supervisor_version = ? WHERE id = 1",
+                    (title or row["title"], default_model or row["default_model"],
+                     worktree_root if worktree_root else row["worktree_root"], int(supervisor_version)),
+                )
             else:
-                conn.execute("INSERT INTO meta (id, swarm_id, title, repo_root, default_runner, default_model, max_concurrent, max_turns) VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
-                             (swarm_id, title, repo_root, default_runner, default_model, max_concurrent, max_turns))
+                conn.execute(
+                    "INSERT INTO meta (id, swarm_id, title, repo_root, default_runner, default_model, max_concurrent, max_turns, worktree_root, supervisor_version) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (swarm_id, title, repo_root, default_runner, default_model, max_concurrent, max_turns, worktree_root, int(supervisor_version)),
+                )
             return self.get_meta()
 
     def get_meta(self) -> dict[str, Any]:
@@ -163,7 +214,9 @@ class SwarmStore:
 
     def add_worker(self, name: str, brief: str, *, runner: str | None = None, model: str | None = None,
                    workspace_mode: str = "inherit", workspace_path: str = "", branch_name: str = "",
-                   permission_mode: str | None = None, fork_from: str | None = None, sender: str = "coordinator") -> dict[str, Any]:
+                   permission_mode: str | None = None, fork_from: str | None = None, sender: str = "coordinator",
+                   timeout_sec: float = 1800.0, stall_timeout_sec: float = 180.0, branch_owned: bool | int = 1,
+                   allow_write: Iterable[str] | None = None, allow_subagents: bool | int = 0) -> dict[str, Any]:
         validate_ident(name, "worker")
         if not isinstance(brief, str) or not brief.strip():
             raise ValueError("Worker brief must be non-empty")
@@ -176,6 +229,9 @@ class SwarmStore:
         resolved_perm = permission_mode or ("readonly" if workspace_mode == "inherit" else "edit")
         if resolved_perm not in VALID_PERMISSION_MODES:
             raise ValueError(f"Invalid permission_mode: {resolved_perm!r}")
+        t_sec = _pos_finite(timeout_sec, "timeout_sec")
+        s_sec = _pos_finite(stall_timeout_sec, "stall_timeout_sec")
+        allow_list = [str(p) for p in (allow_write or [])]
         with self._write_tx() as conn:
             meta = self.get_meta()
             existing = conn.execute("SELECT state FROM workers WHERE name = ?", (name,)).fetchone()
@@ -199,19 +255,24 @@ class SwarmStore:
             conn.execute(
                 """INSERT OR REPLACE INTO workers (name, runner, model, state, workspace_mode, workspace_path,
                   branch_name, permission_mode, session_id, fork_session_id, transcript_seed, worker_token,
-                  last_seen_seq, turn_count, pid, last_error, updated_at)
-                VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, '', ?, ?, ?, 0, 0, NULL, '', ?)""",
+                  last_seen_seq, turn_count, pid, last_error, updated_at, timeout_sec, stall_timeout_sec,
+                  branch_owned, allow_write_json, allow_subagents, turn_started_at, turn_start_seq, log_offset, last_activity_at)
+                VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, '', ?, ?, ?, 0, 0, NULL, '', ?, ?, ?, ?, ?, ?, '', 0, 0, '')""",
                 (name, resolved_runner, resolved_model, workspace_mode, resolved_path, branch_name,
-                 resolved_perm, fork_session_id, transcript_seed, secrets.token_urlsafe(24), now),
+                 resolved_perm, fork_session_id, transcript_seed, secrets.token_urlsafe(24), now,
+                 t_sec, s_sec, int(bool(branch_owned)), json.dumps(allow_list), int(bool(allow_subagents))),
             )
             body = brief if name in parse_mentions(brief) else f"@{name} {brief}"
             cur = conn.execute("INSERT INTO messages (sender, body, mentions_json, created_at) VALUES (?, ?, ?, ?)",
                                (sender, body, json.dumps(parse_mentions(body)), now))
             return {**dict(self._require_worker_row(conn, name)), "brief_seq": int(cur.lastrowid)}
 
-    def get_worker(self, name: str) -> dict[str, Any] | None:
+    def get_worker_internal(self, name: str) -> dict[str, Any] | None:
         row = self._conn().execute("SELECT * FROM workers WHERE name = ?", (name,)).fetchone()
         return dict(row) if row is not None else None
+
+    def get_worker(self, name: str) -> dict[str, Any] | None:
+        return self.get_worker_internal(name)
 
     def list_workers(self, include_killed: bool = True) -> list[dict[str, Any]]:
         clause = "" if include_killed else " WHERE state != 'killed'"
