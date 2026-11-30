@@ -281,9 +281,11 @@ class TestMcpProtocolEdge5(_Base):
         self.assertEqual([o["error"]["code"] for o in out], [-32602] * 3)
 
     def test_swarm_wait_timeout_absent_db(self) -> None:
+        self.wake_mock.reset_mock()
         r = self.one(call(1, "swarm_wait", {"since": 7, "timeout_sec": 0.2}))
         self.assertEqual(payload(r), {"messages": [], "timed_out": True, "head_seq": 7})
         self.assertFalse((self.repo / ".swarm").exists())
+        self.wake_mock.assert_not_called()
 
     def test_absent_db_status_and_read_do_not_create_swarm_dir(self) -> None:
         out = run_direct(self.sdir, [call(1, "swarm", {"action": "status"}), call(2, "read_board", {}), call(3, "read_board", {"status": True}),
@@ -499,22 +501,28 @@ class TestMcpParity(_Base):
         self.assertEqual(resumed["rate_limited_at"], "")
         self.wake_mock.assert_called_once_with(self.sdir)
 
-        # 3. branch_owned=0 preservation on rollback & kill, plus detached HEAD guard/rescue (EDGE-5)
+        # 3. branch_owned=0 preservation on rollback & kill, detached HEAD guard/rescue, and meta.worktree_root stickiness (EDGE-5, M2-M4)
         subprocess.run(["git", "-C", str(self.repo), "branch", "slice/keep"], check=True)
         r_roll = run_direct(self.sdir, [call(1, "swarm", {
             "action": "add", "name": "wroll", "brief": "b", "workspace": "share",
             "branch": "slice/keep", "fork": "nonexistent",
         })])[0]
         self.assertEqual(r_roll["error"]["code"], -32602)
+        self.assertFalse((self.sdir / "worktrees" / "wroll").exists())
+        wt_list = subprocess.run(["git", "-C", str(self.repo), "worktree", "list"], capture_output=True, text=True, check=True).stdout
+        self.assertNotIn("wroll", wt_list)
         self.assertEqual(subprocess.run(["git", "-C", str(self.repo), "show-ref", "--verify", "refs/heads/slice/keep"]).returncode, 0)
 
+        (self.repo / ".ai-plugins.json").write_text(json.dumps({"version": 1, "swarmctl": {"worktree_root": str(self.tmp / "ext_wt")}}))
         out_b = run_direct(self.sdir, [
             call(1, "swarm", {"action": "add", "name": "wbr", "brief": "b", "workspace": "share", "branch": "slice/mcp"}),
             call(2, "swarm", {"action": "kill", "name": "wbr"}),
             call(3, "swarm", {"action": "add", "name": "wdet", "brief": "b", "workspace": "share", "detach": True}),
         ])
         self.assertEqual(payload(out_b[0])["branch_owned"], 0)
+        self.assertEqual(Path(payload(out_b[0])["workspace_path"]), self.sdir / "worktrees" / "wbr")
         self.assertEqual(payload(out_b[1])["state"], "killed")
+        self.assertFalse((self.sdir / "worktrees" / "wbr").exists())
         self.assertEqual(subprocess.run(["git", "-C", str(self.repo), "show-ref", "--verify", "refs/heads/slice/mcp"]).returncode, 0)
 
         wt_det = Path(payload(out_b[2])["workspace_path"])
@@ -524,23 +532,50 @@ class TestMcpParity(_Base):
         r_kdet = run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "wdet"})])[0]
         self.assertIs(r_kdet["result"]["isError"], True)
         self.assertTrue(wt_det.exists())
+        with SwarmStore(self.sdir / "board.db") as st:
+            self.assertEqual(st.get_worker("wdet")["state"], "waiting")
         r_fdet = run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "wdet", "force": True})])[0]
         self.assertIs(r_fdet["result"]["isError"], False)
         self.assertFalse(wt_det.exists())
 
-        # 4. swarm_wait per-host default timeout & dead-supervisor probe (RISK-8, EDGE-3)
+        # 4. swarm_wait clientInfo/per-host default timeout & dead-supervisor probe (RISK-8, EDGE-3, H1, M1, M5)
         ctx = mcp_server._Ctx(self.sdir, "default", self.repo, "coordinator", "coordinator", None)
         self.assertEqual(mcp_server._resolve_wait_timeout(ctx, self.sdir / "board.db"), 300.0)
         with mock.patch.dict(os.environ, {"SWARMCTL_HOST": "codex"}):
             self.assertEqual(mcp_server._resolve_wait_timeout(ctx, self.sdir / "board.db"), 45.0)
+        for c_name, exp_t in (("codex-cli", 45.0), ("claude-code", 300.0), ("unknown-60s-host", 45.0)):
+            seen_t: list[float] = []
+            def _spy_wait(c: mcp_server._Ctx, a: dict) -> dict:
+                seen_t.append(mcp_server._resolve_wait_timeout(c, self.sdir / "board.db"))
+                return {"messages": [], "timed_out": True, "head_seq": 0}
+            with mock.patch.dict(mcp_server._HANDLERS, {"swarm_wait": _spy_wait}):
+                run_direct(self.sdir, [
+                    req(1, "initialize", {"protocolVersion": "2025-03-26", "clientInfo": {"name": c_name}}),
+                    call(2, "swarm_wait", {"since": 0}),
+                ])
+            self.assertEqual(seen_t, [exp_t], c_name)
+
+        # timeout_sec=0 and idle swarm (0 pending work) never probe ensure_supervisor (M1, M5)
+        head = payload(run_direct(self.sdir, [call(1, "read_board", {"limit": 0})])[0])["head_seq"]
+        self.wake_mock.reset_mock()
+        run_direct(self.sdir, [call(1, "swarm_wait", {"since": head, "timeout_sec": 0})])
+        self.wake_mock.assert_not_called()
+        with SwarmStore(self.sdir / "board.db") as st:
+            st.mark_killed("wbld")
+            st.mark_killed("wrev")
+        run_direct(self.sdir, [call(1, "swarm_wait", {"since": head, "timeout_sec": 0.15})])
+        self.wake_mock.assert_not_called()
+
+        # When pending work exists, swarm_wait probes ensure_supervisor and wakes on alert (EDGE-3)
+        run_direct(self.sdir, [call(1, "swarm", {"action": "add", "name": "wpend", "brief": "pending"})])
+        head2 = payload(run_direct(self.sdir, [call(1, "read_board", {"limit": 0})])[0])["head_seq"]
 
         def _fake_sup(sdir: Path) -> None:
             with SwarmStore(sdir / "board.db") as s_probe:
-                s_probe.post_message("system", "[circuit-breaker] worker wbld halted: orphan PID 123 died @coordinator")
+                s_probe.post_message("system", "[circuit-breaker] worker wpend halted: orphan PID 123 died @coordinator")
 
         with mock.patch.object(mcp_server, "ensure_supervisor", side_effect=_fake_sup) as m_sup:
-            head = payload(run_direct(self.sdir, [call(1, "read_board", {"limit": 0})])[0])["head_seq"]
-            w_res = payload(run_direct(self.sdir, [call(2, "swarm_wait", {"since": head, "timeout_sec": 1.0})])[0])
+            w_res = payload(run_direct(self.sdir, [call(2, "swarm_wait", {"since": head2, "timeout_sec": 1.0})])[0])
             self.assertFalse(w_res["timed_out"])
             self.assertIn("[circuit-breaker]", w_res["messages"][-1]["body"])
             m_sup.assert_called_once_with(self.sdir)

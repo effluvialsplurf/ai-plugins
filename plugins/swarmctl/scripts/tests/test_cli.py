@@ -1291,6 +1291,12 @@ class TestCli(unittest.TestCase):
             with SwarmStore(sdir / "board.db") as s_probe:
                 s_probe.post_message("system", "[circuit-breaker] worker w1 halted: orphan PID 999 died @coordinator")
 
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_skip:
+            # timeout=0 and worker_mode never probe ensure_supervisor (M5)
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1", "--timeout", "0", "--json"])
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "w1", "--since", "1", "--timeout", "0.1", "--poll-sec", "0.02", "--json"], env=w_env)
+            mock_skip.assert_not_called()
+
         with patch("swarmctl.cli._wake_supervisor_best_effort", side_effect=_fake_restart) as mock_probe:
             code, out, err = self._run_cli([
                 "--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1",
@@ -1301,6 +1307,13 @@ class TestCli(unittest.TestCase):
             woke = json.loads(out)
             self.assertFalse(woke["timed_out"])
             self.assertIn("[circuit-breaker]", woke["messages"][-1]["body"])
+
+        # Idle swarm (0 pending work) never probes ensure_supervisor during wait (M1)
+        with SwarmStore(self.db_path) as st:
+            st.mark_killed("w1")
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_idle:
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "2", "--timeout", "0.1", "--poll-sec", "0.02", "--json"])
+            mock_idle.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -11,8 +11,9 @@ import sqlite3
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
@@ -38,13 +39,15 @@ class _RpcError(Exception):
         self.code, self.message = code, message
 
 
-class _Ctx(NamedTuple):
+@dataclass
+class _Ctx:
     swarm_dir: Path
     swarm_id: str
     repo_root: Path
     role: str
     agent: str
     token: str | None
+    client_host: str = ""
 
 
 # ---------------------------------------------------------------- arg helpers
@@ -499,13 +502,20 @@ def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
             pass
     host = (
         os.environ.get("SWARMCTL_HOST")
+        or ctx.client_host
         or (cfg_runner if cfg_runner and cfg_runner != "claude" else "")
         or (orch_runner if orch_runner and orch_runner != "claude" else "")
         or (meta_runner if meta_runner and meta_runner != "claude" else "")
         or cfg_runner
         or "default"
     )
-    return min(300.0, max(0.0, float(waits.get(host, waits.get("default", 300.0)))))
+    if host in waits:
+        val = float(waits[host])
+    elif ctx.client_host and ctx.client_host != "claude" and waits:
+        val = float(min(waits.values()))
+    else:
+        val = float(waits.get("default", 300.0))
+    return min(300.0, max(0.0, val))
 
 
 def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
@@ -521,10 +531,12 @@ def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
     deadline, next_probe = time.monotonic() + timeout, 0.0
     cursor, head, all_msgs = since, since, []
     while True:
+        has_work = False
         if db.is_file():
             try:
                 with SwarmStore(db) as st:
                     batch, head = _drain_since(st, cursor)
+                    has_work = _has_pending_work(st)
                 if batch:
                     all_msgs.extend(batch)
                     cursor = int(batch[-1]["seq"])
@@ -535,8 +547,9 @@ def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
         now = time.monotonic()
         if now >= deadline:
             return {"messages": [], "timed_out": True, "head_seq": head}
-        if db.is_file() and now >= next_probe:
-            _wake(ctx.swarm_dir)
+        if now >= next_probe:
+            if has_work:
+                _wake(ctx.swarm_dir)
             next_probe = time.monotonic() + _WAIT_PROBE_SEC
         time.sleep(min(_POLL_SEC, max(0.0, deadline - time.monotonic())))
 
@@ -596,6 +609,10 @@ def _handle(ctx: _Ctx, msg: Any) -> dict[str, Any] | None:
     try:
         if method == "initialize":
             req = params.get("protocolVersion") if isinstance(params, dict) else None
+            c_info = params.get("clientInfo") if isinstance(params, dict) else None
+            c_name = str(c_info.get("name") or "").strip().lower() if isinstance(c_info, dict) else ""
+            if c_name:
+                ctx.client_host = "codex" if "codex" in c_name else ("claude" if "claude" in c_name else c_name)
             result: Any = {"protocolVersion": req if req in _PROTOCOLS else "2024-11-05", "capabilities": {"tools": {}},
                            "serverInfo": {"name": "swarmctl", "version": __version__}}
         elif method == "ping":

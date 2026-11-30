@@ -566,7 +566,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                     _emit({"messages": [], "timed_out": True, "head_seq": head}, as_json, lambda _: None)
                     return 0
                 if not worker_mode and now >= next_probe:
-                    _wake_supervisor_best_effort(swarm_dir)
+                    if _has_pending_work(store):
+                        _wake_supervisor_best_effort(swarm_dir)
                     next_probe = time.monotonic() + _WAIT_PROBE_SEC
                 time.sleep(min(poll_sec, max(0.0, deadline - time.monotonic())))
         if cmd == "tail":
