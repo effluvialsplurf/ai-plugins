@@ -44,12 +44,31 @@ def _make_req(**overrides: object) -> TurnRequest:
     return TurnRequest(**base)  # type: ignore[arg-type]
 
 
+_HELP_ISO = "Options:\n  --setting-sources <sources>  Comma-separated setting sources\n"
+
+
+def _adapter(help_text: str = _HELP_ISO, binary: str = "/usr/local/bin/claude") -> ClaudeAdapter:
+    return ClaudeAdapter(binary=binary, help_probe=lambda _b: help_text)
+
+
 class TestAdapters(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.swarm_dir = str(Path(self._tmp.name) / "swarm")
+        self.mcp = str(Path(self.swarm_dir) / "mcp" / "empty.json")
+        old = os.environ.pop("SWARMCTL_OUTPUT_FORMAT", None)
+        if old is not None:
+            self.addCleanup(os.environ.__setitem__, "SWARMCTL_OUTPUT_FORMAT", old)
+
+    def _iso(self) -> list[str]:
+        return ["--strict-mcp-config", "--mcp-config", self.mcp, "--setting-sources", "user"]
+
     def test_claude_adapter_build_command_modes_and_sessions(self) -> None:
-        adapter = ClaudeAdapter(binary="/usr/local/bin/claude")
+        adapter = _adapter()
 
         # Readonly mode, no session, with model
-        req_ro = _make_req(permission_mode="readonly", model="claude-sonnet-4-5")
+        req_ro = _make_req(permission_mode="readonly", model="claude-sonnet-4-5", swarm_dir=self.swarm_dir)
         cmd_ro = adapter.build_command(req_ro)
         self.assertEqual(
             cmd_ro,
@@ -57,11 +76,15 @@ class TestAdapters(unittest.TestCase):
                 "/usr/local/bin/claude",
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--model",
                 "claude-sonnet-4-5",
+                *self._iso(),
+                "--tools",
+                "Read,Grep,Glob,Bash",
                 "--permission-mode",
-                "plan",
+                "dontAsk",
                 "--allowedTools",
                 "Read,Grep,Glob,Bash(swarmctl post *),Bash(swarmctl read *)",
             ],
@@ -74,6 +97,7 @@ class TestAdapters(unittest.TestCase):
             model="",
             session_id="sid-live",
             fork_session_id="sid-parent",
+            swarm_dir=self.swarm_dir,
         )
         cmd_edit = adapter.build_command(req_edit)
         self.assertEqual(
@@ -82,9 +106,13 @@ class TestAdapters(unittest.TestCase):
                 "/usr/local/bin/claude",
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--resume",
                 "sid-live",
+                *self._iso(),
+                "--tools",
+                "Read,Edit,Write,Grep,Glob,Bash",
                 "--permission-mode",
                 "acceptEdits",
                 "--allowedTools",
@@ -100,6 +128,7 @@ class TestAdapters(unittest.TestCase):
             model="opus",
             session_id="",
             fork_session_id="sid-parent",
+            swarm_dir=self.swarm_dir,
         )
         cmd_unsafe = adapter.build_command(req_unsafe)
         self.assertEqual(
@@ -108,19 +137,21 @@ class TestAdapters(unittest.TestCase):
                 "/usr/local/bin/claude",
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--resume",
                 "sid-parent",
                 "--fork-session",
                 "--model",
                 "opus",
+                *self._iso(),
                 "--dangerously-skip-permissions",
             ],
         )
 
         # Invalid permission_mode raises ValueError
         with self.assertRaises(ValueError):
-            adapter.build_command(_make_req(permission_mode="admin"))
+            adapter.build_command(_make_req(permission_mode="admin", swarm_dir=self.swarm_dir))
 
         # H3: Leading-dash, whitespace, NUL, or control chars in model/session_id/fork_session_id rejected
         for bad_val in ("--dangerously-skip-permissions", "-p", "bad\x00sid", "bad\nsid", "bad sid", "\x7f"):
@@ -143,6 +174,78 @@ class TestAdapters(unittest.TestCase):
                 os.environ.pop("CLAUDECODE", None)
             else:
                 os.environ["CLAUDECODE"] = old_cc
+
+    def test_v1_turn_request_defaults_and_env_path(self) -> None:
+        req = _make_req()
+        self.assertEqual((req.allow_write, req.allow_subagents, req.swarm_dir), ((), False, ""))
+        env = _adapter().build_env(req)
+        bin_dir = str(Path(__file__).resolve().parents[1] / "bin")
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], bin_dir)
+        self.assertIn(os.environ.get("PATH", ""), env["PATH"])
+
+    def test_readonly_write_allowlist_and_validation(self) -> None:
+        a = _adapter()
+        cmd = a.build_command(_make_req(allow_write=("docs/specs/a.md", "./x//b.md"), swarm_dir=self.swarm_dir))
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob,Bash,Write")
+        self.assertEqual(
+            cmd[cmd.index("--allowedTools") + 1],
+            "Read,Grep,Glob,Bash(swarmctl post *),Bash(swarmctl read *),Write(docs/specs/a.md),Write(x/b.md)",
+        )
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        for bad in ("../escape.md", "a/../../b", "/etc/hosts", "", ".", "a/*.md", "a\x00b", "a,b", "a)b", "~/x", "a\\b", "{a,b}"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                a.build_command(_make_req(allow_write=(bad,), swarm_dir=self.swarm_dir))
+
+    def test_edit_agent_only_when_allowed_and_output_format_escape_hatch(self) -> None:
+        a = _adapter()
+        cmd = a.build_command(_make_req(permission_mode="edit", allow_subagents=True, swarm_dir=self.swarm_dir))
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Edit,Write,Grep,Glob,Bash,Agent")
+        self.assertEqual(cmd[cmd.index("--allowedTools") + 1], "Read,Edit,Write,Grep,Glob,Bash,Agent")
+        os.environ["SWARMCTL_OUTPUT_FORMAT"] = "json"
+        try:
+            cmd = a.build_command(_make_req(permission_mode="edit", swarm_dir=self.swarm_dir))
+        finally:
+            del os.environ["SWARMCTL_OUTPUT_FORMAT"]
+        self.assertEqual(cmd[2:4], ["--output-format", "json"])
+        self.assertNotIn("--verbose", cmd)
+        self.assertNotIn("Agent", cmd[cmd.index("--tools") + 1])
+
+    def test_empty_mcp_config_and_hostile_settings_isolation(self) -> None:
+        a = _adapter()
+        cmd = a.build_command(_make_req(swarm_dir=self.swarm_dir))
+        self.assertEqual(json.loads(Path(self.mcp).read_text()), {"mcpServers": {}})
+        self.assertEqual(Path(self.mcp).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
+        self.assertEqual(a.warnings, [])
+        # Probe lacks isolation flags: no flag, one warning (not repeated), strict MCP still applied.
+        calls: list[str] = []
+        b = ClaudeAdapter(binary="claude", help_probe=lambda x: calls.append(x) or "no flags here")
+        for _ in range(2):
+            cmd = b.build_command(_make_req(swarm_dir=self.swarm_dir))
+        self.assertNotIn("--setting-sources", cmd)
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertEqual(len(b.warnings), 1)
+        self.assertEqual(len(calls), 1)  # cached
+        # swarm_dir omitted: falls back to a private tempdir path.
+        cmd = a.build_command(_make_req())
+        fallback = Path(cmd[cmd.index("--mcp-config") + 1])
+        self.assertTrue(fallback.is_relative_to(Path(tempfile.gettempdir())))
+        self.assertEqual(json.loads(fallback.read_text()), {"mcpServers": {}})
+
+    def test_parse_output_stream_json_and_single_json(self) -> None:
+        a, req = _adapter(), _make_req(session_id="old")
+        stream = (_line({"type": "system", "subtype": "init", "session_id": "s1"})
+                  + _line({"type": "assistant", "session_id": "s1", "message": {"content": []}})
+                  + _line({"type": "result", "session_id": "s2", "result": "final answer"}))
+        self.assertEqual(a._parse_output(stream, "", req), ("s2", "final answer"))
+        self.assertEqual(a._parse_output(json.dumps({"session_id": "s3", "result": "x"}), "", req), ("s3", "x"))
+        self.assertEqual(a._parse_output("garbage", "", req), ("old", "garbage"))
+
+    def test_prompt_delta_foreground_and_coordinator_owned(self) -> None:
+        d = format_prompt_delta({"name": "w1"}, [])
+        self.assertIn("foreground", d)
+        self.assertIn("lean-runbook done", d)
+        self.assertIn("coordinator", d)
 
     def test_template_adapter_guardrails_and_custom_cmd(self) -> None:
         # Codex supports readonly, edit, unsafe
@@ -287,7 +390,7 @@ class TestAdapters(unittest.TestCase):
             )
             stub.chmod(0o755)
 
-            adapter = ClaudeAdapter(binary=str(stub))
+            adapter = ClaudeAdapter(binary=str(stub), help_probe=lambda _b: "")
             big_prompt = "X" * 160_000  # >150KB (exceeds 64KB pipe buffer and 128KB MAX_ARG_STRLEN)
             req = _make_req(
                 workspace_path=str(root),

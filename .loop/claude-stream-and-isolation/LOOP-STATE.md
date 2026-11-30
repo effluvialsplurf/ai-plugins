@@ -2,8 +2,8 @@
 
 Read this file first after a compaction or fresh session. Keep entries to 1 line.
 
-- **Stage:** spec (pending goldfish verification)
-- **Gate:** CLOSED (no code edits until Spec Gate approved)
+- **Stage:** build (implemented; awaiting coordinator `done build`)
+- **Gate:** OPEN
 - **Branch:** `slice/claude-stream-and-isolation`
 - **Spec:** `docs/specs/claude-stream-and-isolation.md`
 - **Plan:** `.loop/claude-stream-and-isolation/plan.md`
@@ -18,3 +18,4 @@ Read this file first after a compaction or fresh session. Keep entries to 1 line
 ## Progress Log
 - `2026-11-30` branched `slice/claude-stream-and-isolation` from `epic/swarmctl-v2` and started runbook.
 - `2026-11-30` drafted spec `docs/specs/claude-stream-and-isolation.md` and performed goldfish codebase audit.
+- `2026-11-30` built StreamParser/write_empty_mcp_config (d117c5b) and ClaudeAdapter isolation (commit 2); gate PASS.
