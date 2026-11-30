@@ -1,16 +1,23 @@
 # Harness Adapter: Claude Code
 
-Maps the five roles and the dispatch ladder in `../SKILL.md` onto Claude Code. Adapter text only; core skills stay model-neutral.
+Maps the five roles and the dispatch ladder in `../SKILL.md` onto Claude Code and shared config (`~/.config/ai-plugins/config.json`, `<repo>/.ai-plugins.json`). Adapter text only; core skills stay model-neutral.
 
-| Role | Claude Code seat | Model |
+| Role | Claude Code seat | Cost-Tiered Config Default (`roles.<role>`) |
 |---|---|---|
-| `orchestrator` | main chat | session model; keep thin |
-| `explorer` | `Explore` subagent (read-only) | `haiku` |
-| `planner` | fresh read-only subagent | `opus` |
-| `builder` | `general-purpose` subagent or `build-loop:builder` | `sonnet` |
-| `reviewer` | fresh read-only subagent (`build-loop:reviewer`, `deep-review:axis-reviewer`) | `opus`, or a non-Claude family via `swarmctl` |
+| `orchestrator` | main chat | `opus` (session model; keep thin, owns `done`/`finish`) |
+| `explorer` | `Explore` subagent or `swarmctl add --role explorer` (read-only) | `haiku` (`timeout_sec: 600`) |
+| `planner` | fresh read-only subagent or `swarmctl add --role planner --allow-write .loop/<slug>/plan.md` | `sonnet` (`timeout_sec: 1800`) |
+| `builder` | `general-purpose` subagent, `build-loop:builder`, or `swarmctl add --role builder --workspace share --branch <branch>` | `sonnet` (`timeout_sec: 2400`) |
+| `reviewer` | fresh read-only subagent (`build-loop:reviewer`, `deep-review:axis-reviewer`) or `swarmctl add --role reviewer --review-for claude` | `sonnet` (`timeout_sec: 1800`), or a configured cross-vendor runner via `swarmctl config --resolve-seat reviewer --review-for claude` |
 
 - **Ladder:** Claude Code has no native swarm tool, so tier 1 is skipped. Use `swarmctl` (tier 2) when `command -v swarmctl` succeeds, else the `Agent` tool (tier 3), else fresh sessions (tier 4).
+- **Shared Config & Single-Subscription Review Routing (`swarmctl config`):**
+  - Never assume Codex or a second vendor CLI is installed or authenticated. Always resolve review/builder seats through `~/.config/ai-plugins/config.json` (or `.ai-plugins.json`) via `swarmctl config --resolve-seat reviewer --review-for claude` (or `swarmctl add <name> --role reviewer --review-for claude`).
+  - Under `review_policy: "cross-vendor-if-available"` (default) or `"same-family-ok"`, if no secondary runner (e.g. `codex`) is enabled and preflight-clean in config, `swarmctl` falls back immediately (`<2s`, zero hangs) to an isolated fresh-context Claude `reviewer` (`sonnet`) and sets `same_family_fallback: true` — record the honest same-family receipt in `branch-review.md` / `goldfish-report.md`.
+- **Coordinator Owns Stage Transitions (`T4`):**
+  - Headless `swarmctl` workers (`claude -p`) must **never** run `lean-runbook done`, `lean-runbook finish`, or `lean-design done` (which can trigger interactive hook `ask` prompts or split worktree state). Workers commit code or write report files (via `--allow-write` in `inherit`/`readonly` mode) and post `@coordinator [done] <summary>`; the main-chat `orchestrator` runs all `done` / `finish` transitions.
+- **Token-Saving Dispatch Levers (`BR-7`, `RISK-11`):**
+  - **Structured handoff briefs:** Include exact file paths, symbol names (`file.py::ClassName.method`), line ranges, and quiet test commands from the spec/plan in every `planner`, `builder`, and `reviewer` brief so workers skip broad repo re-exploration.
+  - **Small/medium slice critic+planner consolidation:** On small or medium slices (`<=2` commits, `<=300` LOC, low risk), the `orchestrator` may consolidate Stage 2 `goldfish-critic` and Stage 3 `planner` into one fresh `sonnet` turn (audit the spec against code first; if clean, emit `.loop/<slug>/goldfish-report.md` and `.loop/<slug>/plan.md` in the same pass before the coordinator marks `done goldfish` and `done plan`).
 - **Hooks:** the plugin's `hooks/hooks.json` registers `python3 "${CLAUDE_PLUGIN_ROOT}/skills/lean-runbook/scripts/runbook.py" hook session-start|pre-tool-use --harness claude` (`SessionStart`; `PreToolUse` on `Write|Edit|MultiEdit|NotebookEdit|Bash`); no setup beyond installing the plugin.
 - **Shim fallback:** a marketplace-only install has no `PATH` shims; run `scripts/runbook.py` and `scripts/design_check.py` relative to each skill's own directory (the skill's base directory shown when it loads, `<base directory>/scripts/`; `${CLAUDE_PLUGIN_ROOT}` exists only inside hooks, MCP config and skill/command/agent bodies, not in Bash tool calls). Once a feature is active, the SessionStart context also prints the absolute path (it prints `{}` before that).
-- **Cross-family review:** a Claude `builder` needs a non-Claude `reviewer` seated through `swarmctl`; otherwise note the same-family review in `branch-review.md`.

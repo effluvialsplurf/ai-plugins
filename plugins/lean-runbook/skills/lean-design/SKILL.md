@@ -22,7 +22,7 @@ Run tracker and budget/traceability validator commands with the `lean-design` sh
 > Orchestrate with the 5 roles and the 4-tier dispatch ladder in `../lean-runbook/SKILL.md` (native swarm, `swarmctl`,
 > native subagents, fresh sessions); harness details live in `../lean-runbook/references/harness-*.md`. Map the abstract seats
 > (`design-scout` and `drift-auditor` = `explorer`, `design-drafter` = `planner`, `goldfish-*` = fresh-context `reviewer`s, with a
-> different model family preferred for `goldfish-architect`) onto your harness. `design_check.py` and `templates/*.md` work
+> different model family preferred for `goldfish-architect` when enabled in `~/.config/ai-plugins/config.json` / `swarmctl config`, or an honest same-family fallback receipt under `review_policy`) onto your harness. Pass structured handoff briefs (exact file/symbol pointers from `recon.md`), and keep `lean-design done` transitions in the main `orchestrator` session (`T4`). `design_check.py` and `templates/*.md` work
 > unmodified anywhere; see `docs/CONVERSION-PROMPTS.md` in the `ai-plugins` repository for per-harness conversion.
 
 ---

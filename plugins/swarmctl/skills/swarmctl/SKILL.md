@@ -1,42 +1,46 @@
 ---
 name: swarmctl
-description: Use when delegating parallel side-work to background Claude/Codex/OpenCode/Gemini workers through the swarmctl MCP tools or CLI, coordinating them over a shared message board.
+description: Use when delegating parallel side-work to background workers through the swarmctl MCP tools or CLI, coordinating them over a shared message board, or inspecting/configuring local swarm runners.
 ---
 
 # swarmctl
 
-A minimal local swarm: spawn background workers, talk to them through a shared board, wait for replies. No API key is needed for the default runner (your Claude subscription CLI).
+A minimalist local multi-agent swarm: spawn background workers, coordinate them over a shared SQLite WAL message board, and inspect live progress. Works out of the box with a single Claude subscription CLI (`default_runner: "claude"`) — no API keys and zero assumptions that a second runner (such as Codex) is installed or authenticated.
 
-## MCP tools
+## Shared Configuration & Preflight (`swarmctl config`)
+
+Runner availability, per-role models/timeouts, and review policy live in shared 4-layer config (`CLI/MCP flags > <repo>/.ai-plugins.json > ~/.config/ai-plugins/config.json > Claude-only default`):
+
+- Interactive setup or inspection: `swarmctl config`, `swarmctl config --show`, `swarmctl config --non-interactive`, `swarmctl config --set <dotted.key=val>`.
+- Seat resolution: `swarmctl config --resolve-seat <role> [--review-for <builder_runner>]` resolves `(runner, model, same_family_fallback)` according to `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`).
+- **Zero-unconfigured-runner guarantee:** `swarmctl add` preflights the target runner (`enabled`, binary on `PATH`, local auth file) in `<2s` *before* creating a git worktree. Unconfigured runners fail fast with a `swarmctl config` hint instead of hanging.
+
+## MCP Tools
 
 | Tool | Purpose |
 |---|---|
-| `swarm` | Manage workers. `action`: `models` (list runners), `add` (spawn), `status`, `title`, `model`, `kill`. |
+| `swarm` | Manage workers. `action`: `models` (list enabled runners), `add` (spawn with `role`, `review_for`, `branch`, `detach`, `timeout_sec`, `stall_timeout_sec`, `allow_write`, `allow_subagents`), `status`, `title`, `model`, `kill`. |
 | `post_message` | Post to the board; `@worker-name` or `@all` wakes the target. |
-| `read_board` | Read messages (`since`, `limit`). |
-| `swarm_wait` | Block until a message for you arrives (`since`, `timeout_sec`, default 45s). Returns `timed_out` and `head_seq`. |
+| `read_board` | Read messages (`since`, `limit`, `seqs`, `status`). |
+| `swarm_wait` | Block until a message for you arrives (`since`, `timeout_sec`; per-host default from config, e.g. `300s` for Claude hosts, `45s` when capped, and probes/restarts dead supervisors). Returns `timed_out` and `head_seq`. |
 
-## CLI parity
+## CLI Subcommands
 
-`swarmctl add | status | post | read | wait | kill | models` (plus `swarmctl mcp` to serve stdio MCP). Use `--repo <dir>` to pick the repository; state lives in `<repo>/.swarm/`.
+`swarmctl config | init | add | status | inspect | post | read | wait | resume | ui | watch | kill | models | model | title | mcp` (use `--repo <dir>` and `--swarm <id>`; state lives in `<repo>/.swarm/`):
 
-## Runners
+- `swarmctl add <name> --brief <text> [--workspace inherit|share] [--role orchestrator|planner|builder|reviewer|explorer] [--review-for <runner>] [--runner <r>] [--model <m>] [--branch <b_name>] [--detach] [--timeout <sec>] [--stall-timeout <sec>] [--allow-write <rel_path>] [--allow-subagents]`
+- `swarmctl inspect <name>`: Show per-turn token/cost totals (`turn_usage` / `worker_usage_totals`), session ID, and `transcript_seed` (omitted from `status` to save coordinator tokens).
+- `swarmctl resume [--no-wake]`: Clear a 429 rate-limit pause (`meta.rate_limited_*`) and wake parked workers without burning `turn_count`.
+- `swarmctl ui [--port 0] [--no-open]`: Start the read-only `127.0.0.1` loopback HTTP dashboard (`0.5s` delta polling, strict `Host` + launch `?token=`, live JSONL activity, board timeline, and token/cost totals).
+- `swarmctl watch [--worker <name>] [--interval 1.0] [--once] [--json]`: Terminal live/one-shot status, activity, board tail, and usage totals.
 
-Default runner is `claude`. Others: `codex`, `opencode`, `gemini`, `custom`. Run `swarmctl models` (or `swarm action=models`) to see what is available and the default.
+## Isolation & Workspace Guardrails
 
-## Workspace guardrails
+- `inherit` (`readonly`): worker runs in `dontAsk` permission mode with read tools, `Bash(swarmctl post/read)`, and optional repo-relative `--allow-write <path>` rules (never `--permission-mode plan`).
+- `share` (`edit`): worker edits inside its own git worktree (`--branch <existing-or-new>` or `--detach`, optional `--worktree-root`), with unrestricted foreground `Bash`, empty `--strict-mcp-config` (0 worker MCP schema tokens), and no `Agent` tool unless `--allow-subagents` is passed.
+- Killing a `share` worker preserves user-owned branches (`branch_owned=0`) and rescues unreferenced detached commits under `refs/swarm-rescue/<worker>-<ts>`.
+- Every terminal worker event (crash, 429 rate limit, 0-byte stall, turn timeout, silent exit-0) posts an `@coordinator` alert to the board.
 
-- `inherit`: worker runs read-only in your checkout.
-- `share`: worker may edit, inside its own git worktree.
-- `unsafe`: explicit opt-in only.
-- Killing a `share` worker with uncommitted changes requires `force`.
-
-## Workflow
-
-1. `swarm add` a worker with a clear task and a workspace mode.
-2. Continue your own work; `post_message` with `@worker` to steer it.
-3. `swarm_wait` for the reply (or `read_board`), then `kill` when done.
-
-## Honest note
+## Honest Note
 
 Coordinator mode is human-trusted. There is no OS jail: workers run as you, so guardrails are workflow safety, not a security boundary.
