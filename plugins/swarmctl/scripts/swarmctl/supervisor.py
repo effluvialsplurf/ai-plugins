@@ -1,13 +1,13 @@
 """Single-instance flock-locked lazy local supervisor (`ADR-3`, `INV-2..6`, `D5..D8`)."""
 from __future__ import annotations
 
-import argparse, fcntl, json, os, re, signal, subprocess, sys, time
+import argparse, fcntl, json, os, re, signal, stat, subprocess, sys, time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from .adapters import BaseAdapter, StreamEvent, StreamParser, TurnRequest, format_prompt_delta, get_adapter
+from .adapters import _PIPE_RESET_RE, _RATE_LIMIT_RE, BaseAdapter, StreamEvent, StreamParser, TurnRequest, format_prompt_delta, get_adapter
 from .store import SwarmStore, _now_iso
 from .worktree import WorkspaceManager
 
@@ -15,7 +15,8 @@ from .worktree import WorkspaceManager
 SUPERVISOR_VERSION = 2
 KEEP_TURN_LOGS = 20
 _LOG_CHUNK = 1 << 20
-_TURN_LOG_RE = re.compile(r"turn-([1-9][0-9]*)\.jsonl$")
+_TICK_DRAIN_CAP = 256 << 10
+_TURN_LOG_RE = re.compile(r"\Aturn-([1-9][0-9]*)\.jsonl\Z")
 
 
 @dataclass
@@ -32,84 +33,111 @@ class _ActiveTurn:
     parser: StreamParser = field(default_factory=StreamParser)
     read_off: int = 0
     last_byte_at: float = 0.0
-    events: list[StreamEvent] = field(default_factory=list)
     sid: str = ""
+    last_text: str = ""
+    result_ev: StreamEvent | None = None
+    rate_limited: bool = False
+    rate_limit_reset: float | None = None
     reason: str = ""
 
 
+def _private_dir(p: Path) -> Path:
+    try: os.mkdir(p, 0o700)
+    except FileExistsError: pass
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError(f"Unsafe log directory: {p}")
+    os.chmod(p, 0o700)
+    return p
+
+
 def _open_turn_log(sdir: Path, name: str, n: int) -> BinaryIO:
-    """Open `logs/<name>/turn-<n>.jsonl` (truncating); prune older logs by unlink only (never rename an open fd)."""
-    d = sdir / "logs" / name
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    others = sorted((int(m.group(1)), f) for f in d.iterdir() if (m := _TURN_LOG_RE.match(f.name)) and int(m.group(1)) != n)
+    """Open `logs/<name>/turn-<n>.jsonl` (`0600`, `O_NOFOLLOW`); prune older logs by unlink only."""
+    d = _private_dir(_private_dir(sdir / "logs") / name)
+    others = sorted((int(m.group(1)), f) for f in d.iterdir()
+                    if (m := _TURN_LOG_RE.match(f.name)) and int(m.group(1)) != n and stat.S_ISREG(os.lstat(f).st_mode))
     for _, f in others[: max(0, len(others) - (KEEP_TURN_LOGS - 1))]:
         f.unlink(missing_ok=True)
-    return open(d / f"turn-{n}.jsonl", "wb")
+    fd = os.open(d / f"turn-{n}.jsonl", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "wb")
 
 
 def _close_log(t: _ActiveTurn) -> None:
     if t.log is not None:
-        try:
-            t.log.close()
-        except OSError:
-            pass
+        try: t.log.close()
+        except OSError: pass
         t.log = None
 
 
-def _drain(store: SwarmStore, name: str, t: _ActiveTurn, clock: Callable[[], float]) -> None:
-    """Mirror new child stdout bytes via pread (child's write offset untouched) into the log + StreamParser."""
+def _fold_events(t: _ActiveTurn, evs: list[StreamEvent]) -> str:
+    sid = ""
+    for e in evs:
+        if e.event_type == "init" and e.session_id: sid = t.sid = e.session_id
+        elif e.event_type == "text" and e.last_text: t.last_text = e.last_text
+        elif e.event_type == "rate_limit" and e.rate_limited:
+            t.rate_limited, t.rate_limit_reset = True, e.rate_limit_reset or t.rate_limit_reset
+        elif e.event_type == "result": t.result_ev = e
+    return sid
+
+
+def _drain(store: SwarmStore, name: str, t: _ActiveTurn, clock: Callable[[], float], *, final: bool = False) -> None:
+    """Mirror new child stdout bytes via pread (capped per active tick) into the log + StreamParser."""
     files = getattr(t.proc, "_swarm_temp_files", ())
-    if not files or t.log is None:
-        return
-    start, sid = t.read_off, ""
+    if not files or t.log is None: return
+    start, sid, rem = t.read_off, "", (1 << 30 if final else _TICK_DRAIN_CAP)
     try:
-        while chunk := os.pread(files[0].fileno(), _LOG_CHUNK, t.read_off):
-            t.log.write(chunk)
-            t.read_off += len(chunk)
-            evs = t.parser.feed_chunk(chunk)
-            t.events += evs
-            sid = next((e.session_id for e in evs if e.event_type == "init" and e.session_id), sid)
-    except (OSError, ValueError):
-        pass
-    if t.read_off > start:
+        while rem > 0 and (chunk := os.pread(files[0].fileno(), min(_LOG_CHUNK, rem), t.read_off)):
+            t.log.write(chunk); t.read_off += len(chunk); rem -= len(chunk)
+            sid = _fold_events(t, t.parser.feed_chunk(chunk)) or sid
+        if final: sid = _fold_events(t, t.parser.finish()) or sid
+    except (OSError, ValueError): pass
+    if t.read_off > start or sid:
         t.log.flush()
-        t.sid, t.last_byte_at = sid or t.sid, clock()
+        t.last_byte_at = clock() if t.read_off > start else t.last_byte_at
         store.update_worker_session(name, sid, log_offset=t.read_off, last_activity_at=_now_iso())
 
 
-def _alert(store: SwarmStore, tag: str, body: str) -> None:
-    store.post_message("system", f"[{tag}] {body} @coordinator")
+def _alert(store: SwarmStore, tag: str, body: str, token: str = "") -> None:
+    clean = (body.replace(token, "[REDACTED]") if token else body).replace("@", "@\u200b")
+    store.post_message("system", f"[{tag}] {clean} @coordinator")
 
 
 def _iso(epoch: float | None) -> str:
-    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds") if epoch else ""
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds") if epoch and epoch > 0 else ""
 
 
 def _finish_turn(store: SwarmStore, name: str, t: _ActiveTurn, res: Any, max_turns: int, model: str) -> None:
     """Terminal-path classifier: 429 park > worker error > max_turns > clean exit (+ silent-turn summary)."""
-    evs, dmax, n = t.events, t.req.delivered_max_seq, t.turn_no
-    result = next((e for e in reversed(evs) if e.event_type == "result"), None)
-    hits = [e for e in evs if e.event_type == "rate_limit" and e.rate_limited]
-    if (result is not None and result.rate_limited) or (res.exit_code != 0 and hits):
-        reset = next((e.rate_limit_reset for e in [result, *reversed(hits)] if e is not None and e.rate_limit_reset), None)
+    result, dmax, n, tok = t.result_ev, t.req.delivered_max_seq, t.turn_no, t.req.worker_token
+    err_out = res.exit_code != 0 or (result is not None and result.is_error)
+    stderr_429 = res.exit_code != 0 and bool(_RATE_LIMIT_RE.search(res.error_text or ""))
+    if (result is not None and result.rate_limited) or (err_out and t.rate_limited) or stderr_429:
+        m = _PIPE_RESET_RE.search(res.error_text or "") if stderr_429 else None
+        raw_r = float(m.group(1)) if m else None
+        reset = (result.rate_limit_reset if result and result.rate_limit_reset else None) or t.rate_limit_reset or (
+            raw_r / 1000.0 if raw_r and raw_r >= 1e11 else raw_r)
         until = _iso(reset)
         store.set_rate_limit(f"worker {name} hit a rate limit", until, worker_name=name)
-        return _alert(store, "rate-limited", f"worker {name} parked until {until or 'unknown'}; run swarmctl resume")
-    if res.exit_code != 0 or (result is not None and result.is_error):
-        err = (res.error_text.strip() or str(result.payload.get("result") or "" if result else "") or f"Runner exited with code {res.exit_code}")[:500]
+        return _alert(store, "rate-limited", f"worker {name} parked until {until or 'unknown'}; run swarmctl resume", tok)
+    if err_out:
+        raw_err = res.error_text.strip() or str(result.payload.get("result") or "" if result else "") or f"Runner exited with code {res.exit_code}"
+        err = (raw_err.replace(tok, "[REDACTED]") if tok else raw_err)[:500]
         store.mark_stopped(name, dmax, error=err)
-        return _alert(store, "worker-error", f"worker {name} exit {res.exit_code}: {err[:200]}")
+        return _alert(store, "worker-error", f"worker {name} exit {res.exit_code}: {err[:200]}", tok)
     if result is not None and result.usage:
-        store.record_turn_usage(name, n, model=model, cost_usd=result.cost_usd or 0.0, duration_ms=int(result.duration_ms or 0), exit_code=0, **result.usage)
+        u = {k: max(0, int(v or 0)) for k, v in result.usage.items()}
+        try: store.record_turn_usage(name, n, model=model, cost_usd=max(0.0, float(result.cost_usd or 0.0)), duration_ms=max(0, int(result.duration_ms or 0)), exit_code=0, **u)
+        except ValueError: pass
     if n >= max_turns:
         store.mark_stopped(name, dmax, error=f"Reached max_turns ({max_turns})")
-        return _alert(store, "circuit-breaker", f"worker {name} halted: reached max_turns ({max_turns})")
+        return _alert(store, "circuit-breaker", f"worker {name} halted: reached max_turns ({max_turns})", tok)
     store.complete_turn(name, dmax, session_id=res.session_id or t.sid)
     with store._read_tx() as conn:
         posted = conn.execute("SELECT COUNT(*) FROM messages WHERE sender = ? AND seq > ?", (name, t.turn_start_seq)).fetchone()[0]
     if not posted:
-        text = next((e.last_text for e in reversed(evs) if e.last_text), None) or res.output_text
-        _alert(store, "turn-summary", f"worker {name} finished turn {n} silently: {(text or '').strip()[:400] or '(no output)'}")
+        text = ((t.last_text or res.output_text or "").strip().replace(tok, "[REDACTED]") if tok else (t.last_text or res.output_text or "").strip())
+        _alert(store, "turn-summary", f"worker {name} finished turn {n} silently: {text[:400] or '(no output)'}", tok)
 
 
 def _reap_zombie_pid(pid: int) -> None:
@@ -240,43 +268,51 @@ def _lock_text(sdir: Path) -> str:
 
 def _is_stale_v1(sdir: Path) -> bool:
     """Lock is held by a pre-v2 daemon (`INV-9`) that is idle: stale AND no worker `working`/`killing`."""
+    if not (db := sdir / "board.db").is_file():
+        return False
     m, ver, busy = re.match(r"\s*\d+ v(\d+)", _lock_text(sdir)), SUPERVISOR_VERSION, False
     try:
-        with SwarmStore(sdir / "board.db") as st, st._read_tx() as conn:
+        with SwarmStore(db) as st, st._read_tx() as conn:
             row = conn.execute("SELECT supervisor_version FROM meta WHERE id = 1").fetchone()
             ver = int(row[0]) if row is not None else ver
             busy = int(conn.execute("SELECT COUNT(*) FROM workers WHERE state IN ('working', 'killing')").fetchone()[0]) > 0
     except Exception:
         return False
+    if not m and ver >= SUPERVISOR_VERSION:
+        time.sleep(0.01)
+        m = re.match(r"\s*\d+ v(\d+)", _lock_text(sdir))
     return not busy and (ver < SUPERVISOR_VERSION or not (m and int(m.group(1)) >= SUPERVISOR_VERSION))
 
 
+def _is_daemon_pid(pid: int, sdir: Path) -> bool:
+    if pid <= 0 or pid == os.getpid(): return False
+    p = Path(f"/proc/{pid}")
+    try:
+        if os.lstat(p).st_uid != os.getuid(): return False
+        args = [a.decode("utf-8", "surrogateescape") for a in p.joinpath("cmdline").read_bytes().split(b"\0") if a]
+    except OSError: return False
+    has_mod = any(args[i : i + 2] == ["-m", "swarmctl.supervisor"] for i in range(len(args) - 1))
+    has_dir = f"--swarm-dir={sdir}" in args or any(args[i : i + 2] == ["--swarm-dir", str(sdir)] for i in range(len(args) - 1))
+    return has_mod and has_dir
+
+
 def _daemon_pids(sdir: Path) -> set[int]:
-    pids = {int(m.group(1))} if (m := re.match(r"\s*(\d+)", _lock_text(sdir))) else set()
-    for entry in Path("/proc").iterdir():
-        try:
-            args = entry.joinpath("cmdline").read_bytes().split(b"\0")
-        except OSError:
-            continue
-        if entry.name.isdigit() and b"swarmctl.supervisor" in args and f"--swarm-dir={sdir}".encode() in args:
-            pids.add(int(entry.name))
-    pids.discard(os.getpid())
-    return pids
+    cands = {int(m.group(1))} if (m := re.match(r"\s*(\d+)", _lock_text(sdir))) else set()
+    if (proc_dir := Path("/proc")).is_dir():
+        cands |= {int(e.name) for e in proc_dir.iterdir() if e.name.isdigit()}
+    return {pid for pid in cands if _is_daemon_pid(pid, sdir)}
 
 
 def _restart_stale(sdir: Path, kill_grace_sec: float) -> bool:
-    """SIGTERM (then SIGKILL) the stale v1 daemon; True once the lock is free."""
+    """SIGTERM (then SIGKILL) verified stale v1 daemon PIDs; True once the lock is free."""
+    if not (pids := _daemon_pids(sdir)): return _lock_free(sdir)
     for sig, wait in ((signal.SIGTERM, max(kill_grace_sec, 1.0)), (signal.SIGKILL, 1.0)):
-        for pid in _daemon_pids(sdir):
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+        for pid in pids:
+            try: os.kill(pid, sig)
+            except OSError: pass
         end = time.monotonic() + wait
-        while time.monotonic() < end and not _lock_free(sdir):
-            time.sleep(0.02)
-        if _lock_free(sdir):
-            return True
+        while time.monotonic() < end and not _lock_free(sdir): time.sleep(0.02)
+        if _lock_free(sdir): return True
     return False
 
 
@@ -321,16 +357,15 @@ def run_supervisor_loop(
 ) -> int:
     sdir = Path(swarm_dir).resolve()
     sdir.mkdir(parents=True, exist_ok=True)
-    lock_f = open(sdir / "supervisor.lock", "a+", encoding="utf-8")
+    lock_f = os.fdopen(os.open(sdir / "supervisor.lock", os.O_RDWR | os.O_CREAT, 0o600), "r+b")
     try:
         try:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        lock_f.seek(0)
-        lock_f.truncate()
-        lock_f.write(f"{os.getpid()} v{SUPERVISOR_VERSION}\n")
-        lock_f.flush()
+        stamp = f"{os.getpid()} v{SUPERVISOR_VERSION}\n".encode("utf-8")
+        os.pwrite(lock_f.fileno(), stamp, 0)
+        os.ftruncate(lock_f.fileno(), len(stamp))
         store, wm = SwarmStore(sdir / "board.db"), (workspace_manager or WorkspaceManager())
         with store._write_tx() as conn:
             conn.execute("UPDATE meta SET supervisor_version = ?", (SUPERVISOR_VERSION,))
@@ -389,8 +424,7 @@ def run_supervisor_loop(
                         _drain(store, name, turn, clock)
                     if turn.term_sent_at is None and turn.proc.poll() is not None:
                         active.pop(name, None)
-                        _drain(store, name, turn, clock)
-                        turn.events += turn.parser.finish()
+                        _drain(store, name, turn, clock, final=True)
                         _close_log(turn)
                         res = turn.adapter.collect_turn(turn.proc, turn.req, timed_out=False)
                         _signal_pgid(turn.proc.pid, None, signal.SIGKILL)
@@ -411,23 +445,26 @@ def run_supervisor_loop(
                         turn.adapter.cleanup_turn(turn.proc)
                         cap = turn.reason[0].upper() + turn.reason[1:]
                         store.mark_stopped(name, turn.req.delivered_max_seq, error=cap)
-                        _alert(store, "circuit-breaker", f"worker {name} halted: {turn.reason}")
+                        _alert(store, "circuit-breaker", f"worker {name} halted: {turn.reason}", turn.req.worker_token)
 
                 for w in store.claim_runnable_workers():
-                    w_name = w["name"]
-                    msgs = [m for m in store.get_unread_delta(w_name, up_to_seq=w["delivered_max_seq"]) if m["sender"] != w_name]
-                    req = TurnRequest(
-                        swarm_id=str(meta["swarm_id"]), worker_name=w_name, worker_token=str(w["worker_token"]),
-                        runner=str(w["runner"]), model=str(w["model"]), workspace_path=str(w["workspace_path"]),
-                        permission_mode=str(w["permission_mode"]), session_id=str(w["session_id"]),
-                        fork_session_id=str(w["fork_session_id"]), transcript_seed=str(w["transcript_seed"]),
-                        prompt_delta=format_prompt_delta(w, msgs), delivered_max_seq=int(w["delivered_max_seq"]),
-                        timeout_sec=float(w["timeout_sec"]), allow_write=tuple(json.loads(w["allow_write_json"] or "[]")),
-                        allow_subagents=bool(w["allow_subagents"]), swarm_dir=str(sdir),
-                    )
+                    w_name, dmax, tok = w["name"], int(w["delivered_max_seq"]), str(w["worker_token"])
                     proc: subprocess.Popen[bytes] | None = None
                     adapter: BaseAdapter | None = None
                     try:
+                        aw = json.loads(w["allow_write_json"] or "[]")
+                        if not isinstance(aw, list) or not all(isinstance(x, str) for x in aw):
+                            raise ValueError("allow_write_json must be a JSON list of strings")
+                        msgs = [m for m in store.get_unread_delta(w_name, up_to_seq=dmax) if m["sender"] != w_name]
+                        req = TurnRequest(
+                            swarm_id=str(meta["swarm_id"]), worker_name=w_name, worker_token=tok,
+                            runner=str(w["runner"]), model=str(w["model"]), workspace_path=str(w["workspace_path"]),
+                            permission_mode=str(w["permission_mode"]), session_id=str(w["session_id"]),
+                            fork_session_id=str(w["fork_session_id"]), transcript_seed=str(w["transcript_seed"]),
+                            prompt_delta=format_prompt_delta(w, msgs), delivered_max_seq=dmax,
+                            timeout_sec=float(w["timeout_sec"]), allow_write=tuple(aw),
+                            allow_subagents=bool(w["allow_subagents"]), swarm_dir=str(sdir),
+                        )
                         adapter = adapter_factory(req.runner)
                         proc = adapter.start_turn(req)
                         store.set_worker_pid(w_name, proc.pid)
@@ -440,20 +477,20 @@ def run_supervisor_loop(
                     except (PermissionError, ValueError, OSError, BaseException) as exc:
                         if proc is not None and adapter is not None:
                             _signal_pgid(proc.pid, proc, signal.SIGKILL)
-                            try:
-                                proc.wait(timeout=1.0)
-                            except subprocess.TimeoutExpired:
-                                pass
+                            try: proc.wait(timeout=1.0)
+                            except subprocess.TimeoutExpired: pass
                             adapter.cleanup_turn(proc)
                         if not isinstance(exc, (PermissionError, ValueError, OSError)):
                             raise
                         if (t_bad := active.pop(w_name, None)) is not None:
                             _close_log(t_bad)
-                        store.mark_stopped(w_name, req.delivered_max_seq, error=str(exc)[:500])
-                        _alert(store, "circuit-breaker", f"worker {w_name} halted: spawn failed: {str(exc)[:200]}")
+                        err_s = (str(exc).replace(tok, "[REDACTED]") if tok else str(exc))[:500]
+                        store.mark_stopped(w_name, dmax, error=err_s)
+                        _alert(store, "circuit-breaker", f"worker {w_name} halted: spawn failed: {err_s[:200]}", tok)
 
                 if not active and not _has_pending_work(store):
-                    idle_since = idle_since or now
+                    if idle_since is None:
+                        idle_since = now
                     if now - idle_since >= idle_timeout_sec:
                         fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
                         if on_before_unlock_check is not None:

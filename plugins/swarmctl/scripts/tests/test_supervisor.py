@@ -767,6 +767,7 @@ class TestSupervisor(unittest.TestCase):
 
     def test_v2_stamps_version(self) -> None:
         self.store.init_swarm("default", str(self.root), supervisor_version=1)
+        (self.swarm_dir / "supervisor.lock").write_text("11111 v1\n", encoding="utf-8")
         run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01)
         self.assertEqual(self.store.get_meta()["supervisor_version"], 2)
         self.assertEqual((self.swarm_dir / "supervisor.lock").read_text(encoding="utf-8"), f"{os.getpid()} v2\n")
@@ -777,8 +778,7 @@ class TestSupervisor(unittest.TestCase):
         lock = self.swarm_dir / "supervisor.lock"
         v1 = subprocess.Popen(
             [sys.executable, "-c", f"import fcntl, time; f = open({str(lock)!r}, 'a+'); fcntl.flock(f, fcntl.LOCK_EX); print(1, flush=True); time.sleep(60)",
-             "swarmctl.supervisor", f"--swarm-dir={self.swarm_dir}"],
-            stdout=subprocess.PIPE, text=True)
+             "-m", "swarmctl.supervisor", f"--swarm-dir={self.swarm_dir}"], stdout=subprocess.PIPE, text=True)
         try:
             assert v1.stdout is not None and v1.stdout.readline().strip() == "1"
             with self.store._write_tx() as conn:  # busy v1: drain first, never orphan a turn
@@ -791,14 +791,56 @@ class TestSupervisor(unittest.TestCase):
             self.assertIsNotNone(pid)
             self.assertIsNotNone(v1.wait(timeout=5))
             end = time.monotonic() + 5
-            while _is_pid_alive(pid) and time.monotonic() < end:
-                time.sleep(0.02)
+            while _is_pid_alive(pid) and time.monotonic() < end: time.sleep(0.02)
             self.assertEqual(self.store.get_meta()["supervisor_version"], 2)
         finally:
-            v1.kill()
-            v1.wait()
-            assert v1.stdout is not None
-            v1.stdout.close()
+            v1.kill(); v1.wait()
+            if v1.stdout is not None: v1.stdout.close()
+
+    def test_stage5_critic_regressions(self) -> None:
+        self.store.init_swarm("default", str(self.root), supervisor_version=1)
+        # H1: lockfile PID 0 or decoy process (swarmctl.supervisor without `-m`) never killed; empty pids returns fast
+        lock = self.swarm_dir / "supervisor.lock"
+        decoy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "swarmctl.supervisor", f"--swarm-dir={self.swarm_dir}"])
+        try:
+            with open(lock, "w", encoding="utf-8") as lf:
+                lf.write(f"0\n{decoy.pid}\n"); fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                t0 = time.monotonic()
+                self.assertIsNone(ensure_supervisor(self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01, kill_grace_sec=3.0))
+                self.assertLess(time.monotonic() - t0, 0.5); self.assertIsNone(decoy.poll())
+        finally:
+            decoy.kill(); decoy.wait()
+        # H2/H5/H7/M8: token scrub + @defang (no re-wake loop), 429 on exit0+rate_limit & stderr, negative usage clamp, finish() SID
+        w_tok = self.store.add_worker("w-err", "t")["worker_token"]
+        for n in ("w-rl0", "w-rlerr", "w-neg"): self.store.add_worker(n, "t")
+        fac = self._stream_stub(
+            "tok = os.environ['SWARMCTL_WORKER_TOKEN']\n"
+            "if agent == 'w-err': sys.stderr.write(f'boom @w-err @all {tok}\\n'); sys.exit(2)\n"
+            "if agent == 'w-rl0':\n    emit({'type':'rate_limit_event','rate_limit_info':{'status':'rejected','resetsAt':1893456000}})\n"
+            "    emit({'type':'result','is_error':True,'result':'generic err'}); sys.exit(0)\n"
+            "if agent == 'w-rlerr': sys.stderr.write('HTTP 429 Too Many Requests | 1893456000\\n'); sys.exit(1)\n"
+            "sys.stdout.write(json.dumps({'type':'system','subtype':'init','session_id':'sid-fin'}) + '\\n')\n"
+            "sys.stdout.write(json.dumps({'type':'result','result':f'ok @w-neg @all {tok}','usage':{'input_tokens':-5,'output_tokens':4},'total_cost_usd':-1.0,'duration_ms':-9}))\n")
+        for _ in range(3):
+            run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac)
+            self.store.clear_rate_limit()
+        self.assertEqual((self.store.get_worker("w-err")["turn_count"], self.store.get_worker("w-rl0")["turn_count"], self.store.get_worker("w-rlerr")["turn_count"]), (1, 0, 0))  # type: ignore[index]
+        w_neg = self.store.inspect_worker("w-neg")
+        self.assertEqual((w_neg["session_id"], w_neg["turn_count"], w_neg["turn_usage"][0]["input_tokens"]), ("sid-fin", 1, 0))
+        for m in self._alerts():
+            self.assertEqual(m["mentions"], ["coordinator"]); self.assertNotIn(w_tok, m["body"])
+        # H3/H4: symlinked turn log rejected (0600 enforced on valid log) & corrupt/string allow_write_json isolated
+        self.assertEqual((self.swarm_dir / "logs" / "w-neg" / "turn-1.jsonl").stat().st_mode & 0o777, 0o600)
+        victim = self.root / "victim.txt"; victim.write_text("safe", encoding="utf-8")
+        s_dir = self.swarm_dir / "logs" / "w-sym"; s_dir.mkdir(parents=True, mode=0o700)
+        (s_dir / "turn-1.jsonl").symlink_to(victim)
+        self.store.add_worker("w-sym", "t"); self.store.add_worker("w-badjson", "t")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE workers SET allow_write_json = '\"not-a-list\"' WHERE name = 'w-badjson'")
+            conn.execute("UPDATE workers SET state = 'killed' WHERE name IN ('w-rl0', 'w-rlerr')")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac)
+        self.assertEqual((victim.read_text(encoding="utf-8"), self.store.get_worker("w-sym")["state"]), ("safe", "stopped"))  # type: ignore[index]
+        self.assertIn("allow_write_json", self.store.get_worker("w-badjson")["last_error"])  # type: ignore[index]
 
 
 if __name__ == "__main__":
