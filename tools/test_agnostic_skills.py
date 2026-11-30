@@ -168,21 +168,65 @@ class AgnosticSkillTests(unittest.TestCase):
         script = ROOT / "plugins/build-loop/scripts/codex-review.sh"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            cfg_path = tmp_path / "config.json"
-            cfg_path.write_text(json.dumps({"version": 1, "runners": {"claude": {"enabled": True}, "codex": {"enabled": False}}}))
+            home = tmp_path / "home"
+            user_cfg = home / ".config/ai-plugins/config.json"
+            user_cfg.parent.mkdir(parents=True, exist_ok=True)
+            wt = tmp_path / "wt"
+            wt.mkdir()
+            subprocess.run(["git", "init", "-q", str(wt)], check=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+            stub = tmp_path / "bin"
+            stub.mkdir()
+            (stub / "codex").write_text("#!/bin/sh\nexit 0\n")
+            (stub / "codex").chmod(0o755)
             ctx = tmp_path / "ctx.md"
             rubric = tmp_path / "rubric.md"
             out = tmp_path / "out.md"
             ctx.write_text("ctx")
             rubric.write_text("rubric")
-            env = {**os.environ, "AI_PLUGINS_CONFIG": str(cfg_path)}
-            t0 = time.monotonic()
-            res = subprocess.run(["bash", str(script), str(ROOT), "HEAD", str(ctx), str(rubric), str(out)],
-                                 env=env, cwd=tmp_path, capture_output=True, text=True, timeout=5)
-            elapsed = time.monotonic() - t0
-            self.assertNotEqual(res.returncode, 0)
-            self.assertLess(elapsed, 1.0, f"expected <1s fast-fail, took {elapsed:.2f}s")
+            base_env = {**os.environ, "HOME": str(home), "PATH": f"{stub}:{os.environ['PATH']}"}
+            base_env.pop("AI_PLUGINS_CONFIG", None)
+
+            def run_script(*extra):
+                t0 = time.monotonic()
+                res = subprocess.run(["bash", str(script), str(wt), "HEAD", str(ctx), str(rubric), str(out), *extra],
+                                     env=base_env, cwd=tmp_path, capture_output=True, text=True, timeout=5)
+                return res, time.monotonic() - t0
+
+            # (a) Missing config file -> strict opt-in (INV-1), fails fast with exit 2
+            res, elapsed = run_script("--dry-run")
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertLessEqual(elapsed, 2.0)
             self.assertIn("swarmctl config", res.stderr)
+
+            # (b) Explicit runners.codex.enabled = false -> exit 2
+            user_cfg.write_text(json.dumps({"version": 1, "runners": {"claude": {"enabled": True}, "codex": {"enabled": False}}}))
+            res, elapsed = run_script("--dry-run")
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertLessEqual(elapsed, 2.0)
+            self.assertIn("swarmctl config", res.stderr)
+
+            # (c) Non-bool runners.codex.enabled = "false" -> fails closed with exit 2
+            user_cfg.write_text(json.dumps({"version": 1, "runners": {"codex": {"enabled": "false"}}}))
+            res, _ = run_script("--dry-run")
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("runners.codex.enabled must be true or false", res.stderr)
+            self.assertIn("swarmctl config", res.stderr)
+
+            # (d) Malformed JSON -> fails closed with exit 2
+            user_cfg.write_text("{bad json")
+            res, _ = run_script("--dry-run")
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("invalid config JSON", res.stderr)
+            self.assertIn("swarmctl config", res.stderr)
+
+            # (e) Deep-merged layers: user enables codex, repo .ai-plugins.json customizes claude -> passes guard
+            user_cfg.write_text(json.dumps({"version": 1, "runners": {"codex": {"enabled": True}}}))
+            (wt / ".ai-plugins.json").write_text(json.dumps({"version": 1, "runners": {"claude": {"default_model": "sonnet"}}}))
+            res, elapsed = run_script("--dry-run")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertLessEqual(elapsed, 2.0)
+            self.assertIn("codex --search exec", res.stdout)
 
 
 if __name__ == "__main__":

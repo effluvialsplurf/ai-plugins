@@ -28,16 +28,17 @@ Runner availability, per-role models/timeouts, and review policy live in shared 
 
 `swarmctl config | init | add | status | inspect | post | read | wait | resume | ui | watch | kill | models | model | title | mcp` (use `--repo <dir>` and `--swarm <id>`; state lives in `<repo>/.swarm/`):
 
+- `swarmctl init [--title <text>] [--runner <r>] [--model <m>] [--max-concurrent <n>] [--max-turns <n>] [--worktree-root <dir>]`
 - `swarmctl add <name> --brief <text> [--workspace inherit|share] [--role orchestrator|planner|builder|reviewer|explorer] [--review-for <runner>] [--runner <r>] [--model <m>] [--branch <b_name>] [--detach] [--timeout <sec>] [--stall-timeout <sec>] [--allow-write <rel_path>] [--allow-subagents]`
 - `swarmctl inspect <name>`: Show per-turn token/cost totals (`turn_usage` / `worker_usage_totals`), session ID, and `transcript_seed` (omitted from `status` to save coordinator tokens).
 - `swarmctl resume [--no-wake]`: Clear a 429 rate-limit pause (`meta.rate_limited_*`) and wake parked workers without burning `turn_count`.
-- `swarmctl ui [--port 0] [--no-open]`: Start the read-only `127.0.0.1` loopback HTTP dashboard (`0.5s` delta polling, strict `Host` + launch `?token=`, live JSONL activity, board timeline, and token/cost totals).
+- `swarmctl ui [--host 127.0.0.1] [--port 0] [--open]`: Start the read-only `127.0.0.1` loopback HTTP dashboard (`0.5s` delta polling, strict `Host` + launch `?token=`, live JSONL activity, board timeline, and token/cost totals; browser auto-open is off by default, pass `--open` to launch it).
 - `swarmctl watch [--worker <name>] [--interval 1.0] [--once] [--json]`: Terminal live/one-shot status, activity, board tail, and usage totals.
 
 ## Isolation & Workspace Guardrails
 
 - `inherit` (`readonly`): worker runs in `dontAsk` permission mode with read tools, `Bash(swarmctl post/read)`, and optional repo-relative `--allow-write <path>` rules (never `--permission-mode plan`).
-- `share` (`edit`): worker edits inside its own git worktree (`--branch <existing-or-new>` or `--detach`, optional `--worktree-root`), with unrestricted foreground `Bash`, empty `--strict-mcp-config` (0 worker MCP schema tokens), and no `Agent` tool unless `--allow-subagents` is passed.
+- `share` (`edit`): worker edits inside its own git worktree (`--branch <existing-or-new>` or `--detach`, under `<repo>/.swarm/<id>/worktrees` or `init --worktree-root`), with unrestricted foreground `Bash`, empty `--strict-mcp-config` (0 worker MCP schema tokens), and no `Agent` tool unless `--allow-subagents` is passed.
 - Killing a `share` worker preserves user-owned branches (`branch_owned=0`) and rescues unreferenced detached commits under `refs/swarm-rescue/<worker>-<ts>`.
 - Every terminal worker event (crash, 429 rate limit, 0-byte stall, turn timeout, silent exit-0) posts an `@coordinator` alert to the board.
 
