@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shlex
 import shutil
 import tempfile
 import time
@@ -69,16 +70,42 @@ def _deep_merge(base: dict[str, Any], over: Mapping[str, Any]) -> dict[str, Any]
     return base
 
 
+def _pos_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
+
+
 def validate_config(cfg: Any) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         raise ConfigError("config must be a JSON object")
-    if cfg.get("version") != 1:
-        raise ConfigError(f"unsupported config version: {cfg.get('version')!r}")
+    version = cfg.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ConfigError(f"unsupported config version: {version!r}")
     if cfg.get("review_policy") not in REVIEW_POLICIES:
         raise ConfigError(f"review_policy must be one of {', '.join(REVIEW_POLICIES)}")
+    if cfg.get("default_runner") not in KNOWN_RUNNERS:
+        raise ConfigError(f"default_runner must be one of {', '.join(KNOWN_RUNNERS)}")
     for key in ("runners", "roles", "swarmctl"):
         if not isinstance(cfg.get(key), dict):
             raise ConfigError(f"{key} must be an object")
+    for name, spec in cfg["runners"].items():
+        if not isinstance(spec, dict):
+            raise ConfigError(f"runners.{name} must be an object")
+        if "enabled" in spec and not isinstance(spec["enabled"], bool):
+            raise ConfigError(f"runners.{name}.enabled must be true or false")
+    for name, spec in cfg["roles"].items():
+        if not isinstance(spec, dict):
+            raise ConfigError(f"roles.{name} must be an object")
+        if "runner" in spec and spec["runner"] not in KNOWN_RUNNERS:
+            raise ConfigError(f"roles.{name}.runner must be one of {', '.join(KNOWN_RUNNERS)}")
+        if "timeout_sec" in spec and not _pos_number(spec["timeout_sec"]):
+            raise ConfigError(f"roles.{name}.timeout_sec must be a positive number")
+    sw = cfg["swarmctl"]
+    for key in ("default_timeout_sec", "stall_timeout_sec"):
+        if key in sw and not _pos_number(sw[key]):
+            raise ConfigError(f"swarmctl.{key} must be a positive number")
+    waits = sw.get("wait_timeout_sec", {})
+    if not isinstance(waits, dict) or not all(_pos_number(v) for v in waits.values()):
+        raise ConfigError("swarmctl.wait_timeout_sec must map names to positive numbers")
     return cfg
 
 
@@ -100,15 +127,22 @@ def _read_layer(path: Path) -> dict[str, Any]:
 
 def load_config(repo: Any, cli: Optional[Mapping[str, Any]] = None, *, home: Optional[Any] = None) -> dict[str, Any]:
     cfg = default_config()
-    _deep_merge(cfg, _read_layer(user_config_path(home)))
-    _deep_merge(cfg, _read_layer(Path(repo) / ".ai-plugins.json"))
+    layers = [(str(user_config_path(home)), _read_layer(user_config_path(home))),
+              (str(Path(repo) / ".ai-plugins.json"), _read_layer(Path(repo) / ".ai-plugins.json"))]
     if cli:
-        _deep_merge(cfg, cli)
-    return validate_config(cfg)
+        layers.append(("<cli>", dict(cli)))
+    for label, data in layers:
+        _deep_merge(cfg, data)
+        try:
+            validate_config(cfg)
+        except ConfigError as exc:
+            raise ConfigError(f"{label}: {exc}") from exc
+    return cfg
 
 
 def save_user_config(cfg: Mapping[str, Any], *, home: Optional[Any] = None) -> Path:
-    validate_config(dict(cfg))
+    cfg = dict(cfg)
+    validate_config(cfg)
     path = user_config_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".config-", suffix=".tmp")
@@ -127,7 +161,7 @@ def save_user_config(cfg: Mapping[str, Any], *, home: Optional[Any] = None) -> P
 
 def _binary(runner: str) -> str:
     if runner == "custom":
-        parts = os.environ.get("SWARMCTL_CUSTOM_CMD", "").split()
+        parts = shlex.split(os.environ.get("SWARMCTL_CUSTOM_CMD", ""))
         return parts[0] if parts else ""
     return _RUNNER_BINARY[runner]
 
@@ -173,9 +207,13 @@ def resolve_review_seat(
     policy = cfg.get("review_policy")
     if policy not in REVIEW_POLICIES:
         raise ConfigError(f"review_policy must be one of {', '.join(REVIEW_POLICIES)}")
+    if builder_runner not in KNOWN_RUNNERS:
+        raise ConfigError(f"unknown builder_runner {builder_runner!r} (known: {', '.join(KNOWN_RUNNERS)})")
+    if role not in ROLES:
+        raise ConfigError(f"unknown role {role!r} (known: {', '.join(ROLES)})")
     if policy == "same-family-ok":
-        spec = (cfg.get("roles") or {}).get(role) or {}
-        runner = spec.get("runner") or builder_runner
+        runner = ((cfg.get("roles") or {}).get(role) or {}).get("runner") or builder_runner
+        preflight_runner(runner, cfg, which=which, home=home)
         return ReviewSeat(runner, _model_for(cfg, role, runner), False)
     for runner in KNOWN_RUNNERS:
         if runner == builder_runner:
@@ -187,6 +225,7 @@ def resolve_review_seat(
         return ReviewSeat(runner, _model_for(cfg, role, runner), False)
     if policy == "strict-cross-vendor":
         raise RuntimeError(f"strict-cross-vendor: no enabled runner other than {builder_runner!r} passed preflight; {CONFIG_HINT}")
+    preflight_runner(builder_runner, cfg, which=which, home=home)
     return ReviewSeat(builder_runner, _model_for(cfg, role, builder_runner), True)
 
 
@@ -201,16 +240,27 @@ def run_interactive_setup(
     stdin: TextIO, stdout: TextIO, *, which: Callable[[str], Optional[str]] = shutil.which,
     home: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Prompt for optional extra runners and review policy; writes the user config (EOF/blank -> defaults)."""
+    """Prompt for extra runners and review policy; non-destructive (existing user config is the base)."""
     cfg = default_config()
+    existing = user_config_path(home)
+    if existing.exists():
+        try:
+            cfg = validate_config(_deep_merge(cfg, _read_layer(existing)))
+        except ConfigError as exc:
+            cfg = default_config()
+            stdout.write(f"warning: ignoring invalid existing config ({exc})\n")
     stdout.write("swarmctl config: Claude is always enabled.\n")
     for runner in KNOWN_RUNNERS[1:]:
-        if _ask(stdin, stdout, f"Enable {runner}? (y/n)", "n").lower().startswith("y"):
-            cfg["runners"][runner] = {"enabled": True}
+        was = bool((cfg["runners"].get(runner) or {}).get("enabled"))
+        answer = _ask(stdin, stdout, f"Enable {runner}? (y/n)", "y" if was else "n").lower()
+        cfg["runners"].setdefault(runner, {})["enabled"] = answer.startswith("y")
+        if answer.startswith("y"):
             try:
                 preflight_runner(runner, cfg, which=which, home=home)
             except PreflightError as exc:
                 stdout.write(f"warning: {exc}\n")
+        elif not was:
+            cfg["runners"].pop(runner)
     policy = _ask(stdin, stdout, f"Review policy ({'|'.join(REVIEW_POLICIES)})", cfg["review_policy"])
     if policy not in REVIEW_POLICIES:
         stdout.write(f"warning: unknown policy {policy!r}; using {cfg['review_policy']}\n")
