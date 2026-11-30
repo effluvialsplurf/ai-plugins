@@ -672,22 +672,24 @@ class TestCli(unittest.TestCase):
             w1_token = w1_row["worker_token"]
 
         # Idle timeout exits 0 with timed_out: true
-        code, out, err = self._run_cli(
-            [
-                "--repo",
-                str(self.repo),
-                "wait",
-                "--for",
-                "coordinator",
-                "--since",
-                "1",
-                "--timeout",
-                "0.15",
-                "--poll-sec",
-                "0.05",
-                "--json",
-            ]
-        )
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_probe:
+            code, out, err = self._run_cli(
+                [
+                    "--repo",
+                    str(self.repo),
+                    "wait",
+                    "--for",
+                    "coordinator",
+                    "--since",
+                    "1",
+                    "--timeout",
+                    "0.15",
+                    "--poll-sec",
+                    "0.05",
+                    "--json",
+                ]
+            )
+            mock_probe.assert_called_with(self.swarm_dir)
         self.assertEqual(code, 0, err)
         res_to = json.loads(out)
         self.assertEqual(res_to, {"messages": [], "timed_out": True, "head_seq": 1})
@@ -1215,6 +1217,103 @@ class TestCli(unittest.TestCase):
         self.assertFalse(wt_det.exists())
         refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/swarm-rescue/").stdout
         self.assertIn(det_sha, refs)
+
+    def test_ui_watch_per_host_wait_timeout_and_supervisor_probe(self) -> None:
+        from swarmctl.cli import _resolve_wait_timeout
+        from swarmctl.ui import _SPA_HTML
+        import sqlite3
+
+        # 1. Discovery D4: SPA never overwrites global fallback logOffset with per-worker t.next_offset
+        self.assertNotIn("logOffset = t.next_offset", _SPA_HTML)
+        self.assertIn("logOffsets[w] =", _SPA_HTML)
+
+        # 2. Uninitialized DB & unmigrated v1 DB fail closed on ui and watch without mutating user_version (INV-8)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "ui"])[0], 1)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "watch", "--once"])[0], 1)
+
+        v1_dir = self.repo / ".swarm" / "v1"
+        v1_dir.mkdir(parents=True)
+        v1_db = v1_dir / "board.db"
+        conn = sqlite3.connect(str(v1_db))
+        conn.execute("CREATE TABLE meta (id INTEGER PRIMARY KEY, swarm_id TEXT, title TEXT, repo_root TEXT)")
+        conn.execute("INSERT INTO meta VALUES (1, 'v1', 'Legacy', ?)", (str(self.repo),))
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+        conn.close()
+        for sub_argv in (["ui"], ["watch", "--once"]):
+            code, _, err = self._run_cli(["--repo", str(self.repo), "--swarm", "v1", *sub_argv])
+            self.assertEqual(code, 1)
+            self.assertIn("user_version=1 < 2", err)
+        conn = sqlite3.connect(str(v1_db))
+        self.assertEqual(int(conn.execute("PRAGMA user_version").fetchone()[0]), 1)
+        conn.close()
+
+        # 3. Initialized swarm: watch --once (--json & human) and ui dispatch; worker role blocked
+        self._run_cli(["--repo", str(self.repo), "init", "--title", "Watch Swarm"])
+        self._run_cli(["--repo", str(self.repo), "add", "w1", "--brief", "do watch", "--no-wake"])
+        with SwarmStore(self.db_path) as st:
+            st.record_turn_usage("w1", 1, model="sonnet", input_tokens=50, output_tokens=10, cost_usd=0.005, duration_ms=100)
+            w1_tok = str(st.get_worker("w1")["worker_token"])
+
+        code, out, err = self._run_cli(["--repo", str(self.repo), "watch", "--once", "--json"])
+        self.assertEqual(code, 0, err)
+        snap = json.loads(out)
+        self.assertEqual(snap["meta"]["title"], "Watch Swarm")
+        self.assertEqual(snap["usage_totals"]["w1"]["input_tokens"], 50)
+
+        code, out_h, err = self._run_cli(["--repo", str(self.repo), "watch", "--once", "--worker", "w1"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Watch Swarm", out_h)
+        self.assertIn("w1:", out_h)
+
+        with patch("swarmctl.cli.serve_ui", return_value="http://127.0.0.1:4321/?token=t") as mock_ui:
+            code, _, err = self._run_cli(["--repo", str(self.repo), "ui", "--host", "127.0.0.1", "--port", "4321", "--open"])
+            self.assertEqual(code, 0, err)
+            mock_ui.assert_called_once_with(self.swarm_dir, host="127.0.0.1", port=4321, open_browser=True)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "ui", "--host", "0.0.0.0"])[0], 1)
+
+        w_env = {"SWARMCTL_ROLE": "worker", "SWARMCTL_AGENT": "w1", "SWARMCTL_WORKER_TOKEN": w1_tok}
+        for sub_argv in (["ui"], ["watch", "--once"]):
+            c_w, _, err_w = self._run_cli(["--repo", str(self.repo), *sub_argv], env=w_env)
+            self.assertEqual(c_w, 1)
+            self.assertIn("Worker role cannot execute", err_w)
+
+        # 4. Per-host wait_timeout_sec default resolution & dead-supervisor probe (RISK-8, EDGE-3)
+        self.assertEqual(_resolve_wait_timeout(self.repo), 300.0)
+        with patch.dict(os.environ, {"SWARMCTL_HOST": "codex"}):
+            self.assertEqual(_resolve_wait_timeout(self.repo), 45.0)
+        self._run_cli(["config", "--set", "default_runner=codex"])
+        self.assertEqual(_resolve_wait_timeout(self.repo), 45.0)
+        self._run_cli(["config", "--set", "default_runner=claude", "--set", "roles.orchestrator.runner=codex"])
+        self.assertEqual(_resolve_wait_timeout(self.repo), 45.0)
+
+        def _fake_restart(sdir: Path) -> None:
+            with SwarmStore(sdir / "board.db") as s_probe:
+                s_probe.post_message("system", "[circuit-breaker] worker w1 halted: orphan PID 999 died @coordinator")
+
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_skip:
+            # timeout=0 and worker_mode never probe ensure_supervisor (M5)
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1", "--timeout", "0", "--json"])
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "w1", "--since", "1", "--timeout", "0.1", "--poll-sec", "0.02", "--json"], env=w_env)
+            mock_skip.assert_not_called()
+
+        with patch("swarmctl.cli._wake_supervisor_best_effort", side_effect=_fake_restart) as mock_probe:
+            code, out, err = self._run_cli([
+                "--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1",
+                "--timeout", "1.0", "--poll-sec", "0.02", "--json",
+            ])
+            self.assertEqual(code, 0, err)
+            mock_probe.assert_called_once_with(self.swarm_dir)
+            woke = json.loads(out)
+            self.assertFalse(woke["timed_out"])
+            self.assertIn("[circuit-breaker]", woke["messages"][-1]["body"])
+
+        # Idle swarm (0 pending work) never probes ensure_supervisor during wait (M1)
+        with SwarmStore(self.db_path) as st:
+            st.mark_killed("w1")
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_idle:
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "2", "--timeout", "0.1", "--poll-sec", "0.02", "--json"])
+            mock_idle.assert_not_called()
 
 
 if __name__ == "__main__":
