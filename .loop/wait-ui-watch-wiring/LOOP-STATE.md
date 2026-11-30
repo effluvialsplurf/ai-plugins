@@ -18,4 +18,5 @@ Read this file first after a compaction or fresh session. Keep entries to 1 line
 ## Progress Log
 - `2026-11-30` initialized `wait-ui-watch-wiring` on `slice/wait-ui-watch-wiring` (from `epic/swarmctl-v2`)
 - `2026-11-30` drafted `docs/specs/wait-ui-watch-wiring.md` (70 lines) and `.loop/wait-ui-watch-wiring/goldfish-report.md`
-- `2026-11-30` C1: wired `ui`/`watch` CLI subcommands (`mode=ro`, worker blocked), per-host `wait` default timeout + dead-supervisor probe, and `ui.py` Discovery D4 fix (`gate: PASS 228 tests`)
+- `2026-11-30` C1 (`200db9e`): wired `ui`/`watch` CLI subcommands (`mode=ro`, worker blocked), per-host `wait` default timeout + dead-supervisor probe, and `ui.py` Discovery D4 fix (`gate: PASS 228 tests`)
+- `2026-11-30` C2: added MCP v2 parity (`inspect`, `resume`, `add` v2 flags + preflight + `create_v2`, `kill` `branch_owned`/`worktree_root`/detach guards, zero `900.0`) and `swarm_wait` per-host default timeout + dead-supervisor probe (`gate: PASS 229 tests`)
