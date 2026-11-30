@@ -53,7 +53,8 @@ _SCHEMA_STMTS = (
       input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
       cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0,
       cost_usd REAL DEFAULT 0.0, duration_ms INTEGER DEFAULT 0,
-      exit_code INTEGER DEFAULT 0, created_at TEXT NOT NULL)""",
+      exit_code INTEGER DEFAULT 0, created_at TEXT NOT NULL,
+      UNIQUE(worker_name, turn_no))""",
     """CREATE VIEW IF NOT EXISTS worker_usage_totals AS
       SELECT worker_name, COUNT(*) AS turns,
         COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -113,11 +114,16 @@ class SwarmStore:
         for stmt in _SCHEMA_STMTS:
             conn.execute(stmt)
         if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 2:
+            added_sup_ver = False
             for tbl, cols in (("meta", _META_V2_COLS), ("workers", _WORKER_V2_COLS)):
                 existing = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 for col, cdef in cols:
                     if col not in existing:
                         conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {cdef}")
+                        if tbl == "meta" and col == "supervisor_version":
+                            added_sup_ver = True
+            if added_sup_ver:
+                conn.execute("UPDATE meta SET supervisor_version = 1")
             conn.execute("PRAGMA user_version = 2")
 
     def _conn(self) -> sqlite3.Connection:
@@ -185,25 +191,32 @@ class SwarmStore:
 
     def init_swarm(self, swarm_id: str, repo_root: str, title: str = "", default_runner: str = "claude",
                    default_model: str = "", max_concurrent: int = 4, max_turns: int = 25, *,
-                   worktree_root: str = "", supervisor_version: int = 2) -> dict[str, Any]:
+                   worktree_root: str = "", supervisor_version: int | None = None) -> dict[str, Any]:
         validate_ident(swarm_id, "swarm")
-        if (isinstance(max_concurrent, bool) or isinstance(max_turns, bool) or isinstance(supervisor_version, bool)
-                or max_concurrent < 1 or max_turns < 1 or supervisor_version < 1):
-            raise ValueError("max_concurrent, max_turns, and supervisor_version must be integers >= 1")
+        if (isinstance(max_concurrent, bool) or isinstance(max_turns, bool)
+                or not isinstance(max_concurrent, int) or not isinstance(max_turns, int)
+                or max_concurrent < 1 or max_turns < 1):
+            raise ValueError("max_concurrent and max_turns must be integers >= 1")
+        if supervisor_version is not None and (
+            isinstance(supervisor_version, bool) or not isinstance(supervisor_version, int) or supervisor_version < 1
+        ):
+            raise ValueError("supervisor_version must be an integer >= 1")
         with self._write_tx() as conn:
             row = conn.execute("SELECT * FROM meta WHERE id = 1").fetchone()
             if row is not None:
                 if row["swarm_id"] != swarm_id:
                     raise ValueError(f"Store already initialized for swarm {row['swarm_id']!r}")
+                eff_sup_ver = int(row["supervisor_version"]) if supervisor_version is None else int(supervisor_version)
                 conn.execute(
                     "UPDATE meta SET title = ?, default_model = ?, worktree_root = ?, supervisor_version = ? WHERE id = 1",
                     (title or row["title"], default_model or row["default_model"],
-                     worktree_root if worktree_root else row["worktree_root"], int(supervisor_version)),
+                     worktree_root if worktree_root else row["worktree_root"], eff_sup_ver),
                 )
             else:
+                eff_sup_ver = 2 if supervisor_version is None else int(supervisor_version)
                 conn.execute(
                     "INSERT INTO meta (id, swarm_id, title, repo_root, default_runner, default_model, max_concurrent, max_turns, worktree_root, supervisor_version) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (swarm_id, title, repo_root, default_runner, default_model, max_concurrent, max_turns, worktree_root, int(supervisor_version)),
+                    (swarm_id, title, repo_root, default_runner, default_model, max_concurrent, max_turns, worktree_root, eff_sup_ver),
                 )
             return self.get_meta()
 
@@ -250,6 +263,8 @@ class SwarmStore:
             existing = conn.execute("SELECT state FROM workers WHERE name = ?", (name,)).fetchone()
             if existing is not None and existing["state"] != "killed":
                 raise ValueError(f"Worker {name!r} already exists in state {existing['state']!r}")
+            if existing is not None:
+                conn.execute("DELETE FROM turn_usage WHERE worker_name = ?", (name,))
             resolved_runner = runner or meta["default_runner"]
             resolved_path = (workspace_path or meta["repo_root"]) if workspace_mode == "inherit" else workspace_path
             resolved_model = meta["default_model"] if model is None else model
@@ -365,14 +380,19 @@ class SwarmStore:
     def update_worker_session(
         self, name: str, session_id: str = "", *, log_offset: int | None = None, last_activity_at: str | None = None
     ) -> dict[str, Any]:
+        if not isinstance(session_id, str):
+            raise ValueError("session_id must be a string")
         if log_offset is not None:
             _nonneg_int(log_offset, "log_offset")
+        if last_activity_at is not None and not isinstance(last_activity_at, str):
+            raise ValueError("last_activity_at must be a string or None")
         with self._write_tx() as conn:
             row = self._require_worker_row(conn, name)
             now = _now_iso()
-            new_sid = str(session_id) if session_id else str(row["session_id"])
+            sid = session_id.strip()
+            new_sid = sid if sid else str(row["session_id"])
             new_off = int(log_offset) if log_offset is not None else int(row["log_offset"])
-            new_act = str(last_activity_at) if last_activity_at is not None else now
+            new_act = (last_activity_at.strip() or now) if last_activity_at is not None else now
             conn.execute(
                 "UPDATE workers SET session_id = ?, log_offset = ?, last_activity_at = ?, updated_at = ? WHERE name = ?",
                 (new_sid, new_off, new_act, now, name),
@@ -380,10 +400,12 @@ class SwarmStore:
             return _public_worker(self._require_worker_row(conn, name))
 
     def record_turn_usage(
-        self, worker_name: str, turn_no: int, *, model: str = "", input_tokens: int = 0, output_tokens: int = 0,
+        self, worker_name: str, turn_no: int, *, model: str | None = "", input_tokens: int = 0, output_tokens: int = 0,
         cache_read_tokens: int = 0, cache_write_tokens: int = 0, cost_usd: float = 0.0,
         duration_ms: int = 0, exit_code: int = 0,
     ) -> dict[str, Any]:
+        if model is not None and not isinstance(model, str):
+            raise ValueError("model must be a string")
         t_no = _nonneg_int(turn_no, "turn_no")
         in_tok = _nonneg_int(input_tokens, "input_tokens")
         out_tok = _nonneg_int(output_tokens, "output_tokens")
@@ -394,15 +416,21 @@ class SwarmStore:
             raise ValueError("cost_usd must be a finite number >= 0")
         if isinstance(exit_code, bool) or not isinstance(exit_code, int):
             raise ValueError("exit_code must be an integer")
+        model_str = (model or "").strip()
         with self._write_tx() as conn:
             self._require_worker_row(conn, worker_name)
-            cur = conn.execute(
+            conn.execute(
                 """INSERT INTO turn_usage (worker_name, turn_no, model, input_tokens, output_tokens,
                   cache_read_tokens, cache_write_tokens, cost_usd, duration_ms, exit_code, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (worker_name, t_no, str(model), in_tok, out_tok, cr_tok, cw_tok, float(cost_usd), dur_ms, int(exit_code), _now_iso()),
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(worker_name, turn_no) DO UPDATE SET
+                  model = excluded.model, input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+                  cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
+                  cost_usd = excluded.cost_usd, duration_ms = excluded.duration_ms,
+                  exit_code = excluded.exit_code, created_at = excluded.created_at""",
+                (worker_name, t_no, model_str, in_tok, out_tok, cr_tok, cw_tok, float(cost_usd), dur_ms, int(exit_code), _now_iso()),
             )
-            return dict(conn.execute("SELECT * FROM turn_usage WHERE id = ?", (cur.lastrowid,)).fetchone())
+            return dict(conn.execute("SELECT * FROM turn_usage WHERE worker_name = ? AND turn_no = ?", (worker_name, t_no)).fetchone())
 
     def inspect_worker(self, name: str) -> dict[str, Any]:
         with self._read_tx() as conn:
@@ -416,15 +444,18 @@ class SwarmStore:
             turns = [dict(r) for r in conn.execute("SELECT * FROM turn_usage WHERE worker_name = ? ORDER BY turn_no ASC, id ASC", (name,)).fetchall()]
             return {**w_data, "usage_totals": totals, "turn_usage": turns}
 
-    def set_rate_limit(self, reason: str, until: str = "", *, worker_name: str | None = None) -> dict[str, Any]:
+    def set_rate_limit(self, reason: str, until: str | None = "", *, worker_name: str | None = None) -> dict[str, Any]:
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("Rate limit reason must be non-empty")
+        if until is not None and not isinstance(until, str):
+            raise ValueError("until must be a string")
+        until_str = (until or "").strip()
         with self._write_tx() as conn:
             self.get_meta()
             now = _now_iso()
             conn.execute(
                 "UPDATE meta SET rate_limited_at = ?, rate_limited_until = ?, rate_limit_reason = ? WHERE id = 1",
-                (now, str(until), reason),
+                (now, until_str, reason),
             )
             if worker_name is not None:
                 w_row = self._require_worker_row(conn, worker_name)

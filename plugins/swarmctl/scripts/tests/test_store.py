@@ -369,34 +369,47 @@ class TestSwarmStore(unittest.TestCase):
         barrier = threading.Barrier(16)
         errors: list[Exception] = []
 
-        def open_and_check() -> None:
+        def open_and_check(idx: int) -> None:
             try:
                 barrier.wait(timeout=5.0)
                 with SwarmStore(v1_db) as st:
                     m = st.get_meta()
                     w = st.get_worker_internal("old-w")
-                    if m["supervisor_version"] != 2 or w is None or w["timeout_sec"] != 1800.0:
+                    if m["supervisor_version"] != 1 or w is None or w["timeout_sec"] != 1800.0:
                         raise AssertionError(f"Unexpected migrated state: {m}, {w}")
+                    st.record_turn_usage("old-w", idx + 1, input_tokens=10, output_tokens=5)
             except Exception as exc:  # pragma: no cover
                 errors.append(exc)
 
-        threads = [threading.Thread(target=open_and_check) for _ in range(16)]
+        threads = [threading.Thread(target=open_and_check, args=(i,)) for i in range(16)]
         for t in threads:
             t.start()
         for t in threads:
             t.join(timeout=15.0)
+            self.assertFalse(t.is_alive())
         self.assertEqual(errors, [])
 
         with SwarmStore(v1_db) as st:
             ver = st._conn().execute("PRAGMA user_version").fetchone()[0]
             self.assertEqual(ver, 2)
+            self.assertEqual(st.get_meta()["supervisor_version"], 1)
+            self.assertEqual(st.inspect_worker("old-w")["usage_totals"]["input_tokens"], 160)
             # Verify v1 CHECK constraints still enforced after additive migration
             with self.assertRaises(sqlite3.IntegrityError):
                 with st._write_tx() as c:
                     c.execute("UPDATE workers SET state = 'bogus' WHERE name = 'old-w'")
+            # Re-init without supervisor_version or worktree_root preserves existing values
+            m_keep = st.init_swarm("legacy", "/tmp/repo", title="New Title")
+            self.assertEqual(m_keep["supervisor_version"], 1)
             m2 = st.init_swarm("legacy", "/tmp/repo", worktree_root="/tmp/wt", supervisor_version=2)
             self.assertEqual(m2["worktree_root"], "/tmp/wt")
             self.assertEqual(m2["supervisor_version"], 2)
+            m3 = st.init_swarm("legacy", "/tmp/repo")
+            self.assertEqual(m3["worktree_root"], "/tmp/wt")
+            self.assertEqual(m3["supervisor_version"], 2)
+            for bad_sv in (0, -1, True):
+                with self.assertRaises(ValueError):
+                    st.init_swarm("legacy", "/tmp/repo", supervisor_version=bad_sv)  # type: ignore[arg-type]
             w48 = "w-" + ("a" * 46)
             added = st.add_worker(
                 w48, "48-char worker", timeout_sec=2400.0, stall_timeout_sec=120.0,
@@ -444,12 +457,17 @@ class TestSwarmStore(unittest.TestCase):
         self.assertEqual(c_w1["log_offset"], 0)
         self.assertTrue(c_w1["last_activity_at"])
 
-        # update_worker_session commits early session_id and log_offset
-        up1 = self.store.update_worker_session("w1", session_id="sid-early-1", log_offset=512)
+        # update_worker_session commits early session_id and log_offset; empty/whitespace preserves existing session_id
+        up1 = self.store.update_worker_session("w1", session_id="  sid-early-1  ", log_offset=512)
         self.assertNotIn("worker_token", up1)
         self.assertNotIn("transcript_seed", up1)
         self.assertEqual(up1["session_id"], "sid-early-1")
         self.assertEqual(up1["log_offset"], 512)
+        up_keep = self.store.update_worker_session("w1", session_id="   ", log_offset=1024)
+        self.assertEqual(up_keep["session_id"], "sid-early-1")
+        self.assertEqual(up_keep["log_offset"], 1024)
+        with self.assertRaises(ValueError):
+            self.store.update_worker_session("w1", session_id=None)  # type: ignore[arg-type]
         for bad_off in (-1, True):
             with self.assertRaises(ValueError):
                 self.store.update_worker_session("w1", log_offset=bad_off)  # type: ignore[arg-type]
@@ -464,20 +482,39 @@ class TestSwarmStore(unittest.TestCase):
         assert w1_parked is not None
         self.assertEqual(w1_parked["state"], "waiting")
         self.assertIsNone(w1_parked["pid"])
+        self.assertEqual(w1_parked["turn_started_at"], "")
         self.assertEqual(w1_parked["turn_count"], 0)
         self.assertEqual(w1_parked["last_seen_seq"], 0)
         self.assertEqual(w1_parked["session_id"], "sid-early-1")
         self.assertEqual(self.store.claim_runnable_workers(), [])
 
-        # Clear rate limit -> w1 and w2 claimable again
+        # set_rate_limit(until=None) stores "" (not "None") and preserves 'killing' state on a killing worker
+        self.store.mark_killing("w2")
+        rl_none = self.store.set_rate_limit("429 retry", until=None, worker_name="w2")
+        self.assertEqual(rl_none["rate_limited_until"], "")
+        self.assertEqual(self.store.get_worker_internal("w2")["state"], "killing")
+        self.store.mark_killed("w2")
+        self.assertEqual(self.store.get_worker_internal("w2")["turn_started_at"], "")
+        self.store.add_worker("w2", "re-added w2")
+
+        # Clear rate limit -> w1 and w2 claimable again, log_offset reset to 0 on re-claim
         cleared = self.store.clear_rate_limit()
         self.assertEqual(cleared["rate_limited_at"], "")
         self.assertEqual(cleared["rate_limited_until"], "")
         self.assertEqual(cleared["rate_limit_reason"], "")
         reclaimed = self.store.claim_runnable_workers()
         self.assertEqual([w["name"] for w in reclaimed], ["w1", "w2"])
+        self.assertEqual(reclaimed[0]["log_offset"], 0)
+        self.assertTrue(reclaimed[0]["turn_started_at"])
 
-        # Record turn usage across 2 turns on w1 -> worker_usage_totals view & inspect_worker sum accurately
+        # complete_turn and mark_stopped clear turn_started_at
+        done_w1 = self.store.complete_turn("w1", delivered_max_seq=reclaimed[0]["delivered_max_seq"])
+        self.assertEqual(done_w1["turn_started_at"], "")
+        stop_w2 = self.store.mark_stopped("w2", delivered_max_seq=reclaimed[1]["delivered_max_seq"], error="err")
+        self.assertEqual(stop_w2["turn_started_at"], "")
+
+        # Record turn usage (with upsert on duplicate (worker_name, turn_no) and model=None safe default)
+        self.store.record_turn_usage("w1", 1, model=None, input_tokens=500, output_tokens=100, cost_usd=0.005)
         u1 = self.store.record_turn_usage(
             "w1", 1, model="sonnet", input_tokens=1000, output_tokens=250,
             cache_read_tokens=500, cache_write_tokens=100, cost_usd=0.015, duration_ms=1200, exit_code=0,
@@ -499,12 +536,25 @@ class TestSwarmStore(unittest.TestCase):
         self.assertAlmostEqual(tot["cost_usd"], 0.050, places=6)
         self.assertEqual(tot["duration_ms"], 4000)
 
+        # Re-adding a killed worker purges old turn_usage rows so totals start fresh at 0
+        self.store.mark_killing("w1")
+        self.store.mark_killed("w1")
+        self.store.add_worker("w1", "fresh w1 after kill")
+        self.assertEqual(self.store.inspect_worker("w1")["usage_totals"]["turns"], 0)
+        self.assertEqual(self.store.inspect_worker("w1")["turn_usage"], [])
+
         with self.assertRaises(ValueError):
             self.store.set_rate_limit("   ")
         with self.assertRaises(ValueError):
             self.store.record_turn_usage("w1", -1)
+        for bad_cost in (-0.1, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                self.store.record_turn_usage("w1", 1, cost_usd=bad_cost)  # type: ignore[arg-type]
+        for bad_int in (-1, True):
+            with self.assertRaises(ValueError):
+                self.store.record_turn_usage("w1", 1, input_tokens=bad_int)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            self.store.record_turn_usage("w1", 1, cost_usd=-0.1)
+            self.store.record_turn_usage("w1", 1, exit_code=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             self.store.record_turn_usage("unknown", 1)
 
