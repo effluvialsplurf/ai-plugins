@@ -1,8 +1,11 @@
 """Non-blocking headless runner adapters (`ADR-2`, `ADR-4`, `ADR-6`, `BR-3`, `BR-6`, `BR-8`, `INV-2`, `INV-7`)."""
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass
+from datetime import datetime
 import json, os, re, shlex, signal, subprocess, tempfile
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 _CLOSING_TAG_RE = re.compile(r"(?i)</(\s*(?:board_message|transcript_seed))")
@@ -56,6 +59,132 @@ class TurnResult:
     output_text: str
     error_text: str
     timed_out: bool
+
+
+@dataclass
+class StreamEvent:
+    event_type: str  # init | tool_use | text | result | rate_limit | raw
+    payload: dict[str, Any]
+    session_id: str | None = None
+    activity: str | None = None
+    last_text: str | None = None
+    usage: dict[str, int] | None = None
+    cost_usd: float | None = None
+    duration_ms: float | None = None
+    is_error: bool = False
+    rate_limited: bool = False
+    rate_limit_reset: float | None = None
+
+
+_PIPE_RESET_RE = re.compile(r"\|\s*(\d{9,13})\s*$")
+
+
+def _parse_reset(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value) / 1000.0 if value > 1e11 else float(value)
+    return None
+
+
+def _int(value: Any) -> int:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+class StreamParser:
+    """Incremental `stream-json` JSONL parser: buffers partial lines, skips corrupt ones (`INV-4`)."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def feed_chunk(self, chunk: str | bytes) -> list[StreamEvent]:
+        self._buf += self._dec.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else chunk
+        *lines, self._buf = self._buf.split("\n")
+        return [e for ln in lines for e in self._parse_line(ln)]
+
+    def finish(self) -> list[StreamEvent]:
+        tail, self._buf = self._buf + self._dec.decode(b"", final=True), ""
+        return self._parse_line(tail)
+
+    def _parse_line(self, line: str) -> list[StreamEvent]:
+        line = line.strip()
+        if not line:
+            return []
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            return []
+        if not isinstance(obj, dict):
+            return []
+        kind, sid = obj.get("type"), obj.get("session_id")
+        sid = sid if isinstance(sid, str) and sid else None
+        if kind == "system" and obj.get("subtype") == "init":
+            return [StreamEvent("init", obj, session_id=sid)]
+        if kind == "assistant":
+            content = (obj.get("message") or {}).get("content")
+            events = []
+            for blk in content if isinstance(content, list) else []:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    events.append(StreamEvent("text", obj, session_id=sid, last_text=blk["text"]))
+                elif blk.get("type") == "tool_use":
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    detail = next((str(inp[k]) for k in ("command", "file_path", "pattern", "path", "description") if inp.get(k)), "")
+                    act = f"{blk.get('name', 'tool')}: {detail}".strip(": ")[:120]
+                    events.append(StreamEvent("tool_use", obj, session_id=sid, activity=act))
+            return events
+        if kind == "rate_limit_event":
+            info = obj.get("rate_limit_info") if isinstance(obj.get("rate_limit_info"), dict) else {}
+            hit = info.get("status") == "rejected"
+            reset = next((_parse_reset(info[k]) for k in ("resetsAt", "resets_at", "reset_at") if k in info), None)
+            return [StreamEvent("rate_limit", obj, session_id=sid, rate_limited=hit,
+                                rate_limit_reset=reset if hit else None)]
+        if kind == "result":
+            u = obj.get("usage") if isinstance(obj.get("usage"), dict) else None
+            usage = None if u is None else {
+                "input_tokens": _int(u.get("input_tokens")), "output_tokens": _int(u.get("output_tokens")),
+                "cache_read_tokens": _int(u.get("cache_read_input_tokens")),
+                "cache_write_tokens": _int(u.get("cache_creation_input_tokens"))}
+            err, text = bool(obj.get("is_error")), str(obj.get("result") or "")
+            limited = err and (obj.get("api_error_status") == 429 or "429" in text
+                               or "usage limit" in text.lower() or "rate limit" in text.lower())
+            m = _PIPE_RESET_RE.search(text) if limited else None
+            cost = obj.get("total_cost_usd", obj.get("cost_usd"))
+            return [StreamEvent("result", obj, session_id=sid, usage=usage,
+                                cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
+                                duration_ms=obj.get("duration_ms") if isinstance(obj.get("duration_ms"), (int, float)) else None,
+                                is_error=err, rate_limited=limited,
+                                rate_limit_reset=_parse_reset(m.group(1)) if m else None)]
+        return [StreamEvent("raw", obj, session_id=sid)]
+
+
+def write_empty_mcp_config(swarm_dir: str | Path) -> Path:
+    """Atomically write `<swarm_dir>/mcp/empty.json` (`{"mcpServers": {}}`, 0600); errors propagate (fail-closed)."""
+    d = Path(swarm_dir) / "mcp"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=str(d), prefix=".empty-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write('{"mcpServers": {}}\n')
+        os.replace(tmp, d / "empty.json")
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return d / "empty.json"
 
 
 def _validate_cli_arg(value: str, label: str) -> str:

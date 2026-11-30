@@ -14,11 +14,13 @@ from swarmctl.adapters import (
     RUNNER_TEMPLATES,
     BaseAdapter,
     ClaudeAdapter,
+    StreamParser,
     TemplateAdapter,
     TurnRequest,
     TurnResult,
     format_prompt_delta,
     get_adapter,
+    write_empty_mcp_config,
 )
 
 
@@ -346,6 +348,92 @@ class TestAdapters(unittest.TestCase):
             if fd_dir.exists():
                 after_fds = len(list(fd_dir.iterdir()))
                 self.assertEqual(before_fds, after_fds)
+
+
+def _line(obj: object) -> str:
+    return json.dumps(obj) + "\n"
+
+
+class TestStreamParser(unittest.TestCase):
+    def test_split_chunks_init_tool_text_result(self) -> None:
+        p = StreamParser()
+        init = _line({"type": "system", "subtype": "init", "session_id": "sid-1"})
+        self.assertEqual(p.feed_chunk(init[:15]), [])
+        evs = p.feed_chunk(init[15:])
+        self.assertEqual([e.event_type for e in evs], ["init"])
+        self.assertEqual(evs[0].session_id, "sid-1")
+        asst = _line({"type": "assistant", "session_id": "sid-1", "message": {"content": [
+            {"type": "text", "text": "hello"},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "ls -la"}}]}})
+        evs = p.feed_chunk(asst.encode("utf-8"))
+        self.assertEqual([e.event_type for e in evs], ["text", "tool_use"])
+        self.assertEqual(evs[0].last_text, "hello")
+        self.assertIn("Bash", evs[1].activity)
+        self.assertIn("ls -la", evs[1].activity)
+        res = _line({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 1234,
+                     "total_cost_usd": 0.05, "result": "done", "session_id": "sid-1",
+                     "usage": {"input_tokens": 3, "output_tokens": 4,
+                               "cache_read_input_tokens": 5, "cache_creation_input_tokens": 6}})
+        evs = p.feed_chunk(res)
+        self.assertEqual(len(evs), 1)
+        e = evs[0]
+        self.assertEqual(e.event_type, "result")
+        self.assertEqual(e.usage, {"input_tokens": 3, "output_tokens": 4,
+                                   "cache_read_tokens": 5, "cache_write_tokens": 6})
+        self.assertEqual((e.cost_usd, e.duration_ms, e.is_error, e.rate_limited), (0.05, 1234, False, False))
+
+    def test_multibyte_split_and_corrupt_lines_and_finish(self) -> None:
+        p = StreamParser()
+        raw = (json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "é€"}]}},
+                          ensure_ascii=False) + "\n").encode()
+        cut = raw.index("€".encode()) + 1  # split inside the 3-byte char
+        self.assertEqual(p.feed_chunk(raw[:cut]), [])
+        evs = p.feed_chunk(raw[cut:])
+        self.assertEqual(evs[0].last_text, "é€")
+        evs = p.feed_chunk("not json\n[1,2]\n{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"s2\"}\n")
+        self.assertEqual([e.session_id for e in evs], ["s2"])
+        self.assertEqual(p.feed_chunk('{"type": "result", "is_error": true'), [])
+        self.assertEqual(p.finish(), [])  # corrupt unterminated tail skipped
+        p2 = StreamParser()
+        p2.feed_chunk('{"type": "system", "subtype": "init", "session_id": "tail"}')
+        self.assertEqual(p2.finish()[0].session_id, "tail")
+        self.assertEqual(p2.finish(), [])
+
+    def test_rate_limit_detection_and_reset_parsing(self) -> None:
+        p = StreamParser()
+        evs = p.feed_chunk(_line({"type": "rate_limit_event",
+                                  "rate_limit_info": {"status": "rejected", "resetsAt": 1900000000}}))
+        self.assertEqual(evs[0].event_type, "rate_limit")
+        self.assertTrue(evs[0].rate_limited)
+        self.assertEqual(evs[0].rate_limit_reset, 1900000000.0)
+        evs = p.feed_chunk(_line({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}))
+        self.assertFalse(evs[0].rate_limited)
+        evs = p.feed_chunk(_line({"type": "result", "is_error": True, "api_error_status": 429,
+                                  "result": "Claude AI usage limit reached|1900000000"}))
+        self.assertTrue(evs[0].rate_limited and evs[0].is_error)
+        self.assertEqual(evs[0].rate_limit_reset, 1900000000.0)
+        evs = p.feed_chunk(_line({"type": "rate_limit_event",
+                                  "rate_limit_info": {"status": "rejected", "resetsAt": 1900000000000}}))
+        self.assertEqual(evs[0].rate_limit_reset, 1900000000.0)
+        evs = p.feed_chunk(_line({"type": "rate_limit_event",
+                                  "rate_limit_info": {"status": "rejected", "resetsAt": "2030-03-17T17:46:40+00:00"}}))
+        self.assertEqual(evs[0].rate_limit_reset, 1900000000.0)
+        evs = p.feed_chunk(_line({"type": "result", "is_error": True, "result": "API Error: 429 rate limited"}))
+        self.assertTrue(evs[0].rate_limited)
+        self.assertIsNone(evs[0].rate_limit_reset)
+        evs = p.feed_chunk(_line({"type": "result", "is_error": True, "result": "boom"}))
+        self.assertFalse(evs[0].rate_limited)
+
+
+class TestEmptyMcpConfig(unittest.TestCase):
+    def test_writes_0600_empty_servers_atomically_and_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = write_empty_mcp_config(Path(td) / "swarm")
+            self.assertEqual(path, Path(td) / "swarm" / "mcp" / "empty.json")
+            self.assertEqual(json.loads(path.read_text()), {"mcpServers": {}})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(write_empty_mcp_config(str(Path(td) / "swarm")), path)
+            self.assertEqual(sorted(x.name for x in path.parent.iterdir()), ["empty.json"])
 
 
 if __name__ == "__main__":
