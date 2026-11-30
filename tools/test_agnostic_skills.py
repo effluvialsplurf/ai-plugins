@@ -1,7 +1,12 @@
-"""CUJ-4 / INV-2 / INV-9 for the core lean-runbook skills (SLICE-5): static, harness-neutral text."""
+"""CUJ-4 / CUJ-7 / INV-2 / INV-9 / INV-10 / BR-7 for agnostic skills and shared v2 config routing."""
 import importlib.util
+import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -127,6 +132,57 @@ class AgnosticSkillTests(unittest.TestCase):
             for cmd in cmds:
                 self.assertIn(f'"{cmd}"', src, cmd)
         self.assertTrue((LR / "bin/lean-runbook").is_file() and (LR / "bin/lean-design").is_file())
+
+    def test_all_agents_keep_model_inherit(self):
+        agents = sorted(ROOT.glob("plugins/*/agents/*.md"))
+        self.assertGreaterEqual(len(agents), 4, agents)
+        for agent_file in agents:
+            fm = re.match(r"---\n(.*?\n)?---", agent_file.read_text(), re.S)
+            self.assertIsNotNone(fm, agent_file)
+            models = re.findall(r"^model:\s*(.*?)\s*$", fm.group(1) or "", re.M)
+            self.assertTrue(models and re.sub(r"\s+#.*$", "", models[-1]).strip("\"'") == "inherit", agent_file)
+
+    def test_v2_config_routing_and_coordinator_done_documented(self):
+        swarm_skill = (ROOT / "plugins/swarmctl/skills/swarmctl/SKILL.md").read_text()
+        for token in ("swarmctl config", "swarmctl ui", "swarmctl watch", "swarmctl inspect", "swarmctl resume",
+                      "--role", "--review-for", "--branch", "--detach", "--timeout", "--allow-write",
+                      "--allow-subagents", "~/.config/ai-plugins/config.json", ".ai-plugins.json"):
+            self.assertIn(token, swarm_skill, token)
+        claude_ref = (LR / "skills/lean-runbook/references/harness-claude.md").read_text()
+        generic_ref = (LR / "skills/lean-runbook/references/harness-generic.md").read_text()
+        lr_skill = (LR / "skills/lean-runbook/SKILL.md").read_text()
+        ld_skill = (LR / "skills/lean-design/SKILL.md").read_text()
+        dr_skill = (ROOT / "plugins/deep-review/skills/deep-review/SKILL.md").read_text()
+        bl_skill = (ROOT / "plugins/build-loop/skills/build-loop/SKILL.md").read_text()
+        for doc in (claude_ref, generic_ref, lr_skill):
+            self.assertIn("--resolve-seat", doc)
+            self.assertIn("~/.config/ai-plugins/config.json", doc)
+            self.assertRegex(doc, r"(?i)coordinator owns|only the `orchestrator` runs")
+            self.assertRegex(doc, r"(?i)structured handoff")
+            self.assertRegex(doc, r"(?i)consolidat")
+        for doc in (ld_skill, dr_skill, bl_skill):
+            self.assertIn("~/.config/ai-plugins/config.json", doc)
+            self.assertIn("review_policy", doc)
+
+    def test_codex_review_sh_fails_fast_when_codex_disabled_in_config(self):
+        script = ROOT / "plugins/build-loop/scripts/codex-review.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "config.json"
+            cfg_path.write_text(json.dumps({"version": 1, "runners": {"claude": {"enabled": True}, "codex": {"enabled": False}}}))
+            ctx = tmp_path / "ctx.md"
+            rubric = tmp_path / "rubric.md"
+            out = tmp_path / "out.md"
+            ctx.write_text("ctx")
+            rubric.write_text("rubric")
+            env = {**os.environ, "AI_PLUGINS_CONFIG": str(cfg_path)}
+            t0 = time.monotonic()
+            res = subprocess.run(["bash", str(script), str(ROOT), "HEAD", str(ctx), str(rubric), str(out)],
+                                 env=env, cwd=tmp_path, capture_output=True, text=True, timeout=5)
+            elapsed = time.monotonic() - t0
+            self.assertNotEqual(res.returncode, 0)
+            self.assertLess(elapsed, 1.0, f"expected <1s fast-fail, took {elapsed:.2f}s")
+            self.assertIn("swarmctl config", res.stderr)
 
 
 if __name__ == "__main__":

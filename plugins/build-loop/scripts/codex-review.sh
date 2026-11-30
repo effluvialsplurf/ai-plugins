@@ -21,6 +21,29 @@ for a in "$@"; do if [ "$a" = --dry-run ]; then DRY=1; else ARGS+=("$a"); fi; do
 [ "${#ARGS[@]}" -eq 5 ] || { echo "usage: $0 <worktree> <base> <context-file> <rubric-file> <out.md> [--dry-run]" >&2; exit 64; }
 WT="${ARGS[0]}"; BASE="${ARGS[1]}"; CTX="${ARGS[2]}"; RUBRIC="${ARGS[3]}"; OUT="${ARGS[4]}"
 MODEL="${CODEX_MODEL:-gpt-6-astra}"; EFFORT="${CODEX_EFFORT:-high}"; AUTH="${CODEX_AUTH_FILE:-$HOME/.codex/auth.json}"
+python3 - "${AI_PLUGINS_CONFIG:-$HOME/.config/ai-plugins/config.json}" "$PWD/.ai-plugins.json" "$WT/.ai-plugins.json" <<'PY' || { echo "codex runner is disabled in config; run 'swarmctl config' to enable and configure codex" >&2; exit 2; }
+import json, pathlib, sys
+found, enabled = False, True
+for raw in sys.argv[1:]:
+    p = pathlib.Path(raw)
+    if not p.is_file():
+        continue
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if not isinstance(data, dict):
+        continue
+    runners = data.get("runners")
+    if isinstance(runners, dict):
+        found = True
+        codex = runners.get("codex")
+        if isinstance(codex, dict) and isinstance(codex.get("enabled"), bool):
+            enabled = codex["enabled"]
+        elif "codex" not in runners:
+            enabled = False
+sys.exit(0 if (not found or enabled) else 1)
+PY
 command -v codex >/dev/null || { echo "codex CLI not found on PATH (install Codex CLI and log in)" >&2; exit 127; }
 command -v git >/dev/null || { echo "git not found on PATH" >&2; exit 127; }
 [ -f "$CTX" ] && [ -f "$RUBRIC" ] || { echo "missing context file or rubric file" >&2; exit 2; }
