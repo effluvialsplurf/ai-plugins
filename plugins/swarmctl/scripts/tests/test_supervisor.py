@@ -765,5 +765,41 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(seen["remove"], {"force": False, "branch_owned": False, "worktree_root": str(self.root / "wtroot")})
 
 
+    def test_v2_stamps_version(self) -> None:
+        self.store.init_swarm("default", str(self.root), supervisor_version=1)
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01)
+        self.assertEqual(self.store.get_meta()["supervisor_version"], 2)
+        self.assertEqual((self.swarm_dir / "supervisor.lock").read_text(encoding="utf-8"), f"{os.getpid()} v2\n")
+
+    def test_stale_v1_restart(self) -> None:
+        self.store.init_swarm("default", str(self.root), supervisor_version=1)
+        self.store.add_worker("w", "task")
+        lock = self.swarm_dir / "supervisor.lock"
+        v1 = subprocess.Popen(
+            [sys.executable, "-c", f"import fcntl, time; f = open({str(lock)!r}, 'a+'); fcntl.flock(f, fcntl.LOCK_EX); print(1, flush=True); time.sleep(60)",
+             "swarmctl.supervisor", f"--swarm-dir={self.swarm_dir}"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            assert v1.stdout is not None and v1.stdout.readline().strip() == "1"
+            with self.store._write_tx() as conn:  # busy v1: drain first, never orphan a turn
+                conn.execute("UPDATE workers SET state = 'working', pid = ? WHERE name = 'w'", (v1.pid,))
+            self.assertIsNone(ensure_supervisor(self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01))
+            self.assertIsNone(v1.poll())
+            with self.store._write_tx() as conn:
+                conn.execute("UPDATE workers SET state = 'waiting', pid = NULL WHERE name = 'w'")
+            pid = ensure_supervisor(self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01, kill_grace_sec=0.5)
+            self.assertIsNotNone(pid)
+            self.assertIsNotNone(v1.wait(timeout=5))
+            end = time.monotonic() + 5
+            while _is_pid_alive(pid) and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertEqual(self.store.get_meta()["supervisor_version"], 2)
+        finally:
+            v1.kill()
+            v1.wait()
+            assert v1.stdout is not None
+            v1.stdout.close()
+
+
 if __name__ == "__main__":
     unittest.main()

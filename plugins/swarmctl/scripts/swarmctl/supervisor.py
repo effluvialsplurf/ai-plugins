@@ -12,6 +12,7 @@ from .store import SwarmStore, _now_iso
 from .worktree import WorkspaceManager
 
 
+SUPERVISOR_VERSION = 2
 KEEP_TURN_LOGS = 20
 _LOG_CHUNK = 1 << 20
 _TURN_LOG_RE = re.compile(r"turn-([1-9][0-9]*)\.jsonl$")
@@ -220,21 +221,73 @@ def _has_pending_work(store: SwarmStore) -> bool:
         return row is not None
 
 
+def _lock_free(sdir: Path) -> bool:
+    with open(sdir / "supervisor.lock", "a+", encoding="utf-8") as lock_f:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        return True
+
+
+def _lock_text(sdir: Path) -> str:
+    try:
+        return (sdir / "supervisor.lock").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _is_stale_v1(sdir: Path) -> bool:
+    """Lock is held by a pre-v2 daemon (`INV-9`) that is idle: stale AND no worker `working`/`killing`."""
+    m, ver, busy = re.match(r"\s*\d+ v(\d+)", _lock_text(sdir)), SUPERVISOR_VERSION, False
+    try:
+        with SwarmStore(sdir / "board.db") as st, st._read_tx() as conn:
+            row = conn.execute("SELECT supervisor_version FROM meta WHERE id = 1").fetchone()
+            ver = int(row[0]) if row is not None else ver
+            busy = int(conn.execute("SELECT COUNT(*) FROM workers WHERE state IN ('working', 'killing')").fetchone()[0]) > 0
+    except Exception:
+        return False
+    return not busy and (ver < SUPERVISOR_VERSION or not (m and int(m.group(1)) >= SUPERVISOR_VERSION))
+
+
+def _daemon_pids(sdir: Path) -> set[int]:
+    pids = {int(m.group(1))} if (m := re.match(r"\s*(\d+)", _lock_text(sdir))) else set()
+    for entry in Path("/proc").iterdir():
+        try:
+            args = entry.joinpath("cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if entry.name.isdigit() and b"swarmctl.supervisor" in args and f"--swarm-dir={sdir}".encode() in args:
+            pids.add(int(entry.name))
+    pids.discard(os.getpid())
+    return pids
+
+
+def _restart_stale(sdir: Path, kill_grace_sec: float) -> bool:
+    """SIGTERM (then SIGKILL) the stale v1 daemon; True once the lock is free."""
+    for sig, wait in ((signal.SIGTERM, max(kill_grace_sec, 1.0)), (signal.SIGKILL, 1.0)):
+        for pid in _daemon_pids(sdir):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        end = time.monotonic() + wait
+        while time.monotonic() < end and not _lock_free(sdir):
+            time.sleep(0.02)
+        if _lock_free(sdir):
+            return True
+    return False
+
+
 def ensure_supervisor(
     swarm_dir: Path | str, *, idle_timeout_sec: float = 60.0, tick_sec: float = 0.25,
     turn_timeout_sec: float | None = None, kill_grace_sec: float = 3.0,
 ) -> int | None:
     sdir = Path(swarm_dir).resolve()
     sdir.mkdir(parents=True, exist_ok=True)
-    lock_f = open(sdir / "supervisor.lock", "a+", encoding="utf-8")
-    try:
-        try:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return None
-        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-    finally:
-        lock_f.close()
+    if not _lock_free(sdir) and not (_is_stale_v1(sdir) and _restart_stale(sdir, kill_grace_sec)):
+        return None
     scripts_root = str(Path(__file__).resolve().parents[1])
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
@@ -274,7 +327,13 @@ def run_supervisor_loop(
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
+        lock_f.seek(0)
+        lock_f.truncate()
+        lock_f.write(f"{os.getpid()} v{SUPERVISOR_VERSION}\n")
+        lock_f.flush()
         store, wm = SwarmStore(sdir / "board.db"), (workspace_manager or WorkspaceManager())
+        with store._write_tx() as conn:
+            conn.execute("UPDATE meta SET supervisor_version = ?", (SUPERVISOR_VERSION,))
         active: dict[str, _ActiveTurn] = {}
         orphan_killing_term_at: dict[str, float] = {}
         idle_since, ticks = None, 0
