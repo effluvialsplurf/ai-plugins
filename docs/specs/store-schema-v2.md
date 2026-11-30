@@ -2,7 +2,7 @@
 
 - **Slug:** `store-schema-v2`
 - **Date:** `2026-11-30`
-- **Status:** Approved
+- **Status:** Implemented
 - **Slice Scope:** ≤2 commits, ≤430 LOC (strictly ≤3 commits / ≤600 LOC)
 - **Parent Feature / Roadmap:** Epic `swarmctl-v2` — Slice 2 of 10 (`SLICE-2`, Wave 1 parallel with `SLICE-1` & `SLICE-3`)
 

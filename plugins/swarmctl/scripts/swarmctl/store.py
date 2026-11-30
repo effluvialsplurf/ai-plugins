@@ -73,6 +73,12 @@ def _pos_finite(val: Any, name: str) -> float:
     return float(val)
 
 
+def _nonneg_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"{name} must be an integer >= 0")
+    return int(val)
+
+
 def validate_ident(value: str, kind: str) -> str:
     if isinstance(value, str):
         if kind == "swarm" and SWARM_ID_RE.fullmatch(value):
@@ -181,8 +187,9 @@ class SwarmStore:
                    default_model: str = "", max_concurrent: int = 4, max_turns: int = 25, *,
                    worktree_root: str = "", supervisor_version: int = 2) -> dict[str, Any]:
         validate_ident(swarm_id, "swarm")
-        if max_concurrent < 1 or max_turns < 1:
-            raise ValueError("max_concurrent and max_turns must be >= 1")
+        if (isinstance(max_concurrent, bool) or isinstance(max_turns, bool) or isinstance(supervisor_version, bool)
+                or max_concurrent < 1 or max_turns < 1 or supervisor_version < 1):
+            raise ValueError("max_concurrent, max_turns, and supervisor_version must be integers >= 1")
         with self._write_tx() as conn:
             row = conn.execute("SELECT * FROM meta WHERE id = 1").fetchone()
             if row is not None:
@@ -231,7 +238,13 @@ class SwarmStore:
             raise ValueError(f"Invalid permission_mode: {resolved_perm!r}")
         t_sec = _pos_finite(timeout_sec, "timeout_sec")
         s_sec = _pos_finite(stall_timeout_sec, "stall_timeout_sec")
-        allow_list = [str(p) for p in (allow_write or [])]
+        if isinstance(allow_write, (str, bytes)):
+            raise ValueError("allow_write must be an iterable of path strings, not a bare string")
+        allow_list = []
+        for p in (allow_write or ()):
+            if not isinstance(p, str) or not p.strip():
+                raise ValueError("allow_write entries must be non-empty strings")
+            allow_list.append(p)
         with self._write_tx() as conn:
             meta = self.get_meta()
             existing = conn.execute("SELECT state FROM workers WHERE name = ?", (name,)).fetchone()
@@ -323,6 +336,8 @@ class SwarmStore:
     def claim_runnable_workers(self, limit: int | None = None) -> list[dict[str, Any]]:
         with self._write_tx() as conn:
             meta = self.get_meta()
+            if str(meta.get("rate_limited_at") or "").strip():
+                return []
             active = int(conn.execute("SELECT COUNT(*) FROM workers WHERE state IN ('working', 'killing')").fetchone()[0])
             slots = max(0, int(meta["max_concurrent"]) - active)
             if limit is not None:
@@ -340,9 +355,91 @@ class SwarmStore:
             ).fetchall()
             now, claimed = _now_iso(), []
             for r in rows:
-                conn.execute("UPDATE workers SET state = 'working', last_error = '', updated_at = ? WHERE name = ?", (now, r["name"]))
+                conn.execute(
+                    "UPDATE workers SET state = 'working', last_error = '', turn_started_at = ?, turn_start_seq = ?, log_offset = 0, last_activity_at = ?, updated_at = ? WHERE name = ?",
+                    (now, head_seq, now, now, r["name"]),
+                )
                 claimed.append({**dict(self._require_worker_row(conn, r["name"])), "delivered_max_seq": head_seq})
             return claimed
+
+    def update_worker_session(
+        self, name: str, session_id: str = "", *, log_offset: int | None = None, last_activity_at: str | None = None
+    ) -> dict[str, Any]:
+        if log_offset is not None:
+            _nonneg_int(log_offset, "log_offset")
+        with self._write_tx() as conn:
+            row = self._require_worker_row(conn, name)
+            now = _now_iso()
+            new_sid = str(session_id) if session_id else str(row["session_id"])
+            new_off = int(log_offset) if log_offset is not None else int(row["log_offset"])
+            new_act = str(last_activity_at) if last_activity_at is not None else now
+            conn.execute(
+                "UPDATE workers SET session_id = ?, log_offset = ?, last_activity_at = ?, updated_at = ? WHERE name = ?",
+                (new_sid, new_off, new_act, now, name),
+            )
+            return _public_worker(self._require_worker_row(conn, name))
+
+    def record_turn_usage(
+        self, worker_name: str, turn_no: int, *, model: str = "", input_tokens: int = 0, output_tokens: int = 0,
+        cache_read_tokens: int = 0, cache_write_tokens: int = 0, cost_usd: float = 0.0,
+        duration_ms: int = 0, exit_code: int = 0,
+    ) -> dict[str, Any]:
+        t_no = _nonneg_int(turn_no, "turn_no")
+        in_tok = _nonneg_int(input_tokens, "input_tokens")
+        out_tok = _nonneg_int(output_tokens, "output_tokens")
+        cr_tok = _nonneg_int(cache_read_tokens, "cache_read_tokens")
+        cw_tok = _nonneg_int(cache_write_tokens, "cache_write_tokens")
+        dur_ms = _nonneg_int(duration_ms, "duration_ms")
+        if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)) or not math.isfinite(float(cost_usd)) or float(cost_usd) < 0.0:
+            raise ValueError("cost_usd must be a finite number >= 0")
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            raise ValueError("exit_code must be an integer")
+        with self._write_tx() as conn:
+            self._require_worker_row(conn, worker_name)
+            cur = conn.execute(
+                """INSERT INTO turn_usage (worker_name, turn_no, model, input_tokens, output_tokens,
+                  cache_read_tokens, cache_write_tokens, cost_usd, duration_ms, exit_code, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (worker_name, t_no, str(model), in_tok, out_tok, cr_tok, cw_tok, float(cost_usd), dur_ms, int(exit_code), _now_iso()),
+            )
+            return dict(conn.execute("SELECT * FROM turn_usage WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    def inspect_worker(self, name: str) -> dict[str, Any]:
+        with self._read_tx() as conn:
+            row = self._require_worker_row(conn, name)
+            w_data = {k: v for k, v in dict(row).items() if k != "worker_token"}
+            tot = conn.execute("SELECT * FROM worker_usage_totals WHERE worker_name = ?", (name,)).fetchone()
+            totals = dict(tot) if tot is not None else {
+                "worker_name": name, "turns": 0, "input_tokens": 0, "output_tokens": 0,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0, "duration_ms": 0,
+            }
+            turns = [dict(r) for r in conn.execute("SELECT * FROM turn_usage WHERE worker_name = ? ORDER BY turn_no ASC, id ASC", (name,)).fetchall()]
+            return {**w_data, "usage_totals": totals, "turn_usage": turns}
+
+    def set_rate_limit(self, reason: str, until: str = "", *, worker_name: str | None = None) -> dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Rate limit reason must be non-empty")
+        with self._write_tx() as conn:
+            self.get_meta()
+            now = _now_iso()
+            conn.execute(
+                "UPDATE meta SET rate_limited_at = ?, rate_limited_until = ?, rate_limit_reason = ? WHERE id = 1",
+                (now, str(until), reason),
+            )
+            if worker_name is not None:
+                w_row = self._require_worker_row(conn, worker_name)
+                new_state = w_row["state"] if w_row["state"] in ("killing", "killed") else "waiting"
+                conn.execute(
+                    "UPDATE workers SET state = ?, pid = NULL, turn_started_at = '', last_error = ?, updated_at = ? WHERE name = ?",
+                    (new_state, reason, now, worker_name),
+                )
+            return self.get_meta()
+
+    def clear_rate_limit(self) -> dict[str, Any]:
+        with self._write_tx() as conn:
+            self.get_meta()
+            conn.execute("UPDATE meta SET rate_limited_at = '', rate_limited_until = '', rate_limit_reason = '' WHERE id = 1")
+            return self.get_meta()
 
     def _require_worker_row(self, conn: sqlite3.Connection, name: str) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM workers WHERE name = ?", (name,)).fetchone()
@@ -360,7 +457,7 @@ class SwarmStore:
             row = self._require_worker_row(conn, name)
             new_state = row["state"] if row["state"] in ("killing", "killed") else "waiting"
             new_seq = max(int(row["last_seen_seq"]), int(delivered_max_seq))
-            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_count = turn_count + 1, last_seen_seq = ?, session_id = ?, fork_session_id = '', transcript_seed = '', updated_at = ? WHERE name = ?",
+            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_started_at = '', turn_count = turn_count + 1, last_seen_seq = ?, session_id = ?, fork_session_id = '', transcript_seed = '', updated_at = ? WHERE name = ?",
                          (new_state, new_seq, session_id or row["session_id"], _now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 
@@ -385,7 +482,7 @@ class SwarmStore:
     def mark_killed(self, name: str) -> dict[str, Any]:
         with self._write_tx() as conn:
             self._require_worker_row(conn, name)
-            conn.execute("UPDATE workers SET state = 'killed', pid = NULL, updated_at = ? WHERE name = ?", (_now_iso(), name))
+            conn.execute("UPDATE workers SET state = 'killed', pid = NULL, turn_started_at = '', updated_at = ? WHERE name = ?", (_now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 
     def mark_stopped(self, name: str, delivered_max_seq: int, error: str = "") -> dict[str, Any]:
@@ -393,7 +490,7 @@ class SwarmStore:
             row = self._require_worker_row(conn, name)
             new_state = row["state"] if row["state"] in ("killing", "killed") else "stopped"
             new_seq = max(int(row["last_seen_seq"]), int(delivered_max_seq))
-            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_count = turn_count + 1, last_seen_seq = ?, last_error = ?, updated_at = ? WHERE name = ?",
+            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_started_at = '', turn_count = turn_count + 1, last_seen_seq = ?, last_error = ?, updated_at = ? WHERE name = ?",
                          (new_state, new_seq, error, _now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 

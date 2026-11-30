@@ -412,6 +412,101 @@ class TestSwarmStore(unittest.TestCase):
                     st.add_worker("w-bad-to", "brief", timeout_sec=bad_to)  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
                     st.add_worker("w-bad-stall", "brief", stall_timeout_sec=bad_to)  # type: ignore[arg-type]
+            for bad_aw in ("bare-string.md", [""], ["   "], [123]):
+                with self.assertRaises(ValueError):
+                    st.add_worker("w-bad-aw", "brief", allow_write=bad_aw)  # type: ignore[arg-type]
+
+    def test_turn_usage_view_inspect_session_update_and_rate_limit(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("w1", "task 1")
+        other_dir = self.root / "wt-w2"
+        other_dir.mkdir()
+        self.store.add_worker("w2", "task 2", workspace_mode="share", workspace_path=str(other_dir), fork_from="w1")
+
+        # 0-turn inspect_worker keeps transcript_seed, strips worker_token, defaults usage_totals to 0
+        insp0 = self.store.inspect_worker("w2")
+        self.assertNotIn("worker_token", insp0)
+        self.assertIn("=== Initial Brief ===", insp0["transcript_seed"])
+        self.assertEqual(insp0["usage_totals"]["turns"], 0)
+        self.assertEqual(insp0["usage_totals"]["input_tokens"], 0)
+        self.assertEqual(insp0["usage_totals"]["cost_usd"], 0.0)
+        self.assertEqual(insp0["turn_usage"], [])
+        with self.assertRaises(ValueError):
+            self.store.inspect_worker("nonexistent")
+
+        # Claim w1 -> initializes turn_started_at, turn_start_seq, log_offset=0, last_activity_at
+        claimed = self.store.claim_runnable_workers(limit=1)
+        self.assertEqual(len(claimed), 1)
+        c_w1 = claimed[0]
+        self.assertEqual(c_w1["name"], "w1")
+        self.assertTrue(c_w1["turn_started_at"])
+        self.assertEqual(c_w1["turn_start_seq"], 2)
+        self.assertEqual(c_w1["log_offset"], 0)
+        self.assertTrue(c_w1["last_activity_at"])
+
+        # update_worker_session commits early session_id and log_offset
+        up1 = self.store.update_worker_session("w1", session_id="sid-early-1", log_offset=512)
+        self.assertNotIn("worker_token", up1)
+        self.assertNotIn("transcript_seed", up1)
+        self.assertEqual(up1["session_id"], "sid-early-1")
+        self.assertEqual(up1["log_offset"], 512)
+        for bad_off in (-1, True):
+            with self.assertRaises(ValueError):
+                self.store.update_worker_session("w1", log_offset=bad_off)  # type: ignore[arg-type]
+
+        # 429 rate-limit pause: parks w1 in waiting without incrementing turn_count or last_seen_seq, blocks claims
+        self.store.set_worker_pid("w1", 4242)
+        rl_meta = self.store.set_rate_limit("429 Too Many Requests", until="2026-11-30T19:00:00Z", worker_name="w1")
+        self.assertTrue(rl_meta["rate_limited_at"])
+        self.assertEqual(rl_meta["rate_limited_until"], "2026-11-30T19:00:00Z")
+        self.assertEqual(rl_meta["rate_limit_reason"], "429 Too Many Requests")
+        w1_parked = self.store.get_worker_internal("w1")
+        assert w1_parked is not None
+        self.assertEqual(w1_parked["state"], "waiting")
+        self.assertIsNone(w1_parked["pid"])
+        self.assertEqual(w1_parked["turn_count"], 0)
+        self.assertEqual(w1_parked["last_seen_seq"], 0)
+        self.assertEqual(w1_parked["session_id"], "sid-early-1")
+        self.assertEqual(self.store.claim_runnable_workers(), [])
+
+        # Clear rate limit -> w1 and w2 claimable again
+        cleared = self.store.clear_rate_limit()
+        self.assertEqual(cleared["rate_limited_at"], "")
+        self.assertEqual(cleared["rate_limited_until"], "")
+        self.assertEqual(cleared["rate_limit_reason"], "")
+        reclaimed = self.store.claim_runnable_workers()
+        self.assertEqual([w["name"] for w in reclaimed], ["w1", "w2"])
+
+        # Record turn usage across 2 turns on w1 -> worker_usage_totals view & inspect_worker sum accurately
+        u1 = self.store.record_turn_usage(
+            "w1", 1, model="sonnet", input_tokens=1000, output_tokens=250,
+            cache_read_tokens=500, cache_write_tokens=100, cost_usd=0.015, duration_ms=1200, exit_code=0,
+        )
+        u2 = self.store.record_turn_usage(
+            "w1", 2, model="sonnet", input_tokens=2000, output_tokens=750,
+            cache_read_tokens=1500, cache_write_tokens=300, cost_usd=0.035, duration_ms=2800, exit_code=0,
+        )
+        self.assertEqual((u1["turn_no"], u2["turn_no"]), (1, 2))
+        insp1 = self.store.inspect_worker("w1")
+        self.assertNotIn("worker_token", insp1)
+        self.assertEqual(len(insp1["turn_usage"]), 2)
+        tot = insp1["usage_totals"]
+        self.assertEqual(tot["turns"], 2)
+        self.assertEqual(tot["input_tokens"], 3000)
+        self.assertEqual(tot["output_tokens"], 1000)
+        self.assertEqual(tot["cache_read_tokens"], 2000)
+        self.assertEqual(tot["cache_write_tokens"], 400)
+        self.assertAlmostEqual(tot["cost_usd"], 0.050, places=6)
+        self.assertEqual(tot["duration_ms"], 4000)
+
+        with self.assertRaises(ValueError):
+            self.store.set_rate_limit("   ")
+        with self.assertRaises(ValueError):
+            self.store.record_turn_usage("w1", -1)
+        with self.assertRaises(ValueError):
+            self.store.record_turn_usage("w1", 1, cost_usd=-0.1)
+        with self.assertRaises(ValueError):
+            self.store.record_turn_usage("unknown", 1)
 
 
 if __name__ == "__main__":
