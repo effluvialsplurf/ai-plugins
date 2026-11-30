@@ -4,7 +4,7 @@ from __future__ import annotations
 import codecs
 from dataclasses import dataclass
 from datetime import datetime
-import json, os, re, shlex, signal, subprocess, tempfile
+import json, math, os, re, shlex, signal, stat, subprocess, tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
@@ -84,6 +84,16 @@ class StreamEvent:
 _PIPE_RESET_RE = re.compile(r"\|\s*(\d{9,13})\s*$")
 
 
+_RATE_LIMIT_RE = re.compile(r"(?i)\b429\b|too many requests|usage limit|rate[ _-]?limit")
+
+
+def _num(value: Any) -> float | None:
+    """Finite non-bool number or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
 def _parse_reset(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
@@ -92,16 +102,26 @@ def _parse_reset(value: Any) -> float | None:
             value = float(value)
         except ValueError:
             try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                value = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
             except ValueError:
                 return None
-    if isinstance(value, (int, float)) and value > 0:
-        return float(value) / 1000.0 if value > 1e11 else float(value)
-    return None
+    n = _num(value)
+    if n is None or n <= 0:
+        return None
+    return n / 1000.0 if n > 1e11 else n
 
 
 def _int(value: Any) -> int:
-    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else 0
+
+
+def _safe_sid(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return _validate_cli_arg(value, "session_id")
+    except ValueError:
+        return None
 
 
 class StreamParser:
@@ -130,12 +150,12 @@ class StreamParser:
             return []
         if not isinstance(obj, dict):
             return []
-        kind, sid = obj.get("type"), obj.get("session_id")
-        sid = sid if isinstance(sid, str) and sid else None
+        kind, sid = obj.get("type"), _safe_sid(obj.get("session_id"))
         if kind == "system" and obj.get("subtype") == "init":
             return [StreamEvent("init", obj, session_id=sid)]
         if kind == "assistant":
-            content = (obj.get("message") or {}).get("content")
+            msg = obj.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
             events = []
             for blk in content if isinstance(content, list) else []:
                 if not isinstance(blk, dict):
@@ -151,7 +171,8 @@ class StreamParser:
         if kind == "rate_limit_event":
             info = obj.get("rate_limit_info") if isinstance(obj.get("rate_limit_info"), dict) else {}
             hit = info.get("status") == "rejected"
-            reset = next((_parse_reset(info[k]) for k in ("resetsAt", "resets_at", "reset_at") if k in info), None)
+            reset = next((r for r in (_parse_reset(info.get(k)) for k in ("resetsAt", "resets_at", "reset_at"))
+                          if r is not None), None)
             return [StreamEvent("rate_limit", obj, session_id=sid, rate_limited=hit,
                                 rate_limit_reset=reset if hit else None)]
         if kind == "result":
@@ -161,22 +182,33 @@ class StreamParser:
                 "cache_read_tokens": _int(u.get("cache_read_input_tokens")),
                 "cache_write_tokens": _int(u.get("cache_creation_input_tokens"))}
             err, text = bool(obj.get("is_error")), str(obj.get("result") or "")
-            limited = err and (obj.get("api_error_status") == 429 or "429" in text
-                               or "usage limit" in text.lower() or "rate limit" in text.lower())
+            limited = err and (obj.get("api_error_status") == 429 or bool(_RATE_LIMIT_RE.search(text)))
             m = _PIPE_RESET_RE.search(text) if limited else None
-            cost = obj.get("total_cost_usd", obj.get("cost_usd"))
             return [StreamEvent("result", obj, session_id=sid, usage=usage,
-                                cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
-                                duration_ms=obj.get("duration_ms") if isinstance(obj.get("duration_ms"), (int, float)) else None,
+                                cost_usd=_num(obj.get("total_cost_usd", obj.get("cost_usd"))),
+                                duration_ms=_num(obj.get("duration_ms")),
                                 is_error=err, rate_limited=limited,
                                 rate_limit_reset=_parse_reset(m.group(1)) if m else None)]
         return [StreamEvent("raw", obj, session_id=sid)]
 
 
+def _private_dir(d: Path) -> Path:
+    """Create `d` (0700) if absent; fail closed unless it is a real, non-symlink dir owned by us."""
+    d.mkdir(exist_ok=True, mode=0o700)
+    st = os.lstat(d)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError(f"untrusted directory (symlink or foreign owner): {d}")
+    os.chmod(d, 0o700)
+    return d
+
+
 def write_empty_mcp_config(swarm_dir: str | Path) -> Path:
     """Atomically write `<swarm_dir>/mcp/empty.json` (`{"mcpServers": {}}`, 0600); errors propagate (fail-closed)."""
     d = Path(swarm_dir) / "mcp"
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_dir(d)
+    if (d / "empty.json").is_symlink():
+        raise PermissionError(f"refusing symlinked MCP config: {d / 'empty.json'}")
     fd, tmp = tempfile.mkstemp(dir=str(d), prefix=".empty-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -312,12 +344,12 @@ class BaseAdapter:
 
 def _validate_write_path(raw: str) -> str:
     """Return normalized relative path or raise ValueError (`EDGE-2`): no empty/absolute/`..`/glob/rule-injection chars."""
-    if not isinstance(raw, str) or not raw or raw.startswith(("/", "~")) or any(
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or raw.startswith("/") or any(
         c in _BAD_PATH_CHARS or ord(c) < 32 or ord(c) == 127 for c in raw
     ):
         raise ValueError(f"Invalid allow_write path: {raw!r}")
     parts = [x for x in PurePosixPath(raw).parts if x != "."]
-    if not parts or ".." in parts:
+    if not parts or ".." in parts or parts[0].startswith(("~", "-")):
         raise ValueError(f"Invalid allow_write path: {raw!r}")
     return "/".join(parts)
 
@@ -370,11 +402,13 @@ class ClaudeAdapter(BaseAdapter):
         mode = req.permission_mode
         if mode not in ("readonly", "edit", "unsafe"):
             raise ValueError(f"Unsupported permission_mode: {mode!r}")
+        if not isinstance(req.allow_write, (tuple, list)):
+            raise ValueError(f"allow_write must be a tuple/list of paths, not {type(req.allow_write).__name__}")
         writes = [_validate_write_path(p) for p in req.allow_write] if mode == "readonly" else []
-        base = Path(req.swarm_dir) if req.swarm_dir else Path(tempfile.gettempdir()) / f"swarmctl-{os.getuid()}"
+        base = Path(req.swarm_dir) if req.swarm_dir else _private_dir(Path(tempfile.gettempdir()) / f"swarmctl-{os.getuid()}")
         cmd.extend(["--strict-mcp-config", "--mcp-config", str(write_empty_mcp_config(base))])
         if self._supports_setting_sources():
-            cmd.extend(["--setting-sources", "user"])
+            cmd.extend(["--setting-sources", ""])  # zero sources: no user/project/local settings are loaded
         if mode == "readonly":
             tools = "Read,Grep,Glob,Bash" + (",Write" if writes else "")
             rules = _CLAUDE_READONLY_TOOLS + "".join(f",Write({w})" for w in writes)
@@ -388,23 +422,16 @@ class ClaudeAdapter(BaseAdapter):
 
     def _parse_output(self, raw_stdout: str, raw_stderr: str, req: TurnRequest) -> tuple[str, str]:
         stripped = raw_stdout.strip()
-        if stripped:
-            for cand in [stripped] + list(reversed([ln.strip() for ln in stripped.splitlines() if ln.strip()])):
-                try:
-                    obj = json.loads(cand)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and ("session_id" in obj or "result" in obj):
-                    raw_sid = obj.get("session_id")
-                    sid = req.session_id
-                    if isinstance(raw_sid, str) and raw_sid:
-                        try:
-                            sid = _validate_cli_arg(raw_sid, "session_id")
-                        except ValueError:
-                            sid = req.session_id
-                    res = obj.get("result")
-                    return sid, (str(res) if res is not None else raw_stdout)
-        return req.session_id, raw_stdout
+        sid, res = None, None  # latest valid session_id and latest result, found independently (stream-json or json)
+        for cand in ([stripped] + list(reversed([ln.strip() for ln in stripped.splitlines() if ln.strip()]))) if stripped else []:
+            try:
+                obj = json.loads(cand)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                sid = sid or _safe_sid(obj.get("session_id"))
+                res = obj.get("result") if res is None else res
+        return sid or req.session_id, (str(res) if res is not None else raw_stdout)
 
 
 class TemplateAdapter(BaseAdapter):
