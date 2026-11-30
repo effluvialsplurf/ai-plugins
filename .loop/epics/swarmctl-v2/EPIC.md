@@ -23,12 +23,13 @@ Harden `plugins/swarmctl` (eliminating all 11 usage-log failure modes `RISK-1`..
 ## 2. Shared Contracts Registry (Merged into `epic/swarmctl-v2`)
 Canonical files, types, signals, and entrypoints that downstream slices MUST rely on (no guessing).
 
-- `plugins/swarmctl/scripts/swarmctl/config.py::{load_config(repo, cli=None, *, home=None), save_user_config(cfg, *, home=None)->Path, preflight_runner(runner, cfg, *, which, home, clock)->None, resolve_review_seat(cfg, role, builder_runner, *, which, home)->ReviewSeat, run_interactive_setup(stdin, stdout, *, which, home)->cfg, ConfigError, PreflightError, default_config, validate_config, KNOWN_RUNNERS, ROLES}` *(merged `SLICE-1`)*
-- `plugins/swarmctl/scripts/swarmctl/store.py::SwarmStore` (`user_version=2` in `BEGIN IMMEDIATE`; migrated v1 DBs `supervisor_version=1`, fresh v2 `=2`; `init_swarm(..., worktree_root="", supervisor_version=None)`; `meta` + `workers` v2 cols; `turn_usage` `UNIQUE(worker_name, turn_no)` upsert + purge on re-add + `worker_usage_totals` view; 48-char IDs; `_public_worker()` strips `worker_token` & `transcript_seed`; `get_worker_internal()`, `inspect_worker()`, `update_worker_session()`, `record_turn_usage()`, `set_rate_limit()`/`clear_rate_limit()`) *(merged `SLICE-2`)*
-- `plugins/swarmctl/scripts/swarmctl/worktree.py::WorkspaceManager::{ensure_repo_hygiene(repo_root, worktree_root=None), create(...)->(Path,str), create_v2(repo,swarm_dir,name,mode,swarm_id=None,*,branch=None,detach=False,worktree_root=None)->(Path,str,bool branch_owned), remove(repo,path,branch,mode,force=False,*,branch_owned=True,worktree_root=None)}` *(merged `SLICE-3`)*
-- `plugins/swarmctl/scripts/swarmctl/adapters.py::{StreamEvent, StreamParser(feed_chunk, finish), write_empty_mcp_config(swarm_dir)->Path, TurnRequest(..., allow_write=(), allow_subagents=False, swarm_dir=""), ClaudeAdapter(binary, *, help_probe=None), format_prompt_delta}` *(merged `SLICE-4`)*
-- `plugins/swarmctl/scripts/swarmctl/ui.py::{LOOPBACK_HOSTS, SchemaVersionError, open_readonly_db, parse_jsonl_activity, read_worker_log_slice(..., client_turn, tail), build_snapshot(..., log_offsets, tail), create_ui_server, serve_ui}` & `watch.py::run_watch` *(merged `SLICE-5`)*
-- `plugins/swarmctl/scripts/swarmctl/supervisor.py::{SUPERVISOR_VERSION=2, ensure_supervisor(swarm_dir), run_supervisor_loop(..., clock=, sleep=)}` (`O_RDWR|O_CREAT` `0o600` lock stamp `<pid> v2\n`, verified stale-v1 restart, `O_NOFOLLOW` `0o600` `.swarm/<id>/logs/<w>/turn-<N>.jsonl` keep 20, `256 KiB`/tick drain + early `init` SID, per-worker `timeout_sec`/`stall_timeout_sec` with zero `900.0`, 429 `set_rate_limit`, token-redacted `@`-defanged `@coordinator` alerts on every terminal path) *(merged `SLICE-6`)*
+- `plugins/swarmctl/scripts/swarmctl/config.py::{load_config, save_user_config, preflight_runner, resolve_review_seat, run_interactive_setup, ConfigError, PreflightError, default_config, validate_config, KNOWN_RUNNERS, ROLES}` *(merged `SLICE-1`)*
+- `plugins/swarmctl/scripts/swarmctl/store.py::SwarmStore` (`user_version=2`, `supervisor_version`, `turn_usage` upsert + `worker_usage_totals` view, 48-char IDs, `_public_worker`, `get_worker_internal`, `inspect_worker`, `update_worker_session`, `record_turn_usage`, `set_rate_limit`/`clear_rate_limit`) *(merged `SLICE-2`)*
+- `plugins/swarmctl/scripts/swarmctl/worktree.py::WorkspaceManager::{ensure_repo_hygiene, create, create_v2, remove}` *(merged `SLICE-3`)*
+- `plugins/swarmctl/scripts/swarmctl/adapters.py::{StreamEvent, StreamParser, write_empty_mcp_config, TurnRequest, ClaudeAdapter, format_prompt_delta}` *(merged `SLICE-4`)*
+- `plugins/swarmctl/scripts/swarmctl/ui.py::{LOOPBACK_HOSTS, SchemaVersionError, open_readonly_db, read_worker_log_slice, build_snapshot, create_ui_server, serve_ui}` & `watch.py::run_watch` *(merged `SLICE-5`)*
+- `plugins/swarmctl/scripts/swarmctl/supervisor.py::{SUPERVISOR_VERSION=2, ensure_supervisor, run_supervisor_loop}` *(merged `SLICE-6`)*
+- `plugins/swarmctl/scripts/swarmctl/cli.py`: `config [--show|--non-interactive|--set|--resolve-seat --review-for]`, `inspect <name>`, `resume [--no-wake]`, `init [--worktree-root]`, `add [--role|--review-for|--branch|--detach|--timeout|--stall-timeout|--allow-write|--allow-subagents]` (pre-worktree preflight + `create_v2` + `meta.worktree_root`), `kill` (`branch_owned` + `worktree_root` + detached guard), zero `900.0` *(merged `SLICE-7`)*
 
 ## 3. Slice Board (≤3 commits / ≤600 LOC per slice)
 
@@ -40,17 +41,17 @@ Canonical files, types, signals, and entrypoints that downstream slices MUST rel
 | 4 | `claude-stream-and-isolation` | `slice-adapters` | **Merged** | 3c / 593 LOC | #1, #2 | `claude-sub/claude-sonnet-5-5` / `gemini-4-neon-high` | `slice/claude-stream-and-isolation` |
 | 5 | `readonly-ui-and-watch` | `slice-ui` | **Merged** | 3c / 594 LOC | #2 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/readonly-ui-and-watch` |
 | 6 | `supervisor-stream-alerts` | `slice-supervisor` | **Merged** | 3c / 592 LOC | #2, #3, #4 | `claude-sonnet-5-5-medium` (+Argon C3) / `gemini-4-neon-high` | `slice/supervisor-stream-alerts` |
-| 7 | `cli-config-add-flags` | `slice-cli-flags` | Queued | 3c / ~480 LOC | #1..#6 | `gemini-4-argon-medium` / opposite vendor | `slice/cli-config-add-flags` |
-| 8 | `wait-ui-watch-wiring` | `slice-cli-wait` | Queued | 3c / ~420 LOC | #7 | TBD / opposite vendor | `slice/wait-ui-watch-wiring` |
-| 9 | `plugin-docs-routing` | `slice-plugin-docs` | Queued | 2c / ~360 LOC | #1, #7 | TBD / opposite vendor | `slice/plugin-docs-routing` |
-| 10 | `install-configure` | `slice-install` | Queued | 2c / ~320 LOC | #7..#9 | TBD / opposite vendor | `slice/install-configure` |
+| 7 | `cli-config-add-flags` | `slice-cli-flags` | **Merged** | 3c / 443 LOC | #1..#6 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/cli-config-add-flags` |
+| 8 | `wait-ui-watch-wiring` | `slice-cli-wait` | Queued | 3c / ~420 LOC | #7 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/wait-ui-watch-wiring` |
+| 9 | `plugin-docs-routing` | `slice-plugin-docs` | Queued | 2c / ~360 LOC | #1, #7 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/plugin-docs-routing` |
+| 10 | `install-configure` | `slice-install` | Queued | 2c / ~320 LOC | #7..#9 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/install-configure` |
 
 ## 4. Unforeseen Work / Discovery Inbox
 | ID | From Slice | Discovery / Unexpected Coupling | Disposition |
 |---|---|---|---|
-| D1 | `SLICE-1` | `SLICE-7` catches `PreflightError` (RuntimeError subclass) pre-worktree; `strict-cross-vendor` raises plain `RuntimeError`. | Fold into `#7` |
+| D1 | `SLICE-1` | `SLICE-7` catches `PreflightError` pre-worktree; `strict-cross-vendor` raises plain `RuntimeError`. | **Resolved in `#7`** |
 | D2 | `SLICE-2` | `SwarmStore.__init__` opens write tx; `SLICE-5` UI uses raw `file:?mode=ro` + `PRAGMA user_version >= 2`. | **Resolved in `#5`** |
-| D3 | `SLICE-3` | User `--branch` returns `branch_owned=False`; `--detach` uses `branch=""` + `branch_owned=False`; `remove()` needs `worktree_root` from `meta.worktree_root`. | Fold into `#7` |
+| D3 | `SLICE-3` | `branch_owned` & `worktree_root` on `create_v2` / `remove`. | **Resolved in `#7`** (also mirror in `mcp_server.py` `#8`) |
 | D4 | `SLICE-5` | SPA sets `logOffset = t.next_offset` as fallback default for new mid-session workers; 1-line fix to send `log_offset=0`. | Fold into `#8` |
 
 ## 5. Merge & Verification Log
@@ -60,4 +61,5 @@ Canonical files, types, signals, and entrypoints that downstream slices MUST rel
 - `2026-11-30` `#2` `store-schema-v2` (`3c34ece`) | Builder: `gemini-4-argon-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: `PASS (189 fast)`
 - `2026-11-30` `#4` `claude-stream-and-isolation` (`50486b6`) | Builder: `claude-sub/claude-sonnet-5-5` | Reviewer: `gemini-4-neon-high` | Gate: `PASS (207 fast)`
 - `2026-11-30` `#5` `readonly-ui-and-watch` (`3596164`) | Builder: `gemini-4-argon-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: `PASS (213 fast)`
-- `2026-11-30` `#6` `supervisor-stream-alerts` (`443441d`) | Builder: `claude-sonnet-5-5-medium` (+Argon C3) / Reviewer: `gemini-4-neon-high` | Gate: `PASS (223 fast)`
+- `2026-11-30` `#6` `supervisor-stream-alerts` (`443441d`) | Builder: `claude-sonnet-5-5-medium` (+Argon C3) | Reviewer: `gemini-4-neon-high` | Gate: `PASS (223 fast)`
+- `2026-11-30` `#7` `cli-config-add-flags` (`3555c01`) | Builder: `gemini-4-argon-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: `PASS (227 fast)`
