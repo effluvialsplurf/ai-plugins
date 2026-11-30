@@ -11,7 +11,6 @@ _SWARM_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 _WORKER_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
 _RESERVED_WORKER_NAMES = frozenset({"all", "coordinator", "system"})
 VALID_WORKSPACE_MODES = frozenset({"inherit", "share"})
-_UNSET = object()
 
 
 def validate_ident(value: str, kind: str) -> str:
@@ -52,9 +51,10 @@ def _validate_swarm_branch(branch: str) -> None:
 
 
 def _validate_user_branch(repo_path: Path, branch: str) -> None:
-    if not isinstance(branch, str) or not branch or branch.startswith("-") or branch == "HEAD":
+    if not isinstance(branch, str) or not branch or branch.startswith("-") or branch in ("HEAD", "@"):
         raise ValueError(f"Invalid worktree branch name: {branch!r}")
-    if _run_git(repo_path, ["check-ref-format", "--branch", branch], check=False).returncode != 0:
+    res = _run_git(repo_path, ["check-ref-format", "--branch", branch], check=False)
+    if res.returncode != 0 or res.stdout.strip() != branch:
         raise ValueError(f"Invalid worktree branch name: {branch!r}")
 
 
@@ -71,6 +71,10 @@ def _resolve_worktree_root(repo_path: Path, root: Path | str) -> Path:
 def _validate_share_wt_path(repo_path: Path, raw_path: Path, worktree_root: Path | str | None = None) -> Path:
     if raw_path.is_symlink() or ".." in raw_path.parts:
         raise ValueError(f"Refusing symlink or parent-traversal worktree path: {raw_path}")
+    if raw_path.parent.is_symlink():
+        raise ValueError(f"Refusing symlink in worktree parent directory: {raw_path}")
+    if not worktree_root and raw_path.parent.parent.is_symlink():
+        raise ValueError(f"Refusing symlink in worktree hierarchy: {raw_path}")
     wt_path = raw_path.resolve()
     if worktree_root:
         base = _resolve_worktree_root(repo_path, worktree_root)
@@ -78,6 +82,8 @@ def _validate_share_wt_path(repo_path: Path, raw_path: Path, worktree_root: Path
             raise ValueError(f"Worktree path {wt_path} must reside under {base}/<swarm_id>/<worker>")
         validate_ident(wt_path.parent.name, "swarm")
         validate_ident(wt_path.name, "worker")
+        if wt_path != (base / wt_path.parent.name / wt_path.name).resolve():
+            raise ValueError(f"Worktree path {wt_path} does not match canonical layout")
         return wt_path
     swarm_root = (repo_path / ".swarm").resolve()
     if wt_path == repo_path or not _is_within(wt_path, swarm_root) or wt_path.parent.name != "worktrees":
@@ -116,6 +122,7 @@ class WorkspaceManager:
     def ensure_repo_hygiene(self, repo_root: Path | str, worktree_root: Path | str | None = None) -> None:
         """Idempotently hide `.swarm/` from git (info/exclude) and Godot (`.gdignore`) (`RISK-4`)."""
         repo_path = Path(repo_root).resolve()
+        resolved_wt_root = _resolve_worktree_root(repo_path, worktree_root) if worktree_root else None
         res = _run_git(repo_path, ["rev-parse", "--git-path", "info/exclude"], check=True)
         exclude = Path(res.stdout.strip())
         if not exclude.is_absolute():
@@ -131,10 +138,9 @@ class WorkspaceManager:
             raise ValueError(f"Refusing symlinked .swarm directory: {swarm_root}")
         swarm_root.mkdir(exist_ok=True)
         (swarm_root / ".gdignore").touch()
-        if worktree_root:
-            root = _resolve_worktree_root(repo_path, worktree_root)
-            root.mkdir(parents=True, exist_ok=True)
-            (root / ".gdignore").touch()
+        if resolved_wt_root:
+            resolved_wt_root.mkdir(parents=True, exist_ok=True)
+            (resolved_wt_root / ".gdignore").touch()
 
     def create(
         self,
@@ -174,6 +180,8 @@ class WorkspaceManager:
 
         repo_path = Path(repo_root).resolve()
         if mode == "inherit":
+            if branch is not None or detach:
+                raise ValueError("Cannot specify branch or detach with inherit workspace mode")
             return (repo_path, "", False)
 
         swarm_path = raw_swarm_dir.resolve()
@@ -193,6 +201,7 @@ class WorkspaceManager:
             wt_path = swarm_path / "worktrees" / name
         if wt_path.exists() or wt_path.is_symlink():
             raise RuntimeError(f"Worktree path already exists: {wt_path}")
+        _validate_share_wt_path(repo_path, wt_path, worktree_root)
 
         owned = False
         if detach:
@@ -229,12 +238,18 @@ class WorkspaceManager:
 
     def _guard_detached_head(self, repo_path: Path, wt_path: Path, force: bool) -> None:
         """Refuse (or rescue under `force`) removal of a detached worktree whose HEAD is unreferenced (`EDGE-5`)."""
+        if not (wt_path / ".git").exists() and not wt_path.is_file():
+            # If not a standalone git worktree, verify_clean or worktree remove will handle it
+            return
+        top = _run_git(wt_path, ["rev-parse", "--show-toplevel"], check=False)
+        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != wt_path.resolve():
+            return
         if _run_git(wt_path, ["symbolic-ref", "-q", "HEAD"], check=False).returncode == 0:
             return
         sha = _run_git(wt_path, ["rev-parse", "--verify", "HEAD"], check=False).stdout.strip()
         if not sha:
             return
-        refs = ["refs/heads", "refs/tags", "refs/remotes", "refs/swarm-rescue"]
+        refs = ["refs/heads", "refs/tags", "refs/remotes"]
         reach = _run_git(repo_path, ["for-each-ref", "--contains", sha, "--count=1", *refs], check=True)
         if reach.stdout.strip():
             return
@@ -243,8 +258,8 @@ class WorkspaceManager:
                 f"Refusing to remove detached worktree {wt_path}: HEAD {sha[:12]} is not reachable from any ref "
                 "(pass --force to save it under refs/swarm-rescue/)"
             )
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        _run_git(repo_path, ["update-ref", f"refs/swarm-rescue/{wt_path.name}-{stamp}", sha], check=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        _run_git(repo_path, ["update-ref", f"refs/swarm-rescue/{wt_path.name}-{stamp}-{sha[:8]}", sha], check=True)
 
     def remove(
         self,
@@ -274,8 +289,7 @@ class WorkspaceManager:
                     raise RuntimeError(
                         f"Refusing to remove dirty worktree {wt_path} (pass --force to override):\n{dirty_out}"
                     )
-            if not branch:
-                self._guard_detached_head(repo_path, wt_path, force)
+            self._guard_detached_head(repo_path, wt_path, force)
             rm_args = ["worktree", "remove", *(["--force"] if force else []), str(wt_path)]
             rm_res = _run_git(repo_path, rm_args, check=False)
             if rm_res.returncode != 0:
