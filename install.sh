@@ -153,6 +153,10 @@ if [[ "${CONFIGURE}" -eq 1 && "${ACTION}" != "install" ]]; then
   echo "Option --configure cannot be combined with --${ACTION}." >&2
   exit 1
 fi
+if [[ "${NON_INTERACTIVE}" -eq 1 && "${CONFIGURE}" -eq 0 ]]; then
+  echo "Error: --non-interactive requires --configure." >&2
+  exit 1
+fi
 
 # Registry: plugins come from .claude-plugin/marketplace.json (name|relative source).
 REGISTRY=()
@@ -398,6 +402,19 @@ status_bin() {
   done
 }
 
+resolve_config_bin() {
+  local entry name group rel candidate
+  for entry in "${BIN_CATALOG[@]}"; do
+    IFS='|' read -r name group rel <<< "${entry}"
+    candidate="${REPO_DIR}/${rel}"
+    if [[ -f "$(dirname "$(dirname "${candidate}")")/${name}/config.py" ]]; then
+      echo "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 status_config() {
   local cfg_file="${HOME}/.config/ai-plugins/config.json"
   echo "Shared config (${cfg_file}):"
@@ -405,35 +422,43 @@ status_config() {
     echo "  [default]    not configured (defaults to Claude-only)"
     return 0
   fi
-  python3 -I - "${cfg_file}" <<'PY'
-import json, sys
+  local cfg_bin pkg_dir=""
+  if cfg_bin="$(resolve_config_bin)"; then
+    pkg_dir="$(dirname "$(dirname "${cfg_bin}")")/$(basename "${cfg_bin}")"
+  fi
+  python3 -I - "${cfg_file}" "${pkg_dir}" <<'PY'
+import importlib.util, json, re, sys
 from pathlib import Path
-p = Path(sys.argv[1])
+p, pkg = Path(sys.argv[1]), sys.argv[2]
+scrub = lambda s: re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(s)))
 try:
-    d = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(d, dict) or d.get("version") != 1 or isinstance(d.get("version"), bool):
-        raise ValueError("unsupported or non-v1 config")
-    runners = d.get("runners")
-    roles = d.get("roles")
-    if not isinstance(runners, dict) or not isinstance(roles, dict):
-        raise ValueError("missing runners/roles")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("config must be a JSON object")
+    if pkg and (Path(pkg) / "config.py").is_file():
+        spec = importlib.util.spec_from_file_location("_cfg", Path(pkg) / "config.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_cfg"] = mod
+        spec.loader.exec_module(mod)
+        d = mod.validate_config(mod._deep_merge(mod.default_config(), raw))
+    else:
+        if raw.get("version") != 1 or isinstance(raw.get("version"), bool):
+            raise ValueError("unsupported or non-v1 config")
+        d = raw
+    runners = d.get("runners") or {}
     enabled = [k for k, v in runners.items() if isinstance(v, dict) and v.get("enabled") is True]
-    print(f"  [configured] default_runner={d.get('default_runner', 'claude')} review_policy={d.get('review_policy', 'cross-vendor-if-available')} enabled_runners={','.join(enabled) or 'none'}")
+    dr = scrub(d.get("default_runner", "claude"))
+    rp = scrub(d.get("review_policy", "cross-vendor-if-available"))
+    er = scrub(",".join(enabled) or "none")
+    print(f"  [configured] default_runner={dr} review_policy={rp} enabled_runners={er}")
 except Exception as exc:
-    print(f"  [invalid]    {p} ({exc})")
+    print(f"  [invalid]    {p} ({scrub(exc)})")
 PY
 }
 
 run_configure() {
-  local entry name group rel candidate cfg_bin=""
-  for entry in "${BIN_CATALOG[@]}"; do
-    IFS='|' read -r name group rel <<< "${entry}"
-    candidate="${REPO_DIR}/${rel}"
-    if [[ -f "$(dirname "$(dirname "${candidate}")")/${name}/config.py" ]]; then
-      cfg_bin="${candidate}"
-      break
-    fi
-  done
+  local cfg_bin=""
+  cfg_bin="$(resolve_config_bin)" || true
   if [[ -z "${cfg_bin}" || ! -x "${cfg_bin}" ]]; then
     echo "Config: cannot locate config CLI shim in repository" >&2
     return 1
@@ -441,7 +466,7 @@ run_configure() {
   local args=("config")
   [[ "${NON_INTERACTIVE}" -eq 1 ]] && args+=("--non-interactive")
   "${cfg_bin}" "${args[@]}" || return 1
-  echo "Note: optional secondary runners (e.g. Codex) default to disabled; run './install.sh --configure' interactively to enable them."
+  echo "Note: optional secondary runners (e.g. Codex) default to disabled; re-run './install.sh --configure' interactively anytime to enable them."
 }
 
 TOTAL_INSTALLED=0

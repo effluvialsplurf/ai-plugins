@@ -18,3 +18,4 @@ Read this file first after a compaction or fresh session. Keep entries to 1 line
 - `2026-11-30` initialized `install-configure` (`epic/swarmctl-v2`) and drafted `docs/specs/install-configure.md` + `.loop/install-configure/goldfish-report.md`
 - `2026-11-30` C1: added `--configure`, `--non-interactive`, and shared config status to `install.sh` + sandbox tests in `tools/test_install.py`
 - `2026-11-30` C2: bumped `MIN_TESTS=230` in `tools/gate.sh` and `tools/test_gate.py`
+- `2026-11-30` C3: resolved Stage 5 review findings (`--non-interactive` guard, `validate_config` + ANSI scrub in `status_config`, `SWARMCTL_*` env isolation, `--bin-dir` & fail short-circuit tests)

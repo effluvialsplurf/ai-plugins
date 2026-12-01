@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +34,8 @@ class Sandbox(unittest.TestCase):
         stub.mkdir()
         (stub / "claude").write_text('#!/bin/sh\necho "$@" >> "$HOME/claude.log"\n')
         (stub / "claude").chmod(0o755)
-        self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{stub}:{os.environ['PATH']}",
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("SWARMCTL_")}
+        self.env = {**base_env, "HOME": str(self.home), "PATH": f"{stub}:{os.environ['PATH']}",
                     "XDG_CONFIG_HOME": str(self.home / ".config"), "XDG_DATA_HOME": str(self.home / ".local/share"),
                     "XDG_CACHE_HOME": str(self.home / ".cache"), "CLAUDE_CONFIG_DIR": str(self.home / ".claude")}
 
@@ -403,10 +405,13 @@ class TestInstallConfigure(Sandbox):
     """SLICE-10: --configure, --non-interactive, and shared config status (BR-1, BR-7, CUJ-7, EDGE-8, D5)."""
 
     def test_configure_non_interactive_standalone_writes_v1_schema_without_installing_targets(self):
+        with unittest.mock.patch.dict(os.environ, {"SWARMCTL_ROLE": "worker", "SWARMCTL_WORKER_TOKEN": "tok"}):
+            self.setUp()
         r = self.install("--configure", "--non-interactive")
         self.assertEqual(r.returncode, 0, r.stderr)
         cfg_file = self.home / ".config/ai-plugins/config.json"
         self.assertTrue(cfg_file.is_file())
+        self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
         data = json.loads(cfg_file.read_text(encoding="utf-8"))
         self.assertEqual(set(data.keys()), {"version", "default_runner", "review_policy", "runners", "roles", "swarmctl"})
         self.assertEqual(data["version"], 1)
@@ -450,12 +455,27 @@ class TestInstallConfigure(Sandbox):
         st1 = self.install("--status")
         self.assertEqual(st1.returncode, 0, st1.stderr)
         self.assertIn("[configured] default_runner=claude review_policy=cross-vendor-if-available enabled_runners=claude", st1.stdout)
-        (self.home / ".config/ai-plugins/config.json").write_text("{bad", encoding="utf-8")
+        (self.home / ".config/ai-plugins/config.json").write_text('{"version": 1, "review_policy": "bogus\\u001b[31m"}', encoding="utf-8")
         st2 = self.install("--status")
         self.assertEqual(st2.returncode, 0, st2.stderr)
         self.assertIn("[invalid]", st2.stdout)
+        self.assertNotIn("\x1b", st2.stdout)
         self.assertNotEqual(self.install("--configure", "--status").returncode, 0)
         self.assertNotEqual(self.install("--configure", "--uninstall").returncode, 0)
+
+    def test_non_interactive_without_configure_and_failed_target_short_circuit(self):
+        r_ni = self.install("--non-interactive")
+        self.assertNotEqual(r_ni.returncode, 0)
+        self.assertIn("--non-interactive requires --configure", r_ni.stderr)
+        self.assertFalse((self.home / ".config/ai-plugins/config.json").exists())
+        r_fail = self.install("--only", "nonexistent", "--configure", "--non-interactive")
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertFalse((self.home / ".config/ai-plugins/config.json").exists())
+        bindir = self.tmp / "bin"
+        r_bin = self.install("--bin-dir", str(bindir), "--configure", "--non-interactive")
+        self.assertEqual(r_bin.returncode, 0, r_bin.stderr)
+        self.assertEqual(self.names(bindir), ["lean-design", "lean-runbook", "swarmctl"])
+        self.assertTrue((self.home / ".config/ai-plugins/config.json").is_file())
 
 
 if __name__ == "__main__":

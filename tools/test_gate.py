@@ -106,7 +106,7 @@ class TestGate(GateFixture):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("dependencies", r.stdout)
 
-    def test_environment_cannot_lower_the_86_floor(self):
+    def test_environment_cannot_lower_the_230_floor(self):
         r = self.gate("--fast", min_tests=None, env={"GATE_MIN_TESTS": "0"})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("4 tests < 230", r.stdout)
