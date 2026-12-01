@@ -38,8 +38,8 @@ class GateFixture(unittest.TestCase):
 
     def patch_floor(self, floor):
         text = GATE.read_text()
-        self.assertEqual(text.count("MIN_TESTS=86\n"), 1)
-        (self.root / "tools/gate.sh").write_text(text.replace("MIN_TESTS=86\n", f"MIN_TESTS={floor}\n"))
+        self.assertEqual(text.count("MIN_TESTS=230\n"), 1)
+        (self.root / "tools/gate.sh").write_text(text.replace("MIN_TESTS=230\n", f"MIN_TESTS={floor}\n"))
 
     def gate(self, *args, min_tests="4", env=None):
         if min_tests is not None:
@@ -109,7 +109,7 @@ class TestGate(GateFixture):
     def test_environment_cannot_lower_the_86_floor(self):
         r = self.gate("--fast", min_tests=None, env={"GATE_MIN_TESTS": "0"})
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("4 tests < 86", r.stdout)
+        self.assertIn("4 tests < 230", r.stdout)
 
     def test_rejects_unknown_option(self):
         self.assertEqual(self.gate("--bogus").returncode, 2)
