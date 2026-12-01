@@ -5,6 +5,7 @@ import argparse, fcntl, io, json, math, os, re, signal, sqlite3, subprocess, sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
 from .config import (
     ROLES, _deep_merge, _read_layer, default_config, load_config, preflight_runner,
@@ -145,6 +146,7 @@ def _add_sub(sub: Any, name: str, *specs: tuple[Any, ...], **kwargs: Any) -> arg
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="swarmctl", description="Minimalist local multi-agent swarm CLI", allow_abbrev=False)
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     for fl, kw in (("--swarm", {"default": None}), ("--repo", {"default": None}),
                    ("--json", {"action": "store_true", "default": False, "dest": "json_global"})):
         p.add_argument(fl, **kw)  # type: ignore[arg-type]

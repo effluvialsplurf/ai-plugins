@@ -1,7 +1,7 @@
 {
   "name": "lean-runbook",
   "displayName": "Lean Runbook",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Token-efficient, 3-pool quota-balanced design & build workflow for Antigravity 2.0: includes lean-design (full EGM replacement with 15-20m read-time budgets and 3-doc handoff) and lean-runbook (5-stage vertical-slice & epic TDD build loop via native swarm).",
   "author": {
     "name": "effluvialsplurf",

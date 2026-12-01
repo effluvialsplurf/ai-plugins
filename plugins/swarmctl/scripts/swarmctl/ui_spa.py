@@ -117,7 +117,8 @@ tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
     <div class="row">
       <span id="live-dot" class="dot dot-live"></span>
       <span class="brand">swarmctl</span>
-      <span id="hdr-title" class="muted truncate" style="max-width:280px"></span>
+      <span id="hdr-ver" class="pill mono"></span>
+      <span id="hdr-title" class="muted truncate" style="max-width:260px"></span>
       <span id="hdr-hygiene" class="pill"></span>
     </div>
     <div class="row">
@@ -902,6 +903,8 @@ function render(){
   sel.innerHTML = htmlOpts || `<option value="">(no swarms)</option>`;
 
   const meta = (S.snap && S.snap.meta) || {};
+  const verEl = document.getElementById("hdr-ver");
+  if(verEl){ verEl.textContent = S.swarmsInfo.version ? "v" + S.swarmsInfo.version : ""; verEl.style.display = S.swarmsInfo.version ? "" : "none"; }
   document.getElementById("hdr-title").textContent = meta.title ? "— " + meta.title : (S.swarmId ? "— " + S.swarmId : "");
   const hyg = document.getElementById("hdr-hygiene");
   hyg.textContent = S.swarmsInfo.git_excluded ? "local-only" : "untracked check";

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from . import __version__
 from .store import _msg_from_row, _public_worker, validate_ident
 from .ui_spa import SPA_HTML
 
@@ -389,6 +390,7 @@ def list_swarms(swarm_root: Path | str, *, default_swarm_id: str = "") -> dict[s
     swarms.sort(key=lambda s: rank.get(s["status"], 9))
     repo_root = root.parent if root.name == ".swarm" else root
     return {
+        "version": __version__,
         "swarm_root": str(root),
         "default_swarm_id": default_swarm_id,
         "git_excluded": _is_git_excluded(repo_root),

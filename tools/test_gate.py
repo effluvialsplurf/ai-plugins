@@ -139,6 +139,14 @@ class TestGate(GateFixture):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("antigravity", r.stdout)
 
+    def test_fails_when_manifest_versions_mismatch(self):
+        (self.root / "plugins/demo/.claude-plugin/plugin.json").write_text('{"name": "demo", "version": "1.0.0"}')
+        (self.root / "plugins/demo/plugin.json").write_text('{"name": "demo", "version": "1.0.1"}')
+        self.write_marketplace('{"plugins": [{"name": "demo", "version": "1.0.0", "source": "./plugins/demo"}]}')
+        r = self.gate("--fast")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("version mismatch", r.stdout)
+
     def test_fast_flag_sets_gate_fast_and_full_run_clears_it(self):
         (self.root / SUITES[3] / "test_x.py").write_text(
             "import os, unittest\nclass T(unittest.TestCase):\n    def test_env(self):\n"

@@ -1,6 +1,8 @@
 """Portable minimalist swarm orchestration core (`swarmctl`)."""
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from .adapters import (
@@ -14,7 +16,19 @@ from .adapters import (
 from .store import SwarmStore, parse_mentions, validate_ident
 from .worktree import WorkspaceManager
 
-__version__ = "0.1.0"
+
+def _read_plugin_version(default: str = "0.3.0") -> str:
+    manifest = Path(__file__).resolve().parents[2] / ".claude-plugin" / "plugin.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("version"), str) and data["version"].strip():
+            return data["version"].strip()
+    except (OSError, ValueError):
+        pass
+    return default
+
+
+__version__ = _read_plugin_version()
 __all__ = [
     "__version__",
     "ClaudeAdapter",

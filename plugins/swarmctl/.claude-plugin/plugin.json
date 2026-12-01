@@ -1,6 +1,6 @@
 {
   "name": "swarmctl",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Minimal local multi-agent swarm: CLI + zero-dependency MCP server (swarm, post_message, read_board, swarm_wait).",
   "author": {
     "name": "effluvialsplurf"
@@ -9,7 +9,9 @@
   "mcpServers": {
     "swarmctl": {
       "command": "${CLAUDE_PLUGIN_ROOT}/scripts/bin/swarmctl",
-      "args": ["mcp"]
+      "args": [
+        "mcp"
+      ]
     }
   }
 }

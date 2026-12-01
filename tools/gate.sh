@@ -33,13 +33,30 @@ for p in parsed.get(files[0], {}).get("plugins", []):
     if src != f"./plugins/{p.get('name')}":
         bad.append(f"marketplace source {src!r} is not ./plugins/{p.get('name')}")
     root = Path(src)
-    if not ((root / ".claude-plugin/plugin.json").is_file() or (root / "plugin.json").is_file()):
+    c_man, r_man = root / ".claude-plugin/plugin.json", root / "plugin.json"
+    if not (c_man.is_file() or r_man.is_file()):
         bad.append(f"marketplace plugin {p.get('name')} has no manifest at {src}")
+    seen_v = {}
+    if "version" in p:
+        seen_v["marketplace.json"] = p["version"]
+    for mf in (c_man, r_man):
+        if mf.is_file() and mf in parsed:
+            if "version" in parsed[mf]:
+                seen_v[str(mf)] = parsed[mf]["version"]
+            elif seen_v:
+                bad.append(f"manifest {mf} missing version (expected {next(iter(seen_v.values()))!r})")
+    if seen_v and "version" not in p:
+        bad.append(f"marketplace entry {p.get('name')} missing version (expected {next(iter(seen_v.values()))!r})")
+    if len(set(seen_v.values())) > 1:
+        bad.append(f"version mismatch for {p.get('name')}: {seen_v}")
 print("\n".join(bad)); sys.exit(1 if bad else 0)
 PY
 )" || fail "layout/manifests" "$out"
 
 out="$(python3 tools/check_agnostic.py 2>&1)" || fail "agnostic" "$out"
+if [[ -f tools/bump_version.py ]]; then
+  out="$(python3 tools/bump_version.py --check --check-changed 2>&1)" || fail "versions" "$out"
+fi
 
 total=0
 for suite in plugins/swarmctl/scripts/tests plugins/lean-runbook/skills/lean-runbook/scripts \
