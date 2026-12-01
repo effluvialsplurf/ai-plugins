@@ -1,13 +1,13 @@
 """Tests for read-only localhost UI (`ui.py`) and terminal status watcher (`watch.py`) (`BR-5`, `INV-8`, `CUJ-5`, `EDGE-6`)."""
 from __future__ import annotations
 
-import http.client, io, json, sqlite3, tempfile, threading, unittest
+import fcntl, http.client, io, json, sqlite3, tempfile, threading, unittest
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from swarmctl.store import SwarmStore
-from swarmctl.ui import SchemaVersionError, build_snapshot, create_ui_server, open_readonly_db, read_worker_log_slice
+from swarmctl.ui import SchemaVersionError, SwarmBusyError, build_snapshot, create_ui_server, delete_swarm, list_swarms, open_readonly_db, read_worker_log_slice
 from swarmctl.watch import run_watch
 
 
@@ -196,6 +196,136 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
                 run_watch(self.swarm_dir, interval=bad_iv, once=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             run_watch(self.swarm_dir, worker="../bad", once=True)
+
+    def test_repo_wide_swarms_multi_swarm_snapshot_and_safe_delete(self) -> None:
+        swarm_root = Path(self._tmp.name) / ".swarm"
+        # 1. Archived swarm (all killed, 2 turn logs)
+        arch_dir = swarm_root / "archived-run"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        with SwarmStore(arch_dir / "board.db") as st:
+            st.init_swarm("archived-run", self._tmp.name, title="Old Epic")
+            st.add_worker("oldw", "Do work", model="haiku")
+            st.record_turn_usage("oldw", 1, model="haiku", input_tokens=500, output_tokens=100, cost_usd=0.002, duration_ms=900)
+            st.mark_killed("oldw")
+        old_logs = arch_dir / "logs" / "oldw"
+        old_logs.mkdir(parents=True, exist_ok=True)
+        (old_logs / "turn-1.jsonl").write_text(json.dumps({"type": "tool_use", "name": "Read"}) + "\n", encoding="utf-8")
+        (old_logs / "turn-2.jsonl").write_text(json.dumps({"type": "text", "text": "done"}) + "\n", encoding="utf-8")
+
+        # 2. Active swarm (one working worker)
+        act_dir = swarm_root / "active-run"
+        act_dir.mkdir(parents=True, exist_ok=True)
+        with SwarmStore(act_dir / "board.db") as st:
+            st.init_swarm("active-run", self._tmp.name, title="Live Epic")
+            st.add_worker("livew", "Running now", model="sonnet")
+            st.claim_runnable_workers(1)
+
+        # 3. Swarm with uncleaned worktree dir
+        wt_swarm = swarm_root / "wt-dirty"
+        wt_swarm.mkdir(parents=True, exist_ok=True)
+        with SwarmStore(wt_swarm / "board.db") as st:
+            st.init_swarm("wt-dirty", self._tmp.name, title="Has Worktree")
+        (wt_swarm / "worktrees" / "w1").mkdir(parents=True, exist_ok=True)
+
+        # 4. Swarm with held supervisor lock
+        lock_swarm = swarm_root / "locked-run"
+        lock_swarm.mkdir(parents=True, exist_ok=True)
+        with SwarmStore(lock_swarm / "board.db") as st:
+            st.init_swarm("locked-run", self._tmp.name, title="Locked Sup")
+        lock_f = open(lock_swarm / "supervisor.lock", "wb")
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # 5. Symlinked swarm entry pointing outside .swarm
+        outside = Path(self._tmp.name) / "outside-target"
+        outside.mkdir()
+        (swarm_root / "sym-swarm").symlink_to(outside)
+
+        srv, _ = self._start_server(token="del-tok-99")
+        try:
+            port = srv.server_port
+            # List swarms: active first, symlink skipped, delete flags accurate
+            code, _, raw = self._request(port, "GET", "/api/swarms?token=del-tok-99")
+            self.assertEqual(code, 200)
+            data = json.loads(raw.decode("utf-8"))
+            by_id = {s["swarm_id"]: s for s in data["swarms"]}
+            self.assertNotIn("sym-swarm", by_id)
+            self.assertEqual(by_id["active-run"]["status"], "active")
+            self.assertFalse(by_id["active-run"]["can_delete"])
+            self.assertEqual(by_id["archived-run"]["status"], "archived")
+            self.assertTrue(by_id["archived-run"]["can_delete"])
+            self.assertEqual(by_id["archived-run"]["log_files_count"], 2)
+            self.assertFalse(by_id["wt-dirty"]["can_delete"])
+            self.assertFalse(by_id["locked-run"]["can_delete"])
+
+            # Multi-swarm snapshot includes turn_usage & available_turns
+            code, _, snap_raw = self._request(port, "GET", "/api/snapshot?swarm=archived-run&token=del-tok-99")
+            self.assertEqual(code, 200)
+            snap = json.loads(snap_raw.decode("utf-8"))
+            self.assertEqual(snap["meta"]["swarm_id"], "archived-run")
+            self.assertEqual(snap["available_turns"]["oldw"], [1, 2])
+            self.assertEqual(len(snap["turn_usage"]["oldw"]), 1)
+            self.assertEqual(self._request(port, "GET", "/api/snapshot?swarm=..%2Fetc&token=del-tok-99")[0], 400)
+
+            # Multi-swarm per-turn log slice
+            code, _, log_raw = self._request(port, "GET", "/api/workers/oldw/logs?swarm=archived-run&turn=1&token=del-tok-99")
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(log_raw.decode("utf-8"))["events"][0]["tool"], "Read")
+
+            # DELETE security guards: query-only token rejected, missing confirm rejected, bad Origin/Sec-Fetch-Site rejected
+            self.assertEqual(self._request(port, "DELETE", "/api/swarms/archived-run?token=del-tok-99", {"X-Swarm-Confirm": "delete"})[0], 403)
+            self.assertEqual(self._request(port, "DELETE", "/api/swarms/archived-run", {"X-Swarm-Token": "del-tok-99"})[0], 403)
+            self.assertEqual(self._request(port, "DELETE", "/api/swarms/archived-run", {
+                "X-Swarm-Token": "del-tok-99", "X-Swarm-Confirm": "delete", "Origin": "http://evil.com"})[0], 403)
+            self.assertEqual(self._request(port, "DELETE", "/api/swarms/archived-run", {
+                "X-Swarm-Token": "del-tok-99", "X-Swarm-Confirm": "delete", "Sec-Fetch-Site": "cross-site"})[0], 403)
+            self.assertEqual(self._request(port, "POST", "/api/swarms/archived-run", {"X-Swarm-Token": "del-tok-99"})[0], 405)
+
+            valid_del_hdrs = {
+                "X-Swarm-Token": "del-tok-99", "X-Swarm-Confirm": "delete",
+                "Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin",
+            }
+            # Active, locked, and worktree-bearing swarms return 409 Conflict and remain on disk
+            for sid, expected_err in (("active-run", "swarm_has_active_workers"),
+                                      ("wt-dirty", "swarm_has_uncleaned_worktrees"),
+                                      ("locked-run", "swarm_active_supervisor")):
+                code, _, eraw = self._request(port, "DELETE", f"/api/swarms/{sid}", valid_del_hdrs)
+                self.assertEqual((code, json.loads(eraw.decode("utf-8"))["error"]), (409, expected_err))
+                self.assertTrue((swarm_root / sid).is_dir())
+
+            # Traversal, symlink, and missing swarm rejected safely
+            self.assertEqual(self._request(port, "DELETE", "/api/swarms/..%2Foutside-target", valid_del_hdrs)[0], 400)
+            self.assertEqual(self._request(port, "DELETE", "/api/swarms/sym-swarm", valid_del_hdrs)[0], 400)
+            self.assertTrue(outside.is_dir())
+            self.assertEqual(self._request(port, "DELETE", "/api/swarms/does-not-exist", valid_del_hdrs)[0], 404)
+
+            # Inactive, worktree-free swarm deletes cleanly
+            code, hdrs, ok_raw = self._request(port, "DELETE", "/api/swarms/archived-run", valid_del_hdrs)
+            self.assertEqual((code, json.loads(ok_raw.decode("utf-8"))["deleted"]), (200, "archived-run"))
+            self.assertFalse(any(k.startswith("access-control-") for k in hdrs))
+            self.assertFalse(arch_dir.exists())
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            lock_f.close()
+            srv.shutdown(); srv.server_close()
+
+    def test_cli_ui_auto_discovers_named_swarm_and_reports_git_exclude(self) -> None:
+        from unittest.mock import patch
+        from swarmctl import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            # Initialize a real git repo and a named swarm (no "default" swarm)
+            import subprocess
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            self.assertEqual(cli.main(["--repo", str(repo), "--swarm", "feat-x", "init", "--title", "Feature X"]), 0)
+            # Local git hygiene keeps .swarm/ excluded in .git/info/exclude (not committed .gitignore)
+            sw_info = list_swarms(repo / ".swarm")
+            self.assertTrue(sw_info["git_excluded"])
+            self.assertFalse((repo / ".gitignore").exists())
+            self.assertEqual([s["swarm_id"] for s in sw_info["swarms"]], ["feat-x"])
+            # `swarmctl ui` without --swarm auto-selects feat-x instead of failing on missing default
+            with patch("swarmctl.cli.serve_ui", return_value="http://127.0.0.1:4321/?token=t") as mock_ui:
+                self.assertEqual(cli.main(["--repo", str(repo), "ui", "--port", "4321"]), 0)
+                mock_ui.assert_called_once_with((repo / ".swarm" / "feat-x").resolve(), host="127.0.0.1", port=4321, open_browser=False)
 
 
 if __name__ == "__main__":

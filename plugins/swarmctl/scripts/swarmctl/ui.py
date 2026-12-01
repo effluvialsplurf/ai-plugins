@@ -1,65 +1,32 @@
-"""Read-only localhost HTTP observability server and single-file SPA (`ADR-4`, `BR-5`, `INV-8`)."""
+"""Repo-wide localhost HTTP observability server and single-file SPA (`ADR-4`, `BR-5`, `INV-8`, v3 safe swarm delete)."""
 from __future__ import annotations
 
-import hmac, json, math, re, secrets, socket, sqlite3, sys, threading, webbrowser
+import fcntl, hmac, json, math, os, re, secrets, shutil, socket, sqlite3, subprocess, sys, threading, webbrowser
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .store import _msg_from_row, _public_worker, validate_ident
+from .ui_spa import SPA_HTML
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 _TURN_LOG_RE = re.compile(r"\Aturn-([1-9][0-9]*)\.jsonl\Z")
 _MAX_INT, _INITIAL_MSG_LIMIT = (1 << 63) - 1, 200
-
-_SPA_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>swarmctl ui (read-only)</title>
-<style>body{font-family:monospace;background:#0d1117;color:#c9d1d9;margin:16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.card{background:#161b22;border:1px solid #30363d;border-radius:6px;padding:10px}h1,h2{margin:0 0 8px;font-size:14px;color:#58a6ff}table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:4px;border-bottom:1px solid #21262d}pre{max-height:220px;overflow:auto;font-size:11px;margin:0;white-space:pre-wrap}.badge{padding:2px 6px;border-radius:4px;background:#21262d}</style></head><body>
-<h1 id="hdr">swarmctl read-only dashboard</h1><div class="grid">
-<div class="card"><h2>Workers Roster &amp; Activity</h2><table id="workers-panel"></table></div>
-<div class="card"><h2>Token &amp; Cost Totals (worker_usage_totals)</h2><table id="usage-panel"></table></div>
-<div class="card"><h2>Per-Turn JSONL Activity Stream</h2><pre id="activity-panel"></pre></div>
-<div class="card"><h2>Inter-Agent Board Timeline &amp; Graph</h2><pre id="comm-graph"></pre><pre id="timeline-panel"></pre></div></div>
-<script>
-const token = new URLSearchParams(location.search).get("token") || "";
-let since = 0, logOffset = 0, logOffsets = {}, edges = {};
-const esc = s => String(s??"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const appendCapped = (el, lines) => {
-  const cur = el.textContent ? el.textContent.split("\\n").filter(Boolean) : [];
-  el.textContent = cur.concat(lines).slice(-300).join("\\n") + "\\n";
-};
-async function poll(){
-  const lo = encodeURIComponent(JSON.stringify(logOffsets));
-  const r = await fetch(`/api/snapshot?since=${since}&log_offset=${logOffset}&log_offsets=${lo}&token=${encodeURIComponent(token)}`);
-  if(!r.ok) return;
-  const d = await r.json(); since = d.head_seq ?? since;
-  const rl = d.meta?.rate_limited_at ? ` [RATE-LIMITED: ${d.meta.rate_limit_reason}]` : "";
-  document.getElementById("hdr").textContent = `Swarm: ${d.meta?.swarm_id||""} ${d.meta?.title||""} (head_seq=${d.head_seq})${rl}`;
-  document.getElementById("workers-panel").innerHTML = "<tr><th>Name</th><th>State</th><th>Model</th><th>Turns</th><th>Elapsed</th><th>Last Activity</th></tr>" + (d.workers||[]).map(w =>
-    `<tr><td>${esc(w.name)}</td><td><span class="badge">${esc(w.state)}</span></td><td>${esc(w.runner)}/${esc(w.model)}</td><td>${Number(w.turn_count||0)}</td><td>${w.turn_started_at ? Math.max(0,Math.round((Date.now()-Date.parse(w.turn_started_at))/1000))+"s" : "-"}</td><td>${esc(w.last_activity_at)}</td></tr>`).join("");
-  document.getElementById("usage-panel").innerHTML = "<tr><th>Worker</th><th>Turns</th><th>In</th><th>Out</th><th>Cache R/W</th><th>Cost ($)</th></tr>" + Object.values(d.usage_totals||{}).map(u =>
-    `<tr><td>${esc(u.worker_name)}</td><td>${Number(u.turns||0)}</td><td>${Number(u.input_tokens||0)}</td><td>${Number(u.output_tokens||0)}</td><td>${Number(u.cache_read_tokens||0)}/${Number(u.cache_write_tokens||0)}</td><td>$${Number(u.cost_usd||0).toFixed(4)}</td></tr>`).join("");
-  const actLines = [];
-  for(const [w,t] of Object.entries(d.log_tails||{})){
-    for(const e of (t.events||[])) actLines.push(`[${w}#T${t.turn} ${e.kind}] ${e.summary}`);
-    if(typeof t.next_offset === "number"){ logOffsets[w] = {turn: t.turn||0, offset: t.next_offset}; }
-  }
-  if(actLines.length) appendCapped(document.getElementById("activity-panel"), actLines);
-  if((d.messages||[]).length){
-    const msgLines = [];
-    for(const m of d.messages){ msgLines.push(`[#${m.seq}] ${m.sender}: ${m.body}`); for(const tg of (m.mentions||[])){ const k=`${m.sender} -> @${tg}`; edges[k]=(edges[k]||0)+1; } }
-    appendCapped(document.getElementById("timeline-panel"), msgLines);
-    document.getElementById("comm-graph").textContent = Object.entries(edges).map(([k,c])=>`${k} (${c})`).join(" | ");
-  }
-}
-poll(); setInterval(poll, 500);
-</script></body></html>"""
+_SPA_HTML = SPA_HTML
 
 
 class SchemaVersionError(RuntimeError):
     def __init__(self, user_version: int, message: str = "") -> None:
         self.user_version = int(user_version)
         super().__init__(message or f"Unmigrated v1 database (user_version={self.user_version} < 2); run a write-capable swarmctl command to migrate.")
+
+
+class SwarmBusyError(RuntimeError):
+    def __init__(self, code: str, detail: str) -> None:
+        self.code = code
+        super().__init__(detail)
 
 
 def _nonneg_int(val: Any, name: str) -> int:
@@ -72,6 +39,21 @@ def _pos_int(val: Any, name: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > _MAX_INT:
         raise ValueError(f"{name} must be an integer in 1..{_MAX_INT}")
     return int(val)
+
+
+def _resolve_swarm_child(swarm_root: Path | str, swarm_id: str) -> Path:
+    validate_ident(swarm_id, "swarm")
+    raw_root = Path(swarm_root)
+    if raw_root.is_symlink():
+        raise ValueError("Refusing to follow symlinked .swarm root")
+    root = raw_root.resolve()
+    raw_target = root / swarm_id
+    if raw_target.is_symlink():
+        raise ValueError(f"Refusing to follow symlinked swarm directory: {swarm_id}")
+    target = raw_target.resolve()
+    if target.parent != root:
+        raise ValueError(f"Swarm path escapes swarm root: {swarm_id}")
+    return target
 
 
 def open_readonly_db(swarm_dir: Path | str) -> sqlite3.Connection:
@@ -94,7 +76,8 @@ def open_readonly_db(swarm_dir: Path | str) -> sqlite3.Connection:
             raise RuntimeError("Swarm is not initialized")
         return conn
     except BaseException:
-        conn.close(); raise
+        conn.close()
+        raise
 
 
 def parse_jsonl_activity(line: str) -> dict[str, Any]:
@@ -109,13 +92,15 @@ def parse_jsonl_activity(line: str) -> dict[str, Any]:
     if (t == "system" and sub == "init") or t == "init":
         return {"kind": "init", "summary": f"init session={obj.get('session_id', '')}"}
     if t == "tool_use":
-        return {"kind": "tool_use", "summary": f"tool_use {obj.get('name', '')}"}
+        tool = str(obj.get("name", ""))
+        return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}"}
     if t == "text":
         return {"kind": "text", "summary": str(obj.get("text", ""))[:200]}
     if t == "assistant" and isinstance(obj.get("message"), dict):
         for item in obj["message"].get("content") or ():
             if isinstance(item, dict) and item.get("type") == "tool_use":
-                return {"kind": "tool_use", "summary": f"tool_use {item.get('name', '')}"}
+                tool = str(item.get("name", ""))
+                return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}"}
             if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
                 return {"kind": "text", "summary": str(item.get("text", ""))[:200]}
     if t == "result":
@@ -129,17 +114,43 @@ def parse_jsonl_activity(line: str) -> dict[str, Any]:
     return {"kind": t or "raw", "summary": s[:200]}
 
 
+def _list_worker_turns(swarm_dir: Path, worker_name: str) -> list[int]:
+    try:
+        validate_ident(worker_name, "worker")
+        sdir = swarm_dir.resolve()
+        raw_logs = sdir / "logs"
+        if raw_logs.is_symlink() or not raw_logs.is_dir():
+            return []
+        raw_wdir = raw_logs.resolve() / worker_name
+        if raw_wdir.is_symlink() or not raw_wdir.is_dir():
+            return []
+        wdir = raw_wdir.resolve()
+        wdir.relative_to(raw_logs.resolve())
+        return sorted(int(m.group(1)) for e in wdir.iterdir()
+                      if not e.is_symlink() and e.is_file() and (m := _TURN_LOG_RE.fullmatch(e.name)))
+    except (ValueError, OSError):
+        return []
+
+
 def read_worker_log_slice(swarm_dir: Path | str, worker_name: str, *, turn: int | None = None, offset: int = 0,
                           max_bytes: int = 65536, client_turn: int | None = None, tail: bool = False) -> dict[str, Any]:
     validate_ident(worker_name, "worker")
     off, cap = _nonneg_int(offset, "offset"), _pos_int(max_bytes, "max_bytes")
-    if turn is not None: _pos_int(turn, "turn")
-    if client_turn is not None: _nonneg_int(client_turn, "client_turn")
-    sdir = Path(swarm_dir).resolve(); raw_logs = sdir / "logs"
-    if raw_logs.is_symlink(): raise ValueError("Refusing to follow symlinked logs directory")
-    logs_root = raw_logs.resolve(); logs_root.relative_to(sdir); raw_wdir = logs_root / worker_name
-    if raw_wdir.is_symlink(): raise ValueError("Refusing to follow symlinked worker log directory")
-    worker_dir = raw_wdir.resolve(); worker_dir.relative_to(logs_root)
+    if turn is not None:
+        _pos_int(turn, "turn")
+    if client_turn is not None:
+        _nonneg_int(client_turn, "client_turn")
+    sdir = Path(swarm_dir).resolve()
+    raw_logs = sdir / "logs"
+    if raw_logs.is_symlink():
+        raise ValueError("Refusing to follow symlinked logs directory")
+    logs_root = raw_logs.resolve()
+    logs_root.relative_to(sdir)
+    raw_wdir = logs_root / worker_name
+    if raw_wdir.is_symlink():
+        raise ValueError("Refusing to follow symlinked worker log directory")
+    worker_dir = raw_wdir.resolve()
+    worker_dir.relative_to(logs_root)
     target_turn = int(turn) if turn is not None else 0
     if turn is None and worker_dir.is_dir():
         turns = [int(m.group(1)) for e in worker_dir.iterdir() if not e.is_symlink() and (m := _TURN_LOG_RE.fullmatch(e.name))]
@@ -147,8 +158,10 @@ def read_worker_log_slice(swarm_dir: Path | str, worker_name: str, *, turn: int 
     if target_turn == 0:
         return {"worker": worker_name, "turn": 0, "offset": 0, "next_offset": 0, "lines": [], "events": [], "exists": False}
     raw_lfile = worker_dir / f"turn-{target_turn}.jsonl"
-    if raw_lfile.is_symlink(): raise ValueError("Refusing to follow symlinked turn log file")
-    log_file = raw_lfile.resolve(); log_file.relative_to(worker_dir)
+    if raw_lfile.is_symlink():
+        raise ValueError("Refusing to follow symlinked turn log file")
+    log_file = raw_lfile.resolve()
+    log_file.relative_to(worker_dir)
     if not log_file.is_file():
         return {"worker": worker_name, "turn": target_turn, "offset": off, "next_offset": off, "lines": [], "events": [], "exists": False}
     fsize = log_file.stat().st_size
@@ -157,17 +170,21 @@ def read_worker_log_slice(swarm_dir: Path | str, worker_name: str, *, turn: int 
     with open(log_file, "rb") as f:
         if tail and fsize > cap:
             seek_pos = fsize - cap
-            f.seek(seek_pos); raw = f.read(cap); fnl = raw.find(b"\n")
+            f.seek(seek_pos)
+            raw = f.read(cap)
+            fnl = raw.find(b"\n")
             start_off, chunk = (seek_pos + fnl + 1, raw[fnl + 1 :]) if fnl != -1 else (seek_pos, raw)
         else:
             start_off = min(off, fsize)
-            f.seek(start_off); chunk = f.read(cap)
+            f.seek(start_off)
+            chunk = f.read(cap)
         last_nl = chunk.rfind(b"\n")
         if last_nl == -1 and len(chunk) >= cap and start_off < fsize:
             pos = start_off + len(chunk)
             while pos < fsize and (more := f.read(cap)):
                 if (nl := more.find(b"\n")) != -1:
-                    pos += nl + 1; break
+                    pos += nl + 1
+                    break
                 pos += len(more)
             skipped = pos - start_off
             ev = {"kind": "truncated", "bytes": skipped, "summary": f"skipped oversized line ({skipped}B)"}
@@ -178,13 +195,259 @@ def read_worker_log_slice(swarm_dir: Path | str, worker_name: str, *, turn: int 
             "lines": lines, "events": [parse_jsonl_activity(ln) for ln in lines], "exists": True}
 
 
+def _is_git_excluded(repo_root: Path) -> bool:
+    if not repo_root.is_dir():
+        return False
+    try:
+        res = subprocess.run(["git", "rev-parse", "--git-path", "info/exclude"], cwd=str(repo_root), capture_output=True, text=True, timeout=2.0)
+        if res.returncode == 0 and res.stdout.strip():
+            ex = Path(res.stdout.strip())
+            if not ex.is_absolute():
+                ex = repo_root / ex
+            if ex.is_file():
+                lines = {ln.strip() for ln in ex.read_text(encoding="utf-8", errors="replace").splitlines()}
+                if lines & {"/.swarm/", ".swarm/", ".swarm", "/.swarm"}:
+                    return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    gi = repo_root / ".gitignore"
+    if gi.is_file():
+        try:
+            lines = {ln.strip() for ln in gi.read_text(encoding="utf-8", errors="replace").splitlines()}
+            if lines & {"/.swarm/", ".swarm/", ".swarm", "/.swarm"}:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _dir_log_stats(swarm_dir: Path) -> tuple[int, int]:
+    raw_logs = swarm_dir / "logs"
+    if raw_logs.is_symlink() or not raw_logs.is_dir():
+        return (0, 0)
+    total_bytes, count = 0, 0
+    try:
+        for wdir in raw_logs.iterdir():
+            if wdir.is_symlink() or not wdir.is_dir():
+                continue
+            for entry in wdir.iterdir():
+                if not entry.is_symlink() and entry.is_file() and _TURN_LOG_RE.fullmatch(entry.name):
+                    try:
+                        total_bytes += entry.stat().st_size
+                        count += 1
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return (total_bytes, count)
+
+
+def _db_size_bytes(swarm_dir: Path) -> int:
+    total = 0
+    for suffix in ("board.db", "board.db-wal", "board.db-shm"):
+        p = swarm_dir / suffix
+        try:
+            if not p.is_symlink() and p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _is_supervisor_active(swarm_dir: Path) -> bool:
+    lock_p = swarm_dir / "supervisor.lock"
+    if lock_p.is_symlink() or not lock_p.is_file():
+        return False
+    try:
+        with open(lock_p, "rb") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                return False
+            except BlockingIOError:
+                return True
+    except OSError:
+        return False
+
+
+def _has_uncleaned_worktrees(swarm_dir: Path, workers: list[dict[str, Any]] | None = None) -> tuple[bool, str]:
+    wt_dir = swarm_dir / "worktrees"
+    if not wt_dir.is_symlink() and wt_dir.is_dir():
+        try:
+            entries = [e.name for e in wt_dir.iterdir() if e.name != ".gdignore"]
+            if entries:
+                return (True, f"Uncleaned worktree(s) present under .swarm/{swarm_dir.name}/worktrees/ ({', '.join(sorted(entries)[:3])}); kill/clean workers first.")
+        except OSError:
+            pass
+    for w in (workers or ()):
+        if w.get("workspace_mode") == "share" and w.get("workspace_path"):
+            wp = Path(str(w["workspace_path"]))
+            if wp.exists() or wp.is_symlink():
+                return (True, f"Share worktree for worker {w['name']!r} still exists on disk; kill worker first.")
+    return (False, "")
+
+
+def _summarize_swarm(swarm_dir: Path) -> dict[str, Any]:
+    sid = swarm_dir.name
+    db_bytes = _db_size_bytes(swarm_dir)
+    log_bytes, log_count = _dir_log_stats(swarm_dir)
+    sup_active = _is_supervisor_active(swarm_dir)
+    base: dict[str, Any] = {
+        "swarm_id": sid, "title": "", "repo_root": "", "head_seq": 0, "status": "archived",
+        "rate_limited_at": "", "rate_limit_reason": "",
+        "worker_counts": {"working": 0, "waiting": 0, "stopped": 0, "killed": 0, "total": 0},
+        "total_cost_usd": 0.0, "total_turns": 0, "db_size_bytes": db_bytes,
+        "log_files_count": log_count, "log_size_bytes": log_bytes, "last_activity_at": "",
+        "supervisor_active": sup_active, "has_worktrees": False, "can_delete": False, "delete_blocked_reason": "",
+    }
+    try:
+        conn = open_readonly_db(swarm_dir)
+    except SchemaVersionError as exc:
+        has_wt, wt_reason = _has_uncleaned_worktrees(swarm_dir)
+        base.update({"status": "v1_unmigrated", "title": f"Unmigrated v1 schema (user_version={exc.user_version})",
+                     "has_worktrees": has_wt, "can_delete": (not sup_active and not has_wt),
+                     "delete_blocked_reason": ("Active supervisor lock held" if sup_active else wt_reason)})
+        return base
+    except (FileNotFoundError, RuntimeError, sqlite3.Error):
+        has_wt, wt_reason = _has_uncleaned_worktrees(swarm_dir)
+        base.update({"status": "archived", "has_worktrees": has_wt, "can_delete": (not sup_active and not has_wt),
+                     "delete_blocked_reason": ("Active supervisor lock held" if sup_active else wt_reason)})
+        return base
+    try:
+        meta = dict(conn.execute("SELECT * FROM meta WHERE id = 1").fetchone())
+        head_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0])
+        w_rows = [_public_worker(r) for r in conn.execute("SELECT * FROM workers ORDER BY name ASC").fetchall()]
+        counts = {"working": 0, "waiting": 0, "stopped": 0, "killed": 0, "total": len(w_rows)}
+        latest_ts = ""
+        for w in w_rows:
+            st = str(w.get("state") or "")
+            if st in ("working", "killing"):
+                counts["working"] += 1
+            elif st in counts:
+                counts[st] += 1
+            for k in ("last_activity_at", "updated_at"):
+                ts = str(w.get(k) or "")
+                if ts > latest_ts:
+                    latest_ts = ts
+        msg_ts = conn.execute("SELECT MAX(created_at) FROM messages").fetchone()[0]
+        if msg_ts and str(msg_ts) > latest_ts:
+            latest_ts = str(msg_ts)
+        u_row = conn.execute("SELECT COALESCE(SUM(cost_usd), 0.0) AS c, COALESCE(SUM(turns), 0) AS t FROM worker_usage_totals").fetchone()
+        has_wt, wt_reason = _has_uncleaned_worktrees(swarm_dir, w_rows)
+        if sup_active or counts["working"] > 0:
+            status = "active"
+        elif counts["waiting"] > 0 or counts["stopped"] > 0:
+            status = "idle"
+        else:
+            status = "archived"
+        blocked = ""
+        if sup_active:
+            blocked = "Supervisor is actively running for this swarm"
+        elif counts["working"] > 0:
+            blocked = "Swarm has active working/killing workers"
+        elif has_wt:
+            blocked = wt_reason
+        if not latest_ts:
+            try:
+                latest_ts = datetime.fromtimestamp((swarm_dir / "board.db").stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except OSError:
+                pass
+        base.update({
+            "title": str(meta.get("title") or ""), "repo_root": str(meta.get("repo_root") or ""),
+            "head_seq": head_seq, "status": status,
+            "rate_limited_at": str(meta.get("rate_limited_at") or ""),
+            "rate_limit_reason": str(meta.get("rate_limit_reason") or ""),
+            "worker_counts": counts, "total_cost_usd": float(u_row["c"] or 0.0), "total_turns": int(u_row["t"] or 0),
+            "last_activity_at": latest_ts, "has_worktrees": has_wt, "can_delete": not blocked, "delete_blocked_reason": blocked,
+        })
+        return base
+    finally:
+        conn.close()
+
+
+def list_swarms(swarm_root: Path | str, *, default_swarm_id: str = "") -> dict[str, Any]:
+    raw_root = Path(swarm_root)
+    if raw_root.is_symlink():
+        raise ValueError("Refusing to follow symlinked .swarm root")
+    root = raw_root.resolve()
+    swarms: list[dict[str, Any]] = []
+    if root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                validate_ident(entry.name, "swarm")
+            except ValueError:
+                continue
+            if not (entry / "board.db").is_file() and not (entry / "logs").is_dir():
+                continue
+            swarms.append(_summarize_swarm(entry.resolve()))
+    rank = {"active": 0, "idle": 1, "archived": 2, "v1_unmigrated": 3}
+    swarms.sort(key=lambda s: (rank.get(s["status"], 9), "" if not s["last_activity_at"] else "", s["swarm_id"]))
+    # Within same status bucket, sort newest activity first
+    swarms.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
+    swarms.sort(key=lambda s: rank.get(s["status"], 9))
+    repo_root = root.parent if root.name == ".swarm" else root
+    return {
+        "swarm_root": str(root),
+        "default_swarm_id": default_swarm_id,
+        "git_excluded": _is_git_excluded(repo_root),
+        "swarms": swarms,
+    }
+
+
+def delete_swarm(swarm_root: Path | str, swarm_id: str) -> dict[str, Any]:
+    target = _resolve_swarm_child(swarm_root, swarm_id)
+    if not target.is_dir():
+        raise FileNotFoundError(f"Swarm {swarm_id!r} not found")
+    lock_fh = None
+    lock_p = target / "supervisor.lock"
+    if not lock_p.is_symlink() and lock_p.is_file():
+        lock_fh = open(lock_p, "rb")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            lock_fh.close()
+            raise SwarmBusyError("swarm_active_supervisor", f"Refusing to delete swarm {swarm_id!r}: supervisor lock is held") from exc
+    try:
+        workers: list[dict[str, Any]] = []
+        if (target / "board.db").is_file():
+            try:
+                conn = open_readonly_db(target)
+                try:
+                    workers = [_public_worker(r) for r in conn.execute("SELECT * FROM workers ORDER BY name ASC").fetchall()]
+                finally:
+                    conn.close()
+            except SchemaVersionError:
+                workers = []
+        active_ws = [w["name"] for w in workers if w.get("state") in ("working", "killing")]
+        if active_ws:
+            raise SwarmBusyError("swarm_has_active_workers", f"Refusing to delete swarm {swarm_id!r}: active workers {', '.join(active_ws)}")
+        has_wt, wt_reason = _has_uncleaned_worktrees(target, workers)
+        if has_wt:
+            raise SwarmBusyError("swarm_has_uncleaned_worktrees", wt_reason)
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()
+    if target.is_symlink():
+        raise ValueError(f"Refusing to remove symlinked swarm directory: {swarm_id}")
+    shutil.rmtree(target)
+    return {"deleted": swarm_id}
+
+
 def build_snapshot(swarm_dir: Path | str, *, since: int = 0, log_offset: int = 0, worker: str | None = None,
                    log_offsets: Mapping[str, Any] | None = None, tail: bool = False) -> dict[str, Any]:
     s_val, l_off = _nonneg_int(since, "since"), _nonneg_int(log_offset, "log_offset")
-    if worker is not None: validate_ident(worker, "worker")
+    if worker is not None:
+        validate_ident(worker, "worker")
     parsed_offsets: dict[str, tuple[int, int | None]] = {}
     if log_offsets is not None:
-        if not isinstance(log_offsets, Mapping): raise ValueError("log_offsets must be a mapping")
+        if not isinstance(log_offsets, Mapping):
+            raise ValueError("log_offsets must be a mapping")
         for k, v in log_offsets.items():
             validate_ident(str(k), "worker")
             if isinstance(v, Mapping):
@@ -205,20 +468,35 @@ def build_snapshot(swarm_dir: Path | str, *, since: int = 0, log_offset: int = 0
         messages = [_msg_from_row(r) for r in m_rows]
         if worker is not None:
             messages = [m for m in messages if m["sender"] == worker or worker in m["mentions"] or "all" in m["mentions"]]
-            if s_val == 0: messages = messages[-_INITIAL_MSG_LIMIT:]
+            if s_val == 0:
+                messages = messages[-_INITIAL_MSG_LIMIT:]
         usage_totals = {w["name"]: {"worker_name": w["name"], "turns": 0, "input_tokens": 0, "output_tokens": 0,
                                     "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0, "duration_ms": 0} for w in workers}
         for r in conn.execute("SELECT * FROM worker_usage_totals ORDER BY worker_name ASC").fetchall():
             if worker is None or str(r["worker_name"]) == worker:
                 usage_totals[str(r["worker_name"])] = dict(r)
+        turn_usage: dict[str, list[dict[str, Any]]] = {w["name"]: [] for w in workers}
+        tu_rows = (conn.execute("SELECT * FROM turn_usage WHERE worker_name = ? ORDER BY turn_no ASC, id ASC", (worker,)).fetchall()
+                   if worker else conn.execute("SELECT * FROM turn_usage ORDER BY worker_name ASC, turn_no ASC, id ASC").fetchall())
+        for r in tu_rows:
+            wn = str(r["worker_name"])
+            if wn in turn_usage:
+                turn_usage[wn].append(dict(r))
         log_tails: dict[str, dict[str, Any]] = {}
+        available_turns: dict[str, list[int]] = {}
+        sdir_path = Path(swarm_dir).resolve()
         for w in workers:
             wn, (w_off, w_cturn) = w["name"], parsed_offsets.get(w["name"], (l_off, None))
+            available_turns[wn] = _list_worker_turns(sdir_path, wn)
             try:
                 log_tails[wn] = read_worker_log_slice(swarm_dir, wn, offset=w_off, client_turn=w_cturn, tail=tail)
             except (ValueError, OSError):
                 log_tails[wn] = {"worker": wn, "turn": 0, "offset": 0, "next_offset": 0, "lines": [], "events": [], "exists": False, "error": "invalid_log_path"}
-        return {"meta": meta, "head_seq": head_seq, "workers": workers, "messages": messages, "usage_totals": usage_totals, "log_tails": log_tails}
+        return {
+            "meta": meta, "head_seq": head_seq, "workers": workers, "messages": messages,
+            "usage_totals": usage_totals, "turn_usage": turn_usage,
+            "available_turns": available_turns, "log_tails": log_tails,
+        }
     finally:
         conn.close()
 
@@ -227,15 +505,19 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     swarm_dir: Path
+    swarm_root: Path
+    default_swarm_id: str
     ui_token: str
     ui_url: str
 
 
 class SwarmUIRequestHandler(BaseHTTPRequestHandler):
-    def log_message(self, fmt: str, *args: Any) -> None: return
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("do_"): return self._reject_405
+        if name.startswith("do_"):
+            return self._reject_405
         raise AttributeError(name)
 
     def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8",
@@ -245,16 +527,31 @@ class SwarmUIRequestHandler(BaseHTTPRequestHandler):
                      ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), *(extra_headers or {}).items()):
             self.send_header(k, v)
         self.end_headers()
-        if not head_only: self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
 
     def _send_json(self, code: int, payload: dict[str, Any], *, head_only: bool = False, extra_headers: dict[str, str] | None = None) -> None:
         self._send(code, json.dumps(payload).encode("utf-8"), extra_headers=extra_headers, head_only=head_only)
 
-    def _handle_read(self, head_only: bool) -> None:
+    def _check_host(self, head_only: bool = False) -> str | None:
         srv: _LoopbackHTTPServer = self.server  # type: ignore[assignment]
         port = srv.server_port
-        if (self.headers.get("Host") or "").strip().lower() not in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
-            return self._send_json(403, {"error": "invalid_host"}, head_only=head_only)
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if host_hdr not in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+            self._send_json(403, {"error": "invalid_host"}, head_only=head_only)
+            return None
+        return host_hdr
+
+    def _resolve_target_swarm(self, swarm_q: str | None) -> Path:
+        srv: _LoopbackHTTPServer = self.server  # type: ignore[assignment]
+        if not swarm_q:
+            return srv.swarm_dir
+        return _resolve_swarm_child(srv.swarm_root, swarm_q)
+
+    def _handle_read(self, head_only: bool) -> None:
+        srv: _LoopbackHTTPServer = self.server  # type: ignore[assignment]
+        if self._check_host(head_only) is None:
+            return
         parsed = urlsplit(self.path)
         q = parse_qs(parsed.query, keep_blank_values=True)
         cand = q.get("token", [""])[0] or self.headers.get("X-Swarm-Token") or ""
@@ -262,29 +559,34 @@ class SwarmUIRequestHandler(BaseHTTPRequestHandler):
             return self._send_json(403, {"error": "invalid_token"}, head_only=head_only)
         try:
             if parsed.path in ("/", "/index.html"):
-                open_readonly_db(srv.swarm_dir).close()
+                if (srv.swarm_dir / "board.db").is_file():
+                    open_readonly_db(srv.swarm_dir).close()
                 csp = {"Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'"}
                 return self._send(200, _SPA_HTML.encode("utf-8"), "text/html; charset=utf-8", extra_headers=csp, head_only=head_only)
+            if parsed.path == "/api/swarms":
+                return self._send_json(200, list_swarms(srv.swarm_root, default_swarm_id=srv.default_swarm_id), head_only=head_only)
             if parsed.path == "/api/snapshot":
                 since_s, off_s, worker_q = q.get("since", ["0"])[0], q.get("log_offset", ["0"])[0], q.get("worker", [None])[0]
-                lo_raw = q.get("log_offsets", [None])[0]
+                swarm_q, lo_raw = q.get("swarm", [None])[0], q.get("log_offsets", [None])[0]
                 if not since_s.isdigit() or not off_s.isdigit():
                     return self._send_json(400, {"error": "invalid_query_param"}, head_only=head_only)
                 lo_map = json.loads(lo_raw) if lo_raw is not None else None
                 if lo_map is not None and not isinstance(lo_map, dict):
                     return self._send_json(400, {"error": "invalid_query_param"}, head_only=head_only)
-                return self._send_json(200, build_snapshot(srv.swarm_dir, since=int(since_s), log_offset=int(off_s), worker=worker_q, log_offsets=lo_map), head_only=head_only)
+                target_dir = self._resolve_target_swarm(swarm_q)
+                return self._send_json(200, build_snapshot(target_dir, since=int(since_s), log_offset=int(off_s), worker=worker_q, log_offsets=lo_map), head_only=head_only)
             if parsed.path.startswith("/api/workers/") and parsed.path.endswith("/logs"):
                 raw_mid = parsed.path[len("/api/workers/") : -len("/logs")]
                 w_name = unquote(raw_mid)
                 if any(ch in raw_mid or ch in w_name for ch in ("/", "\\", "..")):
                     return self._send_json(400, {"error": "invalid_worker_name"}, head_only=head_only)
                 validate_ident(w_name, "worker")
-                off_s, turn_s = q.get("offset", ["0"])[0], q.get("turn", [None])[0]
+                off_s, turn_s, swarm_q = q.get("offset", ["0"])[0], q.get("turn", [None])[0], q.get("swarm", [None])[0]
                 if not off_s.isdigit() or (turn_s is not None and (not turn_s.isdigit() or int(turn_s) < 1)):
                     return self._send_json(400, {"error": "invalid_query_param"}, head_only=head_only)
-                res = read_worker_log_slice(srv.swarm_dir, w_name, turn=int(turn_s) if turn_s else None, offset=int(off_s))
-                conn = open_readonly_db(srv.swarm_dir)
+                target_dir = self._resolve_target_swarm(swarm_q)
+                res = read_worker_log_slice(target_dir, w_name, turn=int(turn_s) if turn_s else None, offset=int(off_s))
+                conn = open_readonly_db(target_dir)
                 try:
                     w_exists = conn.execute("SELECT 1 FROM workers WHERE name = ?", (w_name,)).fetchone() is not None
                 finally:
@@ -300,23 +602,74 @@ class SwarmUIRequestHandler(BaseHTTPRequestHandler):
             return self._send_json(503, {"error": "store_unavailable", "detail": str(exc)}, head_only=head_only)
         self._send_json(404, {"error": "not_found"}, head_only=head_only)
 
-    def do_GET(self) -> None: self._handle_read(False)
-    def do_HEAD(self) -> None: self._handle_read(True)
-    def _reject_405(self) -> None: self._send_json(405, {"error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD"})
-    do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _reject_405
+    def do_DELETE(self) -> None:
+        srv: _LoopbackHTTPServer = self.server  # type: ignore[assignment]
+        parsed = urlsplit(self.path)
+        if not parsed.path.startswith("/api/swarms/") or parsed.path.count("/") != 3:
+            return self._reject_405()
+        host_hdr = self._check_host(False)
+        if host_hdr is None:
+            return
+        # Strict header-only auth + confirmation + same-origin guards for the single allowed mutation
+        tok = self.headers.get("X-Swarm-Token") or ""
+        if not tok or not hmac.compare_digest(tok.encode("utf-8"), srv.ui_token.encode("utf-8")):
+            return self._send_json(403, {"error": "invalid_token"})
+        if (self.headers.get("X-Swarm-Confirm") or "").strip().lower() != "delete":
+            return self._send_json(403, {"error": "missing_confirmation", "detail": "X-Swarm-Confirm: delete header required"})
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin != f"http://{host_hdr}":
+            return self._send_json(403, {"error": "invalid_origin"})
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs != "same-origin":
+            return self._send_json(403, {"error": "invalid_fetch_site"})
+        raw_sid = parsed.path[len("/api/swarms/") :]
+        sid = unquote(raw_sid)
+        if any(ch in raw_sid or ch in sid for ch in ("/", "\\", "..")):
+            return self._send_json(400, {"error": "invalid_swarm_id"})
+        try:
+            res = delete_swarm(srv.swarm_root, sid)
+            return self._send_json(200, res)
+        except ValueError as exc:
+            return self._send_json(400, {"error": "bad_request", "detail": str(exc)})
+        except FileNotFoundError as exc:
+            return self._send_json(404, {"error": "swarm_not_found", "detail": str(exc)})
+        except SwarmBusyError as exc:
+            return self._send_json(409, {"error": exc.code, "detail": str(exc)})
+        except OSError as exc:
+            return self._send_json(500, {"error": "delete_failed", "detail": str(exc)})
+
+    def do_GET(self) -> None:
+        self._handle_read(False)
+
+    def do_HEAD(self) -> None:
+        self._handle_read(True)
+
+    def _reject_405(self) -> None:
+        self._send_json(405, {"error": "method_not_allowed"}, extra_headers={"Allow": "GET, HEAD"})
+
+    do_POST = do_PUT = do_PATCH = do_OPTIONS = _reject_405
 
 
 def create_ui_server(swarm_dir: Path | str, *, host: str = "127.0.0.1", port: int = 0, token: str | None = None) -> ThreadingHTTPServer:
-    if not isinstance(host, str): raise ValueError(f"Refusing to bind non-loopback host: {host!r}")
+    if not isinstance(host, str):
+        raise ValueError(f"Refusing to bind non-loopback host: {host!r}")
     norm_host = host.strip().lower()
-    if norm_host.startswith("[") and norm_host.endswith("]"): norm_host = norm_host[1:-1]
-    if norm_host not in LOOPBACK_HOSTS: raise ValueError(f"Refusing to bind non-loopback host: {host!r}")
-    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535): raise ValueError(f"Invalid port: {port!r}")
+    if norm_host.startswith("[") and norm_host.endswith("]"):
+        norm_host = norm_host[1:-1]
+    if norm_host not in LOOPBACK_HOSTS:
+        raise ValueError(f"Refusing to bind non-loopback host: {host!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+        raise ValueError(f"Invalid port: {port!r}")
     ui_tok = secrets.token_hex(16) if token is None else (token.strip() if isinstance(token, str) else "")
-    if not ui_tok: raise ValueError("UI token must be a non-empty string")
+    if not ui_tok:
+        raise ValueError("UI token must be a non-empty string")
     srv_cls = type("_IPv6LoopbackServer", (_LoopbackHTTPServer,), {"address_family": socket.AF_INET6}) if ":" in norm_host else _LoopbackHTTPServer
     srv: _LoopbackHTTPServer = srv_cls((norm_host, port), SwarmUIRequestHandler)
-    srv.swarm_dir, srv.ui_token = Path(swarm_dir).resolve(), ui_tok
+    sdir = Path(swarm_dir).resolve()
+    srv.swarm_dir = sdir
+    srv.swarm_root = sdir.parent
+    srv.default_swarm_id = sdir.name
+    srv.ui_token = ui_tok
     srv.ui_url = f"http://{f'[{norm_host}]' if ':' in norm_host else norm_host}:{srv.server_port}/?token={ui_tok}"
     return srv
 
@@ -326,10 +679,16 @@ def serve_ui(swarm_dir: Path | str, *, host: str = "127.0.0.1", port: int = 0, t
     srv: _LoopbackHTTPServer = create_ui_server(swarm_dir, host=host, port=port, token=token)  # type: ignore[assignment]
     print(f"Swarm UI listening on {srv.ui_url}", file=sys.stdout if out is None else out, flush=True)
     if open_browser:
-        try: webbrowser.open(srv.ui_url)
-        except Exception: pass
-    if ready_event is not None: ready_event.set()
-    try: srv.serve_forever(poll_interval=0.1)
-    except KeyboardInterrupt: pass
-    finally: srv.server_close()
+        try:
+            webbrowser.open(srv.ui_url)
+        except Exception:
+            pass
+    if ready_event is not None:
+        ready_event.set()
+    try:
+        srv.serve_forever(poll_interval=0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
     return srv.ui_url

@@ -32,7 +32,7 @@ Runner availability, per-role models/timeouts, and review policy live in shared 
 - `swarmctl add <name> --brief <text> [--workspace inherit|share] [--role orchestrator|planner|builder|reviewer|explorer] [--review-for <runner>] [--runner <r>] [--model <m>] [--branch <b_name>] [--detach] [--timeout <sec>] [--stall-timeout <sec>] [--allow-write <rel_path>] [--allow-subagents]`
 - `swarmctl inspect <name>`: Show per-turn token/cost totals (`turn_usage` / `worker_usage_totals`), session ID, and `transcript_seed` (omitted from `status` to save coordinator tokens).
 - `swarmctl resume [--no-wake]`: Clear a 429 rate-limit pause (`meta.rate_limited_*`) and wake parked workers without burning `turn_count`.
-- `swarmctl ui [--host 127.0.0.1] [--port 0] [--open]`: Start the read-only `127.0.0.1` loopback HTTP dashboard (`0.5s` delta polling, strict `Host` + launch `?token=`, live JSONL activity, board timeline, and token/cost totals; browser auto-open is off by default, pass `--open` to launch it).
+- `swarmctl ui [--host 127.0.0.1] [--port 0] [--open]`: Start the repo-wide `127.0.0.1` loopback HTTP dashboard (`0.5s` delta polling, strict `Host` + launch `?token=`, customizable Overview widget canvas, Agent-First split/compare inspector with isolated per-agent turn output, Board & Comms, and Costs & Storage with guarded deletion of inactive, worktree-free swarms; browser auto-open is off by default, pass `--open` to launch it). Local `.swarm/` files stay untracked via `.git/info/exclude`.
 - `swarmctl watch [--worker <name>] [--interval 1.0] [--once] [--json]`: Terminal live/one-shot status, activity, board tail, and usage totals.
 
 ## Isolation & Workspace Guardrails

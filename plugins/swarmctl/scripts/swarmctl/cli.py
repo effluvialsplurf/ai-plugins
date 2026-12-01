@@ -12,7 +12,7 @@ from .config import (
 )
 from .store import SwarmStore, _public_worker, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
-from .ui import open_readonly_db, serve_ui
+from .ui import list_swarms, open_readonly_db, serve_ui
 from .watch import run_watch
 from .worktree import WorkspaceManager
 
@@ -419,8 +419,15 @@ def _dispatch(args: argparse.Namespace) -> int:
         return run_watch(swarm_dir, worker=args.worker, interval=args.interval, once=bool(args.once), as_json=as_json)
 
     if cmd == "ui":
-        open_readonly_db(swarm_dir).close()
-        serve_ui(swarm_dir, host=args.host, port=args.port, open_browser=bool(args.open_browser))
+        target_ui_dir = swarm_dir
+        if args.swarm is None and not os.environ.get("SWARMCTL_SWARM") and not (swarm_dir / "board.db").is_file():
+            swarm_root = repo_root.resolve() / ".swarm"
+            if swarm_root.is_dir() and not swarm_root.is_symlink():
+                found = [s for s in list_swarms(swarm_root)["swarms"] if s["status"] != "v1_unmigrated"]
+                if found:
+                    target_ui_dir = resolve_swarm_dir(repo_root, found[0]["swarm_id"])
+        open_readonly_db(target_ui_dir).close()
+        serve_ui(target_ui_dir, host=args.host, port=args.port, open_browser=bool(args.open_browser))
         return 0
 
     with _open_existing_store(swarm_dir) as store:
