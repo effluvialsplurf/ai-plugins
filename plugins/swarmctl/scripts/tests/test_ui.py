@@ -338,9 +338,33 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
         }))
         self.assertEqual(ev, {"kind": "thinking", "summary": "thinking (~150 tokens (+100))"})
 
-        # 2. SPA preserves scroll positions, diffs poll snapshots, and collapses thinking ticks
+        # 2. Long text, multi-block assistant, tool_use input, tool_result, and result text are NOT truncated at 200 chars
+        long_msg = "REVIEW props-admin: " + ("detailed finding sentence. " * 40)
+        self.assertGreater(len(long_msg), 1000)
+        ev_text = parse_jsonl_activity(json.dumps({"type": "text", "text": long_msg}))
+        self.assertEqual((ev_text["kind"], ev_text["text"], len(ev_text["summary"])), ("text", long_msg, 200))
+        ev_asst = parse_jsonl_activity(json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": long_msg}, {"type": "text", "text": "Final verdict: PASS"}]},
+        }))
+        self.assertEqual(ev_asst["kind"], "text")
+        self.assertIn(long_msg, ev_asst["text"])
+        self.assertIn("Final verdict: PASS", ev_asst["text"])
+        ev_tool = parse_jsonl_activity(json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}}]},
+        }))
+        self.assertEqual((ev_tool["kind"], ev_tool["summary"], ev_tool["text"]), ("tool_use", "tool_use Bash", "Bash: pytest -q"))
+        ev_tr = parse_jsonl_activity(json.dumps({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": long_msg}]}]},
+        }))
+        self.assertEqual((ev_tr["kind"], ev_tr["text"]), ("tool_result", long_msg))
+
+        # 3. SPA preserves scroll positions, diffs poll snapshots, collapses thinking ticks, and renders full ev.text
         for marker in ("captureScrolls", "restoreScrolls", "computeDataSig", "userInteractingInRoot",
-                       'data-scroll-id="stream:board:', 'data-scroll-id="stream:agent:', "collapseThinking"):
+                       'data-scroll-id="stream:board:', 'data-scroll-id="stream:agent:', "collapseThinking",
+                       "ev.text || ev.summary"):
             self.assertIn(marker, _SPA_HTML)
 
         # 3. Project-related swarm naming helpers + repo_name in list_swarms

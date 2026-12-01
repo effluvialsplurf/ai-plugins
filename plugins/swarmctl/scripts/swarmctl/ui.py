@@ -14,7 +14,7 @@ from .ui_spa import SPA_HTML
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 _TURN_LOG_RE = re.compile(r"\Aturn-([1-9][0-9]*)\.jsonl\Z")
-_MAX_INT, _INITIAL_MSG_LIMIT = (1 << 63) - 1, 200
+_MAX_INT, _INITIAL_MSG_LIMIT, _MAX_EVENT_TEXT = (1 << 63) - 1, 200, 32768
 _SPA_HTML = SPA_HTML
 
 
@@ -81,14 +81,36 @@ def open_readonly_db(swarm_dir: Path | str) -> sqlite3.Connection:
         raise
 
 
+def _format_tool_input(tool: str, inp: Any) -> str:
+    if isinstance(inp, dict) and inp:
+        for key in ("command", "file_path", "path", "pattern", "query", "url"):
+            val = inp.get(key)
+            if isinstance(val, str) and val.strip():
+                return f"{tool}: {val.strip()}"[:4000]
+        try:
+            return f"{tool}: {json.dumps(inp, ensure_ascii=False)}"[:4000]
+        except (TypeError, ValueError):
+            pass
+    return f"tool_use {tool}".strip()
+
+
+def _extract_tool_result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("text")]
+        return "\n".join(parts)
+    return ""
+
+
 def parse_jsonl_activity(line: str) -> dict[str, Any]:
     s = str(line).strip()
     try:
         obj = json.loads(s)
     except ValueError:
-        return {"kind": "raw", "summary": s[:200]}
+        return {"kind": "raw", "summary": s[:200], "text": s[:_MAX_EVENT_TEXT]}
     if not isinstance(obj, dict):
-        return {"kind": "raw", "summary": s[:200]}
+        return {"kind": "raw", "summary": s[:200], "text": s[:_MAX_EVENT_TEXT]}
     t, sub = str(obj.get("type") or ""), str(obj.get("subtype") or "")
     if (t == "system" and sub == "init") or t == "init":
         return {"kind": "init", "summary": f"init session={obj.get('session_id', '')}"}
@@ -99,16 +121,36 @@ def parse_jsonl_activity(line: str) -> dict[str, Any]:
         return {"kind": "thinking", "summary": f"thinking (~{est} tokens{suffix})" if est is not None else "thinking"}
     if t == "tool_use":
         tool = str(obj.get("name", ""))
-        return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}"}
+        return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}", "text": _format_tool_input(tool, obj.get("input"))}
     if t == "text":
-        return {"kind": "text", "summary": str(obj.get("text", ""))[:200]}
+        full = str(obj.get("text", ""))
+        return {"kind": "text", "summary": full[:200], "text": full[:_MAX_EVENT_TEXT]}
     if t == "assistant" and isinstance(obj.get("message"), dict):
-        for item in obj["message"].get("content") or ():
-            if isinstance(item, dict) and item.get("type") == "tool_use":
-                tool = str(item.get("name", ""))
-                return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}"}
-            if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
-                return {"kind": "text", "summary": str(item.get("text", ""))[:200]}
+        blocks = [b for b in (obj["message"].get("content") or ()) if isinstance(b, dict)]
+        texts = [str(b["text"]) for b in blocks if b.get("type") == "text" and b.get("text")]
+        tools = [b for b in blocks if b.get("type") == "tool_use"]
+        if blocks and blocks[0].get("type") == "tool_use" and tools:
+            tool = str(tools[0].get("name", ""))
+            detail = _format_tool_input(tool, tools[0].get("input"))
+            if texts:
+                detail = detail + "\n\n" + "\n".join(texts)
+            return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}", "text": detail[:_MAX_EVENT_TEXT]}
+        if texts:
+            full = "\n".join(texts)
+            if tools:
+                tool_notes = "\n".join(_format_tool_input(str(tb.get("name", "")), tb.get("input")) for tb in tools)
+                full = full + "\n\n" + tool_notes
+            return {"kind": "text", "summary": texts[0][:200], "text": full[:_MAX_EVENT_TEXT]}
+        if tools:
+            tool = str(tools[0].get("name", ""))
+            return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}", "text": _format_tool_input(tool, tools[0].get("input"))}
+    if t == "user" and isinstance(obj.get("message"), dict):
+        blocks = [b for b in (obj["message"].get("content") or ()) if isinstance(b, dict)]
+        tr_parts = [_extract_tool_result_text(b.get("content")) for b in blocks if b.get("type") == "tool_result"]
+        tr_parts = [p for p in tr_parts if p]
+        if tr_parts:
+            full = "\n---\n".join(tr_parts)
+            return {"kind": "tool_result", "summary": full[:200], "text": full[:_MAX_EVENT_TEXT]}
     if t == "result":
         raw_c = obj.get("cost_usd")
         try:
@@ -116,8 +158,12 @@ def parse_jsonl_activity(line: str) -> dict[str, Any]:
             cost = cost if math.isfinite(cost) and cost >= 0.0 else 0.0
         except (TypeError, ValueError):
             cost = 0.0
-        return {"kind": "result", "summary": f"result error={bool(obj.get('is_error'))} cost=${cost:.4f}"}
-    return {"kind": t or "raw", "summary": s[:200]}
+        summary = f"result error={bool(obj.get('is_error'))} cost=${cost:.4f}"
+        res_txt = obj.get("result")
+        if isinstance(res_txt, str) and res_txt.strip():
+            return {"kind": "result", "summary": summary, "text": f"{summary}\n\n{res_txt[:_MAX_EVENT_TEXT]}"}
+        return {"kind": "result", "summary": summary}
+    return {"kind": t or "raw", "summary": s[:200], "text": s[:_MAX_EVENT_TEXT]}
 
 
 def _list_worker_turns(swarm_dir: Path, worker_name: str) -> list[int]:

@@ -30,7 +30,7 @@
     },
     {
       "name": "swarmctl",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "description": "Minimal local multi-agent swarm: spawn background workers on Claude or other CLIs, coordinate through a shared board via MCP tools or a UNIX CLI.",
       "source": "./plugins/swarmctl",
       "category": "development"

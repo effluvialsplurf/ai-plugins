@@ -30,6 +30,7 @@ button{cursor:pointer}
 .muted{color:var(--muted)}
 .num{font-variant-numeric:tabular-nums}
 .truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.clamp3{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap;word-break:break-word}
 header{position:sticky;top:0;z-index:20;background:var(--surface);border-bottom:1px solid var(--border);padding:10px 16px}
 .bar{max-width:1440px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -339,10 +340,19 @@ async function fetchTurnLogs(name, turn){
   if(!name || !turn || !S.swarmId) return;
   const k = `${S.swarmId}:${name}:${turn}`;
   if(S.loadedTurns[k]) return;
-  const r = await fetch(`/api/workers/${encodeURIComponent(name)}/logs?swarm=${encodeURIComponent(S.swarmId)}&turn=${turn}&offset=0&token=${encodeURIComponent(token)}`);
-  if(!r.ok) return;
-  const d = await r.json();
-  S.loadedTurns[k] = (d.events || []).map((ev, idx) => ({...ev, raw: (d.lines && d.lines[idx]) || ""}));
+  let offset = 0, collected = [];
+  for(let chunk = 0; chunk < 16; chunk++){
+    const r = await fetch(`/api/workers/${encodeURIComponent(name)}/logs?swarm=${encodeURIComponent(S.swarmId)}&turn=${turn}&offset=${offset}&token=${encodeURIComponent(token)}`);
+    if(!r.ok) break;
+    const d = await r.json();
+    const evs = d.events || [];
+    const lines = d.lines || [];
+    if(!evs.length) break;
+    collected = collected.concat(evs.map((ev, idx) => ({...ev, raw: lines[idx] || ""})));
+    if(typeof d.next_offset !== "number" || d.next_offset <= offset) break;
+    offset = d.next_offset;
+  }
+  S.loadedTurns[k] = collected;
   render();
 }
 
@@ -559,7 +569,7 @@ function renderAgentOutput(w, maxH){
         <button class="btn btn-sm ${S.rawMode?"btn-primary":""}" data-toggle-raw>Raw JSON</button>
       </div>
       <div class="row">
-        ${["all","tool_use","text","thinking","result","init"].map(k =>
+        ${["all","tool_use","tool_result","text","thinking","result","init"].map(k =>
           `<button class="btn btn-sm ${S.kindFilter===k?"btn-primary":""}" data-kind="${k}">${k}</button>`
         ).join("")}
       </div>
@@ -567,7 +577,7 @@ function renderAgentOutput(w, maxH){
     <div class="stream" data-scroll-id="stream:agent:${esc(w.name)}:${curTurn}" data-scroll-mode="bottom" style="max-height:${maxH||"360px"}">
       ${evs.length ? evs.map(ev => `<div class="ev">
         <div class="ev-hdr">${kindPill(ev)}<span class="mono muted" style="font-size:11px">${esc(w.name)} · turn-${curTurn}.jsonl</span></div>
-        <div class="ev-body ${S.rawMode||ev.kind==="tool_use"?"mono":""}">${esc(S.rawMode && ev.raw ? ev.raw : ev.summary)}</div>
+        <div class="ev-body ${S.rawMode||ev.kind==="tool_use"||ev.kind==="tool_result"?"mono":""}">${esc(S.rawMode && ev.raw ? ev.raw : (ev.text || ev.summary))}</div>
       </div>`).join("") : `<div class="empty">${curTurn ? `No "${esc(S.kindFilter)}" events in turn #${curTurn}.` : "Waiting for turn output..."}</div>`}
     </div>
     ${w.last_error ? `<div class="banner pill-warning" style="margin:0"><span>Last error: ${esc(w.last_error)}</span></div>` : ""}
@@ -687,7 +697,7 @@ function renderWidgetContent(id){
         <div class="space-y" style="gap:5px">
           ${evs.length ? evs.map(e => `<div class="ev" style="padding:5px 7px">
             <div style="margin-bottom:2px">${kindPill(e)}</div>
-            <div class="truncate">${esc(e.summary)}</div>
+            <div class="clamp3">${esc(e.text || e.summary)}</div>
           </div>`).join("") : `<div class="muted" style="font-size:11px">No events yet</div>`}
         </div>
       </div>`;
