@@ -327,6 +327,29 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
                 self.assertEqual(cli.main(["--repo", str(repo), "ui", "--port", "4321"]), 0)
                 mock_ui.assert_called_once_with((repo / ".swarm" / "feat-x").resolve(), host="127.0.0.1", port=4321, open_browser=False)
 
+    def test_scroll_preservation_thinking_tokens_and_project_naming(self) -> None:
+        from swarmctl.store import default_swarm_title, slugify_swarm_id
+        from swarmctl.ui import _SPA_HTML, parse_jsonl_activity
+
+        # 1. thinking_tokens system events render cleanly instead of raw JSON blobs
+        ev = parse_jsonl_activity(json.dumps({
+            "type": "system", "subtype": "thinking_tokens",
+            "estimated_tokens": 150, "estimated_tokens_delta": 100, "session_id": "s1",
+        }))
+        self.assertEqual(ev, {"kind": "thinking", "summary": "thinking (~150 tokens (+100))"})
+
+        # 2. SPA preserves scroll positions, diffs poll snapshots, and collapses thinking ticks
+        for marker in ("captureScrolls", "restoreScrolls", "computeDataSig", "userInteractingInRoot",
+                       'data-scroll-id="stream:board:', 'data-scroll-id="stream:agent:', "collapseThinking"):
+            self.assertIn(marker, _SPA_HTML)
+
+        # 3. Project-related swarm naming helpers + repo_name in list_swarms
+        self.assertEqual(slugify_swarm_id("epic/Props Loader!"), "props-loader")
+        self.assertEqual(default_swarm_title("/tmp/my-app", "props-loader"), "my-app: props-loader")
+        sw_info = list_swarms(Path(self._tmp.name) / ".swarm")
+        self.assertEqual(sw_info["repo_name"], Path(self._tmp.name).name)
+        self.assertTrue(bool(sw_info["version"]))
+
 
 if __name__ == "__main__":
     unittest.main()

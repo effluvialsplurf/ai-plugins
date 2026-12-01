@@ -5,12 +5,12 @@ Maps the five roles and the dispatch ladder in `../SKILL.md` onto Claude Code an
 | Role | Claude Code seat | Cost-Tiered Config Default (`roles.<role>`) |
 |---|---|---|
 | `orchestrator` | main chat | `opus` (session model; keep thin, owns `done`/`finish`) |
-| `explorer` | `Explore` subagent or `swarmctl add <name> --role explorer --brief "..."` (read-only) | `haiku` (`timeout_sec: 600`) |
-| `planner` | fresh read-only subagent or `swarmctl add <name> --role planner --allow-write .loop/<slug>/plan.md --brief "..."` | `sonnet` (`timeout_sec: 1800`) |
-| `builder` | `general-purpose` subagent, `build-loop:builder`, or `swarmctl add <name> --role builder --workspace share --branch <branch> --brief "..."` | `sonnet` (`timeout_sec: 2400`) |
-| `reviewer` | fresh read-only subagent (`build-loop:reviewer`, `deep-review:axis-reviewer`) or `swarmctl add <name> --role reviewer --review-for claude --brief "..."` | `sonnet` (`timeout_sec: 1800`), or a configured cross-vendor runner via `swarmctl config --resolve-seat reviewer --review-for claude` |
+| `explorer` | `Explore` subagent or `swarmctl --swarm <slug> add <name> --role explorer --brief "..."` (read-only) | `haiku` (`timeout_sec: 600`) |
+| `planner` | fresh read-only subagent or `swarmctl --swarm <slug> add <name> --role planner --allow-write .loop/<slug>/plan.md --brief "..."` | `sonnet` (`timeout_sec: 1800`) |
+| `builder` | `general-purpose` subagent, `build-loop:builder`, or `swarmctl --swarm <slug> add <name> --role builder --workspace share --branch <branch> --brief "..."` | `sonnet` (`timeout_sec: 2400`) |
+| `reviewer` | fresh read-only subagent (`build-loop:reviewer`, `deep-review:axis-reviewer`) or `swarmctl --swarm <slug> add <name> --role reviewer --review-for claude --brief "..."` | `sonnet` (`timeout_sec: 1800`), or a configured cross-vendor runner via `swarmctl config --resolve-seat reviewer --review-for claude` |
 
-- **Ladder:** Claude Code has no native swarm tool, so tier 1 is skipped. Use `swarmctl` (tier 2) when `command -v swarmctl` succeeds, else the `Agent` tool (tier 3), else fresh sessions (tier 4).
+- **Ladder & Swarm Naming:** Claude Code has no native swarm tool, so tier 1 is skipped. Use `swarmctl` (tier 2) when `command -v swarmctl` succeeds, else the `Agent` tool (tier 3), else fresh sessions (tier 4). Always initialize/target a project- or feature-scoped swarm slug (`swarmctl --swarm <slug> init --title "<Project: Feature>"` or MCP `swarm: "<slug>"`, `title: "<Project: Feature>"`) instead of reusing `default`.
 - **Shared Config & Single-Subscription Review Routing (`swarmctl config`):**
   - Never assume Codex or a second vendor CLI is installed or authenticated. Always resolve review/builder seats through `~/.config/ai-plugins/config.json` (or `.ai-plugins.json`) via `swarmctl config --resolve-seat reviewer --review-for claude` (or `swarmctl add <name> --role reviewer --review-for claude --brief "..."`).
   - Under `review_policy: "cross-vendor-if-available"` (default) or `"same-family-ok"`, if no secondary runner (e.g. `codex`) is enabled and preflight-clean in config, `swarmctl` falls back immediately (`<2s`, zero hangs) to an isolated fresh-context Claude `reviewer` (`sonnet`) and sets `same_family_fallback: true` — record the honest same-family receipt in `branch-review.md` / `goldfish-report.md`.

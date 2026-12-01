@@ -15,18 +15,25 @@ Runner availability, per-role models/timeouts, and review policy live in shared 
 - Seat resolution: `swarmctl config --resolve-seat <role> [--review-for <builder_runner>]` resolves `(runner, model, same_family_fallback)` according to `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`).
 - **Zero-unconfigured-runner guarantee:** `swarmctl add` preflights the target runner (`enabled`, binary on `PATH`, local auth file) in `<2s` *before* creating a git worktree. Unconfigured runners fail fast with a `swarmctl config` hint instead of hanging.
 
+## Swarm Naming (Required)
+
+Always name each swarm after the project, feature, or epic being worked on (lowercase slug `a-z0-9_-`, max 32 chars, e.g. `props-loader`, `auth-refactor`, `swarmctl-ui`) with a descriptive human title (`--title "<Project: Feature>"`) — **never** lump unrelated work into `default`:
+
+- **CLI:** `swarmctl --swarm <project-or-feature-slug> init --title "<Project: Feature>"` (then pass `--swarm <slug>` or `SWARMCTL_SWARM=<slug>` on subsequent commands).
+- **MCP:** Pass `swarm: "<project-or-feature-slug>"` (and `title: "<Project: Feature>"` on the first `add` or `title` call) to `swarm`, `post_message`, `read_board`, and `swarm_wait`. Use `swarm(action="list")` or `swarmctl list` to see existing swarms in the repo.
+
 ## MCP Tools
 
 | Tool | Purpose |
 |---|---|
-| `swarm` | Manage workers. `action`: `models` (list enabled runners), `add` (spawn with `role`, `review_for`, `branch`, `detach`, `timeout_sec`, `stall_timeout_sec`, `allow_write`, `allow_subagents`), `status`, `title`, `model`, `kill`. |
-| `post_message` | Post to the board; `@worker-name` or `@all` wakes the target. |
-| `read_board` | Read messages (`since`, `limit`, `seqs`, `status`). |
-| `swarm_wait` | Block until a message for you arrives (`since`, `timeout_sec`; per-host default from config, e.g. `300s` for Claude hosts, `45s` when capped, and probes/restarts dead supervisors). Returns `timed_out` and `head_seq`. |
+| `swarm` | Manage swarms & workers. `action`: `list` (list repo swarms), `models` (list enabled runners), `add` (spawn with `swarm`, `title`, `role`, `review_for`, `branch`, `detach`, `timeout_sec`, `stall_timeout_sec`, `allow_write`, `allow_subagents`), `status`, `title`, `model`, `kill`, `inspect`, `resume`. |
+| `post_message` | Post to the board (`text`, optional `sender`, optional `swarm`); `@worker-name` or `@all` wakes the target. |
+| `read_board` | Read messages (`since`, `limit`, `seqs`, `status`, optional `swarm`). |
+| `swarm_wait` | Block until a message for you arrives (`since`, `timeout_sec`, optional `swarm`; per-host default from config, e.g. `300s` for Claude hosts, `45s` when capped, and probes/restarts dead supervisors). Returns `timed_out` and `head_seq`. |
 
 ## CLI Subcommands
 
-`swarmctl config | init | add | status | inspect | post | read | wait | resume | ui | watch | kill | models | model | title | mcp` (use `--repo <dir>` and `--swarm <id>`; state lives in `<repo>/.swarm/`):
+`swarmctl config | init | list | add | status | inspect | post | read | wait | resume | ui | watch | kill | models | model | title | mcp` (use `--repo <dir>` and `--swarm <slug>`; state lives in `<repo>/.swarm/`):
 
 - `swarmctl init [--title <text>] [--runner <r>] [--model <m>] [--max-concurrent <n>] [--max-turns <n>] [--worktree-root <dir>]`
 - `swarmctl add <name> --brief <text> [--workspace inherit|share] [--role orchestrator|planner|builder|reviewer|explorer] [--review-for <runner>] [--runner <r>] [--model <m>] [--branch <b_name>] [--detach] [--timeout <sec>] [--stall-timeout <sec>] [--allow-write <rel_path>] [--allow-subagents]`

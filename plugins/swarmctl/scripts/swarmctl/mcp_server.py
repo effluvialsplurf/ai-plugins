@@ -18,7 +18,7 @@ from typing import Any
 from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
 from .config import ROLES, load_config, preflight_runner, resolve_review_seat
-from .store import SwarmStore, _public_worker, validate_ident
+from .store import SwarmStore, _public_worker, default_swarm_title, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor
 from .worktree import WorkspaceManager
 
@@ -28,7 +28,7 @@ _PROTOCOLS = ("2025-03-26", "2024-11-05")
 _BATCH_LIMIT, _POLL_SEC, _KILL_POLL_SEC, _KILL_GRACE_SEC, _WAIT_PROBE_SEC = 200, 0.1, 0.05, 3.0, 1.0
 _WORKER_ENV_KEYS = ("SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT")
 _E_PARSE, _E_REQ, _E_METHOD, _E_PARAMS, _E_INTERNAL = -32700, -32600, -32601, -32602, -32603
-_ACTIONS = ("status", "models", "add", "model", "kill", "title", "inspect", "resume")
+_ACTIONS = ("status", "list", "models", "add", "model", "kill", "title", "inspect", "resume")
 _WORKER_TOOLS = ("post_message", "read_board")
 _ALL_TOOLS = ("swarm", "post_message", "read_board", "swarm_wait")
 
@@ -176,9 +176,9 @@ _I0 = {"type": "integer", "minimum": 0}
 _TOOLS: dict[str, dict[str, Any]] = {
     "swarm": {
         "name": "swarm",
-        "description": "Manage the swarm (coordinator only): status, models, add, model, kill, title, inspect, resume.",
+        "description": "Manage swarms (coordinator only): status, list, models, add, model, kill, title, inspect, resume. Pass swarm='<project-or-feature-slug>' and title='<Project: Feature>' instead of reusing 'default'.",
         "inputSchema": _obj({
-            "action": {"type": "string", "enum": list(_ACTIONS)}, "name": _S, "brief": _S, "model": _S, "runner": _S,
+            "action": {"type": "string", "enum": list(_ACTIONS)}, "swarm": _S, "name": _S, "brief": _S, "model": _S, "runner": _S,
             "fork": _S, "title": _S, "workspace": {"type": "string", "enum": ["inherit", "share"]},
             "role": {"type": "string", "enum": list(ROLES)}, "review_for": _S, "branch": _S, "detach": _B,
             "all": _B, "unsafe": _B, "force": _B, "timeout_sec": {"type": "number", "minimum": 0},
@@ -187,16 +187,16 @@ _TOOLS: dict[str, dict[str, Any]] = {
         }, ["action"]),
     },
     "post_message": {
-        "name": "post_message", "description": "Post a message to the shared board (use @name or @all to mention).",
-        "inputSchema": _obj({"text": _S, "sender": _S}, ["text"]),
+        "name": "post_message", "description": "Post a message to the shared board (use @name or @all to mention). Coordinators may pass swarm='<slug>' to target a named swarm.",
+        "inputSchema": _obj({"text": _S, "sender": _S, "swarm": _S}, ["text"]),
     },
     "read_board": {
-        "name": "read_board", "description": "Read messages from the shared board (or swarm status, coordinator only).",
-        "inputSchema": _obj({"since": _I0, "limit": _I0, "seqs": {"type": "array", "items": _I0}, "status": _B}, []),
+        "name": "read_board", "description": "Read messages from the shared board (or swarm status, coordinator only). Coordinators may pass swarm='<slug>' to target a named swarm.",
+        "inputSchema": _obj({"since": _I0, "limit": _I0, "seqs": {"type": "array", "items": _I0}, "status": _B, "swarm": _S}, []),
     },
     "swarm_wait": {
-        "name": "swarm_wait", "description": "Block until a message mentioning the agent arrives or timeout (coordinator only).",
-        "inputSchema": _obj({"since": _I0, "mentions_only": _B, "for_agent": _S,
+        "name": "swarm_wait", "description": "Block until a message mentioning the agent arrives or timeout (coordinator only). Pass swarm='<slug>' to target a named swarm.",
+        "inputSchema": _obj({"since": _I0, "mentions_only": _B, "for_agent": _S, "swarm": _S,
                              "timeout_sec": {"type": "number", "minimum": 0, "maximum": 300}}, ["since"]),
     },
 }
@@ -207,16 +207,32 @@ def _tools_for(role: str) -> list[dict[str, Any]]:
     return [_TOOLS[n] for n in names]
 
 
+def _with_swarm(ctx: _Ctx, a: dict[str, Any]) -> _Ctx:
+    raw = a.get("swarm")
+    if raw is None:
+        return ctx
+    sid = validate_ident(_str_arg(raw, "swarm"), "swarm")
+    if ctx.role == "worker" and sid != ctx.swarm_id:
+        raise PermissionError(f"Worker {ctx.agent!r} cannot target another swarm {sid!r}")
+    if sid == ctx.swarm_id:
+        return ctx
+    return _Ctx(ctx.repo_root / ".swarm" / sid, sid, ctx.repo_root, ctx.role, ctx.agent, ctx.token, ctx.client_host)
+
+
 # ------------------------------------------------------------------ store use
-def _open(ctx: _Ctx, create: bool = False) -> SwarmStore | None:
+def _open(ctx: _Ctx, create: bool = False, title: str | None = None) -> SwarmStore | None:
     db = ctx.swarm_dir / "board.db"
     if create:
         wt_root = ""
-        if not db.is_file():
+        is_new = not db.is_file()
+        if is_new:
             wt_root = str((load_config(ctx.repo_root).get("swarmctl") or {}).get("worktree_root") or "")
             WorkspaceManager().ensure_repo_hygiene(ctx.repo_root, worktree_root=wt_root or None)
+        init_title = title if title is not None else (default_swarm_title(ctx.repo_root, ctx.swarm_id) if is_new else "")
         with SwarmStore(db) as st:
-            st.init_swarm(ctx.swarm_id, str(ctx.repo_root), worktree_root=wt_root)
+            st.init_swarm(ctx.swarm_id, str(ctx.repo_root), title=init_title, worktree_root=wt_root)
+            if not is_new and title is not None:
+                st.set_title(title)
         return SwarmStore(db)
     return SwarmStore(db) if db.is_file() else None
 
@@ -320,17 +336,55 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
 
 
 # ---------------------------------------------------------------- tool bodies
+def _list_repo_swarms(repo_root: Path, default_swarm_id: str) -> dict[str, Any]:
+    sroot = (repo_root / ".swarm").resolve()
+    swarms: list[dict[str, Any]] = []
+    if sroot.is_dir() and not (repo_root / ".swarm").is_symlink():
+        for entry in sorted(sroot.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                validate_ident(entry.name, "swarm")
+            except ValueError:
+                continue
+            db = entry / "board.db"
+            if not db.is_file():
+                continue
+            try:
+                conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    meta = conn.execute("SELECT title FROM meta WHERE id = 1").fetchone()
+                    head = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0])
+                    states = [str(r[0]) for r in conn.execute("SELECT state FROM workers").fetchall()]
+                finally:
+                    conn.close()
+                working = sum(1 for s in states if s in ("working", "killing"))
+                waiting = sum(1 for s in states if s in ("waiting", "stopped"))
+                status = "active" if working else ("idle" if waiting else "archived")
+                swarms.append({
+                    "swarm_id": entry.name, "title": str(meta["title"] if meta else ""),
+                    "status": status, "head_seq": head, "workers": len(states), "working": working,
+                })
+            except sqlite3.Error:
+                swarms.append({"swarm_id": entry.name, "title": "", "status": "unavailable", "head_seq": 0, "workers": 0, "working": 0})
+    return {"repo_name": repo_root.name, "default_swarm_id": default_swarm_id, "swarms": swarms}
+
+
 def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     _check_keys(a, {
-        "action", "name", "brief", "model", "runner", "fork", "title", "workspace",
+        "action", "swarm", "name", "brief", "model", "runner", "fork", "title", "workspace",
         "role", "review_for", "branch", "detach", "all", "unsafe", "force",
         "timeout_sec", "stall_timeout_sec", "allow_write", "allow_subagents",
     }, {"action"})
+    ctx = _with_swarm(ctx, a)
     action = _str_arg(a["action"], "action")
     if action not in _ACTIONS:
         raise ValueError(f"Invalid action: {action!r}")
     if action == "models":
         return _models_payload(_bool_arg(a.get("all", False), "all"))
+    if action == "list":
+        return _list_repo_swarms(ctx.repo_root, ctx.swarm_id)
     if action == "status":
         st = _open(ctx)
         if st is None:
@@ -391,9 +445,10 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     if raw_aw is not None and not isinstance(raw_aw, list):
         raise ValueError("allow_write must be an array of strings")
     allow_w = tuple(_validate_write_path(_str_arg(p, "allow_write[]")) for p in (raw_aw or ()))
+    add_title = _str_arg(a["title"], "title", allow_empty=True) if a.get("title") is not None else None
     if unsafe and os.environ.get("SWARMCTL_DENY_UNSAFE") == "1":
         raise PermissionError("unsafe workers are denied by SWARMCTL_DENY_UNSAFE=1")
-    st = _open(ctx, create=True)
+    st = _open(ctx, create=True, title=add_title)
     with st:  # type: ignore[union-attr]
         existing = st.get_worker(name)
         if existing is not None and existing["state"] != "killed":
@@ -449,7 +504,8 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
 
 
 def _t_post(ctx: _Ctx, a: dict[str, Any]) -> Any:
-    _check_keys(a, {"text", "sender"}, {"text"})
+    _check_keys(a, {"text", "sender", "swarm"}, {"text"})
+    ctx = _with_swarm(ctx, a)
     text = _str_arg(a["text"], "text")
     if ctx.role == "worker":
         sender = a.get("sender")
@@ -470,7 +526,8 @@ def _t_post(ctx: _Ctx, a: dict[str, Any]) -> Any:
 
 
 def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
-    _check_keys(a, {"since", "limit", "seqs", "status"}, set())
+    _check_keys(a, {"since", "limit", "seqs", "status", "swarm"}, set())
+    ctx = _with_swarm(ctx, a)
     since = _int_arg(a["since"], "since") if a.get("since") is not None else None
     limit = _int_arg(a["limit"], "limit") if "limit" in a else 20
     seqs = None
@@ -519,7 +576,8 @@ def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
 
 
 def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
-    _check_keys(a, {"since", "mentions_only", "for_agent", "timeout_sec"}, {"since"})
+    _check_keys(a, {"since", "mentions_only", "for_agent", "timeout_sec", "swarm"}, {"since"})
+    ctx = _with_swarm(ctx, a)
     since = _int_arg(a["since"], "since")
     mentions_only = _bool_arg(a.get("mentions_only", True), "mentions_only")
     for_agent = _str_arg(a["for_agent"], "for_agent").strip() if a.get("for_agent") is not None else ctx.agent

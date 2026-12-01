@@ -210,12 +210,12 @@ function loadWidgets(){
   return PRESETS.default.map(x => ({...x}));
 }
 
-let since = 0, logOffset = 0, logOffsets = {};
+let since = 0, logOffset = 0, logOffsets = {}, lastRenderSig = "", lastSwarmOptsHtml = "";
 const S = {
   tab: "overview",
   polling: true,
   showKilled: false,
-  swarmsInfo: {swarms: [], default_swarm_id: "", git_excluded: false, swarm_root: ""},
+  swarmsInfo: {swarms: [], default_swarm_id: "", git_excluded: false, swarm_root: "", repo_name: ""},
   swarmId: "",
   snap: null,
   snapError: "",
@@ -243,7 +243,8 @@ const S = {
   deleteModal: null, // swarm object
   deleteBusy: false,
   deleteErr: "",
-  pollTicks: 0
+  pollTicks: 0,
+  pendingRender: false
 };
 
 function applyTheme(t){
@@ -358,9 +359,36 @@ async function fetchSwarms(){
 }
 
 function resetSwarmCursors(){
-  since = 0; logOffset = 0; logOffsets = {};
+  since = 0; logOffset = 0; logOffsets = {}; lastRenderSig = "";
   S.snap = null; S.snapError = ""; S.messages = []; S.workerLogs = {};
   S.selectedTurn = {}; S.boardFilter = "all";
+}
+
+function computeDataSig(){
+  const swSig = (S.swarmsInfo.swarms || []).map(s => `${s.swarm_id}:${s.status}:${s.head_seq}:${s.can_delete}:${s.total_cost_usd}`).join("|");
+  const wSig = ((S.snap && S.snap.workers) || []).map(w => `${w.name}:${w.state}:${w.turn_count}:${w.last_activity_at}:${w.last_error}`).join("|");
+  const uSig = Object.values((S.snap && S.snap.usage_totals) || {}).map(u => `${u.worker_name}:${u.turns}:${u.output_tokens}:${u.cost_usd}`).join("|");
+  const lSig = Object.entries(S.workerLogs).map(([w,ts]) => `${w}:${Object.entries(ts).map(([t,a]) => `${t}=${a.length}`).join(",")}`).join("|");
+  const aSig = JSON.stringify((S.snap && S.snap.available_turns) || {});
+  const rl = (S.snap && S.snap.meta && S.snap.meta.rate_limited_at) || "";
+  const title = (S.snap && S.snap.meta && S.snap.meta.title) || "";
+  return `${S.swarmId}#${S.snap?S.snap.head_seq:0}#${S.messages.length}#${S.snapError}#${rl}#${title}#${swSig}#${wSig}#${uSig}#${lSig}#${aSig}`;
+}
+
+function userInteractingInRoot(){
+  const root = document.getElementById("root");
+  if(!root) return false;
+  const ae = document.activeElement;
+  if(ae && root.contains(ae) && ae.matches("input,select,textarea")) return true;
+  const sel = window.getSelection ? window.getSelection() : null;
+  if(sel && !sel.isCollapsed && sel.anchorNode && root.contains(sel.anchorNode)) return true;
+  return false;
+}
+
+function updateElapsedInPlace(){
+  document.querySelectorAll("[data-elapsed-iso]").forEach(el => {
+    el.textContent = fmtElapsed(el.dataset.elapsedIso);
+  });
 }
 
 async function poll(){
@@ -374,7 +402,8 @@ async function poll(){
     try{ const err = await r.json(); S.snapError = err.detail || err.error || ("HTTP " + r.status); }
     catch(_){ S.snapError = "HTTP " + r.status; }
     S.snap = null;
-    render();
+    const sig = computeDataSig();
+    if(sig !== lastRenderSig){ lastRenderSig = sig; render(); }
     return;
   }
   S.snapError = "";
@@ -400,7 +429,19 @@ async function poll(){
     if(typeof t.next_offset === "number"){ logOffsets[w] = {turn: t.turn || 0, offset: t.next_offset}; }
   }
   ensureAgents();
-  if(!(document.activeElement && document.activeElement.matches("input[type=text]"))) render();
+  const sig = computeDataSig();
+  if(sig === lastRenderSig && !S.pendingRender){
+    updateElapsedInPlace();
+    return;
+  }
+  if(userInteractingInRoot()){
+    S.pendingRender = true;
+    updateElapsedInPlace();
+    return;
+  }
+  lastRenderSig = sig;
+  S.pendingRender = false;
+  render();
 }
 
 async function confirmDeleteSwarm(){
@@ -461,7 +502,7 @@ function renderRoster(list, selName, selectAttr, compact){
       </div>
       <span class="muted" style="font-size:11px">${rows.length} agent${rows.length===1?"":"s"}</span>
     </div>
-    <div class="tbl-wrap"><table>
+    <div class="tbl-wrap" data-scroll-id="tbl:roster:${compact?1:0}"><table>
       <thead><tr>
         <th class="sort" data-sort="name">Agent${arrow("name")}</th>
         <th class="sort" data-sort="state">State${arrow("state")}</th>
@@ -483,7 +524,7 @@ function renderRoster(list, selName, selectAttr, compact){
             <td class="r num">${Number(w.turn_count||0)}</td>
             <td class="r num muted">${fmtTok(u.input_tokens+u.output_tokens)}</td>
             <td class="r num">${fmtUsd(u.cost_usd)}</td>
-            <td class="r muted">${w.state==="working" ? `<span style="color:var(--success)">${fmtElapsed(w.turn_started_at)}</span>` : esc(w.last_activity_at||"-")}</td>
+            <td class="r muted">${w.state==="working" ? `<span style="color:var(--success)" data-elapsed-iso="${esc(w.turn_started_at||"")}">${fmtElapsed(w.turn_started_at)}</span>` : esc(w.last_activity_at||"-")}</td>
           </tr>`;
         }).join("") : `<tr><td colspan="8" class="empty">No agents match current filters.</td></tr>`}
       </tbody>
@@ -491,11 +532,24 @@ function renderRoster(list, selName, selectAttr, compact){
   </div>`;
 }
 
+function collapseThinking(events){
+  if(S.rawMode) return events;
+  const out = [];
+  for(const ev of events){
+    if(ev.kind === "thinking" && out.length && out[out.length - 1].kind === "thinking"){
+      out[out.length - 1] = ev;
+    } else {
+      out.push(ev);
+    }
+  }
+  return out;
+}
+
 function renderAgentOutput(w, maxH){
   if(!w) return `<div class="empty">Select an agent to inspect its isolated turn output.</div>`;
   const turns = getAvailTurns(w.name);
   const curTurn = getActiveTurn(w.name);
-  const allEvs = getTurnEvents(w.name, curTurn);
+  const allEvs = collapseThinking(getTurnEvents(w.name, curTurn));
   const evs = S.kindFilter === "all" ? allEvs : allEvs.filter(e => e.kind === S.kindFilter);
   return `<div class="space-y">
     <div class="row" style="justify-content:space-between">
@@ -505,12 +559,12 @@ function renderAgentOutput(w, maxH){
         <button class="btn btn-sm ${S.rawMode?"btn-primary":""}" data-toggle-raw>Raw JSON</button>
       </div>
       <div class="row">
-        ${["all","tool_use","text","result","init"].map(k =>
+        ${["all","tool_use","text","thinking","result","init"].map(k =>
           `<button class="btn btn-sm ${S.kindFilter===k?"btn-primary":""}" data-kind="${k}">${k}</button>`
         ).join("")}
       </div>
     </div>
-    <div class="stream" style="max-height:${maxH||"360px"}">
+    <div class="stream" data-scroll-id="stream:agent:${esc(w.name)}:${curTurn}" data-scroll-mode="bottom" style="max-height:${maxH||"360px"}">
       ${evs.length ? evs.map(ev => `<div class="ev">
         <div class="ev-hdr">${kindPill(ev)}<span class="mono muted" style="font-size:11px">${esc(w.name)} · turn-${curTurn}.jsonl</span></div>
         <div class="ev-body ${S.rawMode||ev.kind==="tool_use"?"mono":""}">${esc(S.rawMode && ev.raw ? ev.raw : ev.summary)}</div>
@@ -557,7 +611,7 @@ function renderBoard(filterOverride, maxH){
       </div>
       <input type="text" data-board-search value="${esc(S.boardSearch)}" placeholder="Search messages..." style="width:170px">
     </div>` : ""}
-    <div class="stream" style="max-height:${maxH||"320px"}">
+    <div class="stream" data-scroll-id="stream:board:${esc(f)}" data-scroll-mode="prepend" style="max-height:${maxH||"320px"}">
       ${msgs.length ? msgs.map(m => `<div class="ev ${m.sender==="system"?"pill-warning":""}">
         <div class="ev-hdr">
           <div class="row" style="gap:6px">
@@ -576,7 +630,7 @@ function renderBoard(filterOverride, maxH){
 function renderSwarmsTable(compact){
   const list = S.swarmsInfo.swarms || [];
   if(!list.length) return `<div class="empty">No swarms found in ${esc(S.swarmsInfo.swarm_root||".swarm/")}.</div>`;
-  return `<div class="tbl-wrap"><table>
+  return `<div class="tbl-wrap" data-scroll-id="tbl:swarms:${compact?1:0}"><table>
     <thead><tr>
       <th>Swarm</th><th>Status</th><th class="r">Workers</th>
       ${compact?"":'<th class="r">board.db</th><th class="r">Turn Logs</th>'}
@@ -693,7 +747,7 @@ function renderAgentPane(w){
         <div class="kpi"><div class="muted">In / Out Tokens</div><div class="kpi-val num">${fmtTok(u.input_tokens)} / ${fmtTok(u.output_tokens)}</div></div>
         <div class="kpi"><div class="muted">Cache Read / Write</div><div class="kpi-val num">${fmtTok(u.cache_read_tokens)} / ${fmtTok(u.cache_write_tokens)}</div></div>
       </div>
-      <div class="tbl-wrap"><table>
+      <div class="tbl-wrap" data-scroll-id="tbl:turns:${esc(w.name)}"><table>
         <thead><tr><th>Turn</th><th>Model</th><th class="r">In</th><th class="r">Out</th><th class="r">Cache R</th><th class="r">Duration</th><th class="r">Exit</th><th class="r">Cost</th></tr></thead>
         <tbody>${tRows.length ? tRows.map(tr => `<tr>
           <td class="mono">#${tr.turn_no}</td><td class="mono muted">${esc(tr.model||"-")}</td>
@@ -766,7 +820,7 @@ function renderAgentsTab(){
             ).join("")}
           </select>
         </div>
-        <div class="space-y" style="gap:4px">
+        <div class="space-y" data-scroll-id="rail:agents" style="gap:4px;max-height:540px;overflow:auto">
           ${railList.length ? railList.map(w => {
             const u = getUsage(w.name);
             const t = getActiveTurn(w.name);
@@ -821,7 +875,7 @@ function renderBoardTab(){
     </div>
     <div class="card span-1">
       <div class="card-hdr"><h3 class="card-title">@Mention Communication Edges</h3></div>
-      <div class="card-body space-y" style="gap:6px">
+      <div class="card-body space-y" data-scroll-id="list:edges" style="gap:6px;max-height:520px;overflow:auto">
         ${edgeRows.length ? edgeRows.map(([k,c]) => `<div class="ev" style="display:flex;justify-content:space-between;align-items:center">
           <span class="mono">${esc(k)}</span><span class="pill pill-primary mono">${c}</span>
         </div>`).join("") : `<div class="empty">No @mentions yet.</div>`}
@@ -840,7 +894,7 @@ function renderStorageTab(){
       </div>
       <div class="card span-2">
         <div class="card-hdr"><h3 class="card-title">Token &amp; Cache Efficiency (worker_usage_totals)</h3></div>
-        <div class="card-body"><div class="tbl-wrap"><table>
+        <div class="card-body"><div class="tbl-wrap" data-scroll-id="tbl:usage"><table>
           <thead><tr><th>Agent</th><th class="r">Turns</th><th class="r">In</th><th class="r">Out</th><th class="r">Cache R/W</th><th class="r">Duration</th><th class="r">Cost</th></tr></thead>
           <tbody>${ws.length ? ws.map(w => {
             const u = getUsage(w.name);
@@ -891,34 +945,72 @@ function renderModal(){
   document.getElementById("btn-del-confirm").onclick = confirmDeleteSwarm;
 }
 
+function captureScrolls(){
+  const saved = {winX: window.scrollX || 0, winY: window.scrollY || 0, els: {}};
+  document.querySelectorAll("[data-scroll-id]").forEach(el => {
+    const id = el.dataset.scrollId;
+    if(!id) return;
+    const atBottom = (el.scrollHeight - el.clientHeight - el.scrollTop) <= 18;
+    saved.els[id] = {top: el.scrollTop, left: el.scrollLeft, height: el.scrollHeight, atBottom, mode: el.dataset.scrollMode || "exact"};
+  });
+  return saved;
+}
+
+function restoreScrolls(saved){
+  if(!saved) return;
+  document.querySelectorAll("[data-scroll-id]").forEach(el => {
+    const st = saved.els[el.dataset.scrollId];
+    if(!st) return;
+    el.scrollLeft = st.left;
+    if(st.mode === "bottom" && st.atBottom && st.top > 0){
+      el.scrollTop = el.scrollHeight;
+    } else if(st.mode === "prepend" && st.top > 0 && el.scrollHeight > st.height){
+      el.scrollTop = st.top + (el.scrollHeight - st.height);
+    } else {
+      el.scrollTop = st.top;
+    }
+  });
+  if(saved.winX || saved.winY) window.scrollTo(saved.winX, saved.winY);
+}
+
 function render(){
-  // Header controls
+  const savedScrolls = captureScrolls();
+  // Header controls — only rebuild <select> options when list actually changes so open menus never snap shut
   const sel = document.getElementById("swarm-sel");
   const groups = {active:[], idle:[], archived:[], v1_unmigrated:[]};
   for(const sw of (S.swarmsInfo.swarms || [])){ (groups[sw.status] || groups.archived).push(sw); }
   const labels = {active:"Active", idle:"Idle", archived:"Archived", v1_unmigrated:"Unmigrated v1"};
+  const repoPrefix = S.swarmsInfo.repo_name ? S.swarmsInfo.repo_name + " / " : "";
   const htmlOpts = Object.entries(groups).filter(([,a]) => a.length).map(([k,arr]) =>
-    `<optgroup label="${labels[k]}">${arr.map(sw => `<option value="${esc(sw.swarm_id)}" ${sw.swarm_id===S.swarmId?"selected":""}>${esc(sw.swarm_id)} (${sw.worker_counts?sw.worker_counts.total:0}w)</option>`).join("")}</optgroup>`
-  ).join("");
-  sel.innerHTML = htmlOpts || `<option value="">(no swarms)</option>`;
+    `<optgroup label="${labels[k]}">${arr.map(sw => {
+      const lbl = sw.title ? `${sw.swarm_id} — ${sw.title}` : `${repoPrefix}${sw.swarm_id}`;
+      return `<option value="${esc(sw.swarm_id)}" ${sw.swarm_id===S.swarmId?"selected":""}>${esc(lbl)} (${sw.worker_counts?sw.worker_counts.total:0}w)</option>`;
+    }).join("")}</optgroup>`
+  ).join("") || `<option value="">(no swarms)</option>`;
+  if(htmlOpts !== lastSwarmOptsHtml){
+    sel.innerHTML = htmlOpts;
+    lastSwarmOptsHtml = htmlOpts;
+  }
+  if(sel.value !== S.swarmId) sel.value = S.swarmId;
 
   const meta = (S.snap && S.snap.meta) || {};
   const verEl = document.getElementById("hdr-ver");
   if(verEl){ verEl.textContent = S.swarmsInfo.version ? "v" + S.swarmsInfo.version : ""; verEl.style.display = S.swarmsInfo.version ? "" : "none"; }
-  document.getElementById("hdr-title").textContent = meta.title ? "— " + meta.title : (S.swarmId ? "— " + S.swarmId : "");
+  const fallbackName = S.swarmId ? (repoPrefix + S.swarmId) : (S.swarmsInfo.repo_name || "");
+  document.getElementById("hdr-title").textContent = meta.title ? "— " + meta.title : (fallbackName ? "— " + fallbackName : "");
   const hyg = document.getElementById("hdr-hygiene");
   hyg.textContent = S.swarmsInfo.git_excluded ? "local-only" : "untracked check";
   hyg.className = "pill " + (S.swarmsInfo.git_excluded ? "pill-success" : "pill-warning");
   document.getElementById("chk-killed").checked = S.showKilled;
   document.getElementById("btn-poll").textContent = S.polling ? "Pause" : "Resume";
   document.getElementById("live-dot").className = "dot " + (S.polling ? "dot-live" : "dot-muted");
-  document.getElementById("tab-meta").textContent = S.swarmId ? `.swarm/${S.swarmId} · head_seq=${S.snap?S.snap.head_seq:0}` : "No swarm selected";
+  document.getElementById("tab-meta").textContent = S.swarmId ? `${repoPrefix}.swarm/${S.swarmId} · head_seq=${S.snap?S.snap.head_seq:0}` : "No swarm selected";
 
   document.querySelectorAll("#main-tabs .tab").forEach(b => b.classList.toggle("active", b.dataset.tab === S.tab));
 
   const root = document.getElementById("root");
   if(!S.swarmId){
-    root.innerHTML = `<div class="card"><div class="empty">No swarms found in this repository. Run <span class="mono">swarmctl init</span> to start one.</div></div>`;
+    root.innerHTML = `<div class="card"><div class="empty">No swarms found in this repository. Run <span class="mono">swarmctl --swarm &lt;project-slug&gt; init --title "..."</span> to start one.</div></div>`;
   } else if(S.snapError && S.tab !== "storage"){
     root.innerHTML = `<div class="space-y">
       <div class="banner pill-error"><span>Cannot read swarm <span class="mono">${esc(S.swarmId)}</span>: ${esc(S.snapError)}</span>
@@ -934,6 +1026,7 @@ function render(){
     else view = renderStorageTab();
     root.innerHTML = rl + view;
   }
+  restoreScrolls(savedScrolls);
   bindEvents();
   renderModal();
 }

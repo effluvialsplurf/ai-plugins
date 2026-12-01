@@ -580,6 +580,32 @@ class TestMcpParity(_Base):
             self.assertIn("[circuit-breaker]", w_res["messages"][-1]["body"])
             m_sup.assert_called_once_with(self.sdir)
 
+    def test_mcp_named_project_swarms_list_and_worker_isolation(self) -> None:
+        # Coordinator creates and targets a project/feature-named swarm via `swarm` arg
+        r_add = payload(run_direct(self.sdir, [call(1, "swarm", {
+            "action": "add", "swarm": "props-loader", "title": "Props Loader Epic",
+            "name": "w1", "brief": "build loader",
+        })])[0])
+        self.assertEqual(r_add["name"], "w1")
+        r_st = payload(run_direct(self.sdir, [call(2, "swarm", {"action": "status", "swarm": "props-loader"})])[0])
+        self.assertEqual((r_st["swarm_id"], r_st["title"]), ("props-loader", "Props Loader Epic"))
+        run_direct(self.sdir, [call(3, "post_message", {"swarm": "props-loader", "text": "hello props"})])
+        r_rd = payload(run_direct(self.sdir, [call(4, "read_board", {"swarm": "props-loader", "limit": 5})])[0])
+        self.assertTrue(any("hello props" in m["body"] for m in r_rd["messages"]))
+        r_ls = payload(run_direct(self.sdir, [call(5, "swarm", {"action": "list"})])[0])
+        self.assertIn("props-loader", [s["swarm_id"] for s in r_ls["swarms"]])
+        # Worker locked to props-loader cannot read or post to another swarm
+        with SwarmStore(self.repo / ".swarm" / "props-loader" / "board.db") as st:
+            tok = st.get_worker("w1")["worker_token"]
+        w_env = {"SWARMCTL_ROLE": "worker", "SWARMCTL_AGENT": "w1", "SWARMCTL_WORKER_TOKEN": tok}
+        out = run_direct(self.repo / ".swarm" / "props-loader", [
+            call(6, "read_board", {"swarm": "default"}),
+            call(7, "post_message", {"swarm": "default", "text": "escape"}),
+        ], agent="w1", role="worker", env=w_env)
+        for resp in out:
+            self.assertEqual(resp["error"]["code"], -32600)
+            self.assertIn("cannot target another swarm", resp["error"]["message"])
+
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]

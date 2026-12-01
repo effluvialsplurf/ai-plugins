@@ -33,7 +33,7 @@ heavy reading, coding, or raw diff review. Dispatch every other role down this l
 
 Never ask the user to define workers or model tiers. Prefer a strong model for `planner` and `reviewer`, a mid model
 for `builder`, a fast one for `explorer`, and a different model family for the final `reviewer` when available.
-When using `swarmctl`, resolve role models and `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`) from shared config (`~/.config/ai-plugins/config.json` or `.ai-plugins.json` via `swarmctl config --resolve-seat <role> --review-for <builder>`) so unconfigured runners never stall and single-subscription setups fall back cleanly with an honest receipt.
+When using `swarmctl`, always name the swarm after the active epic or feature slug (`--swarm <slug>` on CLI or `swarm: "<slug>"` + `title: "<Project: Feature>"` on MCP, never `default`), and resolve role models and `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`) from shared config (`~/.config/ai-plugins/config.json` or `.ai-plugins.json` via `swarmctl config --resolve-seat <role> --review-for <builder>`) so unconfigured runners never stall and single-subscription setups fall back cleanly with an honest receipt.
 Model names, tool calls, and quota routing live only in `references/harness-*.md`; read yours: [Claude Code](./references/harness-claude.md), [Antigravity](./references/harness-antigravity.md), or [generic](./references/harness-generic.md) (the fallback for any other harness).
 
 ## Stage 0: Pre-Flight & Scope Triage (BEFORE `lean-runbook start`)

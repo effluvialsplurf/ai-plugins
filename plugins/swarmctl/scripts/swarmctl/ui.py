@@ -92,6 +92,11 @@ def parse_jsonl_activity(line: str) -> dict[str, Any]:
     t, sub = str(obj.get("type") or ""), str(obj.get("subtype") or "")
     if (t == "system" and sub == "init") or t == "init":
         return {"kind": "init", "summary": f"init session={obj.get('session_id', '')}"}
+    if t == "system" and sub == "thinking_tokens":
+        est = obj.get("estimated_tokens")
+        delta = obj.get("estimated_tokens_delta")
+        suffix = f" (+{delta})" if isinstance(delta, int) and delta > 0 else ""
+        return {"kind": "thinking", "summary": f"thinking (~{est} tokens{suffix})" if est is not None else "thinking"}
     if t == "tool_use":
         tool = str(obj.get("name", ""))
         return {"kind": "tool_use", "tool": tool, "summary": f"tool_use {tool}"}
@@ -391,6 +396,7 @@ def list_swarms(swarm_root: Path | str, *, default_swarm_id: str = "") -> dict[s
     repo_root = root.parent if root.name == ".swarm" else root
     return {
         "version": __version__,
+        "repo_name": repo_root.name,
         "swarm_root": str(root),
         "default_swarm_id": default_swarm_id,
         "git_excluded": _is_git_excluded(repo_root),

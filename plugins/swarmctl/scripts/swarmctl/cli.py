@@ -11,7 +11,7 @@ from .config import (
     ROLES, _deep_merge, _read_layer, default_config, load_config, preflight_runner,
     resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
-from .store import SwarmStore, _public_worker, validate_ident
+from .store import SwarmStore, _public_worker, default_swarm_title, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
 from .ui import list_swarms, open_readonly_db, serve_ui
 from .watch import run_watch
@@ -170,6 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
              ("--allow-subagents", {"action": "store_true", "default": False, "dest": "allow_subagents"}),
              ("--unsafe", {"action": "store_true", "default": False}), ("--no-wake", {"action": "store_true", "default": False}))
     _add_sub(sub, "status")
+    _add_sub(sub, "list")
     _add_sub(sub, "models", ("--all", {"action": "store_true", "default": False, "dest": "all_models"}))
     _add_sub(sub, "model", ("name", {}), ("model", {}))
     _add_sub(sub, "kill", ("name", {}), ("--force", {"action": "store_true", "default": False}), ("--timeout", {"type": float, "default": 10.0}))
@@ -356,7 +357,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     swarm_id = args.swarm if args.swarm is not None else (os.environ.get("SWARMCTL_SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
-    if worker_mode and cmd in ("init", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume", "ui", "watch"):
+    if worker_mode and cmd in ("init", "list", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume", "ui", "watch"):
         raise PermissionError(f"Worker role cannot execute `swarmctl {cmd}`")
 
     if cmd == "config":
@@ -401,6 +402,18 @@ def _dispatch(args: argparse.Namespace) -> int:
             raise
         return int(serve_stdio(swarm_dir, agent_name=agent, role=role) or 0)
 
+    if cmd == "list":
+        data = list_swarms(repo_root.resolve() / ".swarm", default_swarm_id=swarm_id)
+        _emit(data, as_json, lambda d: print(
+            f"Swarms in {d['swarm_root']} (repo={d['repo_name']}):\n" + (
+                "\n".join(
+                    f"  {s['swarm_id']} [{s['status']}] workers={s['worker_counts']['working']}/{s['worker_counts']['total']} "
+                    f"cost=${s['total_cost_usd']:.4f}" + (f" — {_sanitize_human(s['title'])}" if s.get("title") else "")
+                    for s in d["swarms"]
+                ) if d["swarms"] else "  (none)"
+            ), flush=True))
+        return 0
+
     if cmd == "init":
         if args.max_concurrent < 1 or args.max_turns < 1:
             raise ValueError("max_concurrent and max_turns must be >= 1")
@@ -410,11 +423,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         cfg = load_config(repo_root)
         wt_root = str(args.worktree_root if args.worktree_root is not None else (cfg.get("swarmctl", {}).get("worktree_root") or ""))
         WorkspaceManager().ensure_repo_hygiene(repo_root, worktree_root=wt_root or None)
+        init_title = args.title if args.title else default_swarm_title(repo_root, swarm_id)
         with SwarmStore(swarm_dir / "board.db") as store:
-            meta = store.init_swarm(swarm_id, str(repo_root), title=args.title, default_runner=args.runner,
+            meta = store.init_swarm(swarm_id, str(repo_root), title=init_title, default_runner=args.runner,
                                     default_model=args.model, max_concurrent=args.max_concurrent,
                                     max_turns=args.max_turns, worktree_root=wt_root)
-        _emit(meta, as_json, lambda m: print(f"Initialized swarm {m['swarm_id']!r} at {swarm_dir}", flush=True))
+        _emit(meta, as_json, lambda m: print(f"Initialized swarm {m['swarm_id']!r} ({_sanitize_human(m['title'])}) at {swarm_dir}", flush=True))
         return 0
 
     if cmd == "watch":

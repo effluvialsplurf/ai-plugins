@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import hmac, json, math, re, secrets, sqlite3, threading
+import hmac, json, math, re, secrets, sqlite3, subprocess, threading
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -87,6 +87,33 @@ def validate_ident(value: str, kind: str) -> str:
         if kind == "worker" and WORKER_NAME_RE.fullmatch(value) and value not in RESERVED_WORKER_NAMES:
             return value
     raise ValueError(f"Invalid {kind} identifier: {value!r}")
+
+
+_BRANCH_PREFIX_RE = re.compile(r"\A(?:feat|feature|fix|bugfix|slice|epic|swarm|chore|docs)/", re.IGNORECASE)
+
+
+def slugify_swarm_id(raw: str) -> str:
+    s = _BRANCH_PREFIX_RE.sub("", str(raw or "").strip().lower())
+    s = re.sub(r"[^a-z0-9_-]+", "-", s).strip("-_")
+    s = re.sub(r"-{2,}", "-", s)[:32].rstrip("-_")
+    if not s or not s[0].isalnum():
+        return "default"
+    return s
+
+
+def default_swarm_title(repo_root: Path | str, swarm_id: str) -> str:
+    root = Path(repo_root).resolve()
+    project = root.name or "project"
+    if swarm_id and swarm_id != "default":
+        return f"{project}: {swarm_id}"
+    try:
+        res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=2.0)
+        branch = res.stdout.strip() if res.returncode == 0 else ""
+        if branch and branch not in ("HEAD", "main", "master"):
+            return f"{project} ({branch})"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return project
 
 
 def parse_mentions(body: str) -> list[str]:
