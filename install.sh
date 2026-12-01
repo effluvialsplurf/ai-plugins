@@ -13,6 +13,8 @@ TARGET="all"
 TARGET_EXPLICIT=0
 ACTION="install"
 ONLY_FILTER=""
+CONFIGURE=0
+NON_INTERACTIVE=0
 
 usage() {
   cat <<USAGE
@@ -38,12 +40,17 @@ Target Options (pick at most one):
 Mode & Action Options:
   --link                Symlink plugins/skills for live iteration (default)
   --copy                Copy plugins/skills instead of symlinking
-  --status              Show current install / link status
+  --configure           Initialize or update ~/.config/ai-plugins/config.json (optional
+                        runners like Codex default to disabled and must be enabled here)
+  --non-interactive     Run --configure without interactive prompts (keeps existing or Claude-only defaults)
+  --status              Show current install / link / shared config status
   --uninstall           Remove symlinks pointing to this repo (or print Claude uninstall commands)
   -h, --help            Show this help
 
 Examples:
   ./install.sh                                      # Antigravity + Claude Code
+  ./install.sh --configure                          # Interactive runner & review policy setup
+  ./install.sh --configure --non-interactive        # Non-interactive default config setup
   ./install.sh --claude --only <plugin>             # Single Claude Code plugin
   ./install.sh --only <plugin>                      # Works with default --all too
   ./install.sh --antigravity --copy                 # Standalone Antigravity copy
@@ -130,15 +137,26 @@ while [[ $# -gt 0 ]]; do
       BIN_DEST="${val}"
       BIN_EXPLICIT=1
       ;;
-    --link)        MODE="link" ;;
-    --copy)        MODE="copy" ;;
-    --status)      ACTION="status" ;;
-    --uninstall)   ACTION="uninstall" ;;
-    -h|--help)     usage; exit 0 ;;
-    *)             echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    --link)            MODE="link" ;;
+    --copy)            MODE="copy" ;;
+    --configure)       CONFIGURE=1 ;;
+    --non-interactive) NON_INTERACTIVE=1 ;;
+    --status)          ACTION="status" ;;
+    --uninstall)       ACTION="uninstall" ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
   shift
 done
+
+if [[ "${CONFIGURE}" -eq 1 && "${ACTION}" != "install" ]]; then
+  echo "Option --configure cannot be combined with --${ACTION}." >&2
+  exit 1
+fi
+if [[ "${NON_INTERACTIVE}" -eq 1 && "${CONFIGURE}" -eq 0 ]]; then
+  echo "Error: --non-interactive requires --configure." >&2
+  exit 1
+fi
 
 # Registry: plugins come from .claude-plugin/marketplace.json (name|relative source).
 REGISTRY=()
@@ -382,6 +400,73 @@ status_bin() {
       echo "  [missing]  ${name}"
     fi
   done
+}
+
+resolve_config_bin() {
+  local entry name group rel candidate
+  for entry in "${BIN_CATALOG[@]}"; do
+    IFS='|' read -r name group rel <<< "${entry}"
+    candidate="${REPO_DIR}/${rel}"
+    if [[ -f "$(dirname "$(dirname "${candidate}")")/${name}/config.py" ]]; then
+      echo "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+status_config() {
+  local cfg_file="${HOME}/.config/ai-plugins/config.json"
+  echo "Shared config (${cfg_file}):"
+  if [[ ! -e "${cfg_file}" ]]; then
+    echo "  [default]    not configured (defaults to Claude-only)"
+    return 0
+  fi
+  local cfg_bin pkg_dir=""
+  if cfg_bin="$(resolve_config_bin)"; then
+    pkg_dir="$(dirname "$(dirname "${cfg_bin}")")/$(basename "${cfg_bin}")"
+  fi
+  python3 -I - "${cfg_file}" "${pkg_dir}" <<'PY'
+import importlib.util, json, re, sys
+from pathlib import Path
+p, pkg = Path(sys.argv[1]), sys.argv[2]
+scrub = lambda s: re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(s)))
+try:
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("config must be a JSON object")
+    if pkg and (Path(pkg) / "config.py").is_file():
+        spec = importlib.util.spec_from_file_location("_cfg", Path(pkg) / "config.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_cfg"] = mod
+        spec.loader.exec_module(mod)
+        d = mod.validate_config(mod._deep_merge(mod.default_config(), raw))
+    else:
+        if raw.get("version") != 1 or isinstance(raw.get("version"), bool):
+            raise ValueError("unsupported or non-v1 config")
+        d = raw
+    runners = d.get("runners") or {}
+    enabled = [k for k, v in runners.items() if isinstance(v, dict) and v.get("enabled") is True]
+    dr = scrub(d.get("default_runner", "claude"))
+    rp = scrub(d.get("review_policy", "cross-vendor-if-available"))
+    er = scrub(",".join(enabled) or "none")
+    print(f"  [configured] default_runner={dr} review_policy={rp} enabled_runners={er}")
+except Exception as exc:
+    print(f"  [invalid]    {p} ({scrub(exc)})")
+PY
+}
+
+run_configure() {
+  local cfg_bin=""
+  cfg_bin="$(resolve_config_bin)" || true
+  if [[ -z "${cfg_bin}" || ! -x "${cfg_bin}" ]]; then
+    echo "Config: cannot locate config CLI shim in repository" >&2
+    return 1
+  fi
+  local args=("config")
+  [[ "${NON_INTERACTIVE}" -eq 1 ]] && args+=("--non-interactive")
+  "${cfg_bin}" "${args[@]}" || return 1
+  echo "Note: optional secondary runners (e.g. Codex) default to disabled; re-run './install.sh --configure' interactively anytime to enable them."
 }
 
 TOTAL_INSTALLED=0
@@ -630,11 +715,17 @@ case "${ACTION}" in
       if [[ "${TARGET}" == "skills" ]]; then status_skills; fi
     fi
     if [[ "${WANT_BIN}" -eq 1 ]]; then status_bin; fi
+    if [[ "${BIN_ONLY}" -eq 0 ]]; then status_config; fi
     ;;
   install)
     rc=0
+    if [[ "${CONFIGURE}" -eq 1 && "${TARGET_EXPLICIT}" -eq 0 && "${BIN_EXPLICIT}" -eq 0 && -z "${ONLY_FILTER}" ]]; then
+      run_configure || rc=1
+      exit "${rc}"
+    fi
     if [[ "${BIN_ONLY}" -eq 1 ]]; then
       install_bin || rc=1
+      if [[ "${rc}" -eq 0 && "${CONFIGURE}" -eq 1 ]]; then run_configure || rc=1; fi
       exit "${rc}"
     fi
     if [[ "${TARGET}" == "all" || "${TARGET}" == "antigravity" ]]; then install_antigravity || rc=1; fi
@@ -646,6 +737,7 @@ case "${ACTION}" in
     fi
     # No bin writes when the explicit target failed (e.g. matched nothing).
     if [[ "${rc}" -eq 0 ]]; then install_bin || rc=1; fi
+    if [[ "${rc}" -eq 0 && "${CONFIGURE}" -eq 1 ]]; then run_configure || rc=1; fi
     exit "${rc}"
     ;;
   uninstall)
