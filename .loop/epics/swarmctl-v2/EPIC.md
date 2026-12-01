@@ -4,8 +4,8 @@ Read this file first after compaction or when dispatching/merging any slice. Kee
 
 - **Epic Slug:** `swarmctl-v2`
 - **Design Suite:** `docs/designs/swarmctl-v2/{design.md,tech-plan.md,spec.md}` (Status: Approved)
-- **Integration Branch:** `epic/swarmctl-v2` (branched from `main`)
-- **Quiet Gate:** `tools/gate.sh` (fast: `tools/gate.sh --fast`, baseline 146 fast / 178 full tests)
+- **Integration Branch:** `epic/swarmctl-v2` (branched from `main`) — **ALL 10/10 SLICES MERGED**
+- **Quiet Gate:** `tools/gate.sh` (`MIN_TESTS=230`; fast: `tools/gate.sh --fast`)
 - **Project Rigor Rules:** Python 3.9+ stdlib only (no external deps/API keys); preserve SQLite WAL + zero-token idle parking (`0` PIDs when `waiting`); `tools/check_agnostic.py` & `agents/*.md` (`model: inherit`) stay green; injectable clock/ticks (`<=2s` CI bounds); every slice ≤3 commits / ≤600 LOC.
 
 ## 1. Epic Goal & Locked Design Rulings
@@ -21,20 +21,19 @@ Harden `plugins/swarmctl` (eliminating all 11 usage-log failure modes `RISK-1`..
 | E6 | Agnostic core markdown & `agents/*.md` (`model: inherit`); route role models through config + `references/{harness,version}-*.md`. | Preserves `tools/check_agnostic.py` and `test_agnostic_skills.py` (`ADR-6`, `INV-10`). |
 
 ## 2. Shared Contracts Registry (Merged into `epic/swarmctl-v2`)
-Canonical files, types, signals, and entrypoints that downstream slices MUST rely on (no guessing).
-
 - `plugins/swarmctl/scripts/swarmctl/config.py::{load_config, save_user_config, preflight_runner, resolve_review_seat, run_interactive_setup, ConfigError, PreflightError, default_config, validate_config, KNOWN_RUNNERS, ROLES}` *(merged `SLICE-1`)*
 - `plugins/swarmctl/scripts/swarmctl/store.py::SwarmStore` (`user_version=2`, `supervisor_version`, `turn_usage` upsert + `worker_usage_totals` view, 48-char IDs, `_public_worker`, `get_worker_internal`, `inspect_worker`, `update_worker_session`, `record_turn_usage`, `set_rate_limit`/`clear_rate_limit`) *(merged `SLICE-2`)*
 - `plugins/swarmctl/scripts/swarmctl/worktree.py::WorkspaceManager::{ensure_repo_hygiene, create, create_v2, remove}` *(merged `SLICE-3`)*
 - `plugins/swarmctl/scripts/swarmctl/adapters.py::{StreamEvent, StreamParser, write_empty_mcp_config, TurnRequest, ClaudeAdapter, format_prompt_delta}` *(merged `SLICE-4`)*
-- `plugins/swarmctl/scripts/swarmctl/ui.py::{LOOPBACK_HOSTS, SchemaVersionError, open_readonly_db, read_worker_log_slice, build_snapshot, create_ui_server, serve_ui}` (D4 fixed) & `watch.py::run_watch` *(merged `SLICE-5`, `SLICE-8`)*
+- `plugins/swarmctl/scripts/swarmctl/ui.py::{LOOPBACK_HOSTS, SchemaVersionError, open_readonly_db, read_worker_log_slice, build_snapshot, create_ui_server, serve_ui}` & `watch.py::run_watch` *(merged `SLICE-5`, `SLICE-8`)*
 - `plugins/swarmctl/scripts/swarmctl/supervisor.py::{SUPERVISOR_VERSION=2, ensure_supervisor, run_supervisor_loop}` *(merged `SLICE-6`)*
-- `plugins/swarmctl/scripts/swarmctl/{cli.py,mcp_server.py}`: `config`, `inspect`, `resume`, `ui`, `watch`, `init --worktree-root`, `add` v2 flags + pre-worktree preflight + `create_v2`, `kill` `branch_owned` + detached guard, per-host `wait`/`swarm_wait` (MCP `clientInfo.name` host capture + `_has_pending_work`-gated supervisor probe), zero `900.0` *(merged `SLICE-7`, `SLICE-8`)*
-- Cross-plugin docs & guards: `swarmctl/SKILL.md`, `lean-runbook/{SKILL.md,references/harness-{claude,generic}.md}`, `lean-design/SKILL.md`, `deep-review/SKILL.md`, `build-loop/{SKILL.md,scripts/codex-review.sh}` (strict `INV-1` deep-merged config guard), `tools/test_agnostic_skills.py` *(merged `SLICE-9`)*
+- `plugins/swarmctl/scripts/swarmctl/{cli.py,mcp_server.py}`: `config`, `inspect`, `resume`, `ui`, `watch`, `init --worktree-root`, `add` v2 flags + pre-worktree preflight + `create_v2`, `kill` `branch_owned` + detached guard, per-host `wait`/`swarm_wait` (MCP `clientInfo.name` + `_has_pending_work`-gated supervisor probe), zero `900.0` *(merged `SLICE-7`, `SLICE-8`)*
+- Cross-plugin docs & guards: `swarmctl/SKILL.md`, `lean-runbook/{SKILL.md,references/harness-{claude,generic}.md}`, `lean-design/SKILL.md`, `deep-review/SKILL.md`, `build-loop/{SKILL.md,scripts/codex-review.sh}`, `tools/test_agnostic_skills.py` *(merged `SLICE-9`)*
+- Installer & gate: `install.sh` (`--configure`, `--non-interactive`, dynamic `BIN_CATALOG` lookup, `status_config` via `validate_config` + ANSI scrub), `tools/test_install.py`, `tools/gate.sh` (`MIN_TESTS=230`), `tools/test_gate.py` *(merged `SLICE-10`)*
 
 ## 3. Slice Board (≤3 commits / ≤600 LOC per slice)
 
-| # | Slice Slug | Worker | Status | Est. Size | Depends On | Builder / Reviewer | Branch |
+| # | Slice Slug | Worker | Status | Final Size | Depends On | Builder / Reviewer | Branch |
 |---|---|---|---|---|---|---|---|
 | 1 | `config-and-preflight` | `slice-config` | **Merged** | 3c / 537 LOC | none | `claude-sonnet-5-5-medium` / `gemini-4-neon-high` | `slice/config-and-preflight` |
 | 2 | `store-schema-v2` | `slice-store` | **Merged** | 3c / 453 LOC | none | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/store-schema-v2` |
@@ -45,13 +44,12 @@ Canonical files, types, signals, and entrypoints that downstream slices MUST rel
 | 7 | `cli-config-add-flags` | `slice-cli-flags` | **Merged** | 3c / 443 LOC | #1..#6 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/cli-config-add-flags` |
 | 8 | `wait-ui-watch-wiring` | `slice-cli-wait` | **Merged** | 3c / 496 LOC | #7 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/wait-ui-watch-wiring` |
 | 9 | `plugin-docs-routing` | `slice-plugin-docs` | **Merged** | 3c / 266 LOC | #1, #7 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/plugin-docs-routing` |
-| 10 | `install-configure` | `slice-install` | Queued | 2c / ~320 LOC | #7..#9 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/install-configure` |
+| 10 | `install-configure` | `slice-install` | **Merged** | 3c / 197 LOC | #7..#9 | `gemini-4-argon-medium` / `claude-sub/claude-opus-5-5` | `slice/install-configure` |
 
 ## 4. Unforeseen Work / Discovery Inbox
 | ID | From Slice | Discovery / Unexpected Coupling | Disposition |
 |---|---|---|---|
-| D1–D4 | `#1`–`#5` | All 4 discoveries (`PreflightError`, `mode=ro` v1 guard, `branch_owned`/`worktree_root`, UI `log_offset=0`). | **All Resolved** |
-| D5 | `#9` | Existing `build-loop` Codex users now require enabling `codex` via `swarmctl config` (`INV-1`); note in `install.sh --configure` output/help. | Fold into `#10` |
+| D1–D5 | `#1`–`#9` | All 5 discoveries (`PreflightError`, `mode=ro` v1 guard, `branch_owned`/`worktree_root`, UI `log_offset=0`, `install.sh` Codex opt-in note). | **All Resolved** |
 
 ## 5. Merge & Verification Log
 - `2026-11-30` initialized `epic/swarmctl-v2` from `main` (seeded from `docs/designs/swarmctl-v2/spec.md`)
@@ -64,3 +62,4 @@ Canonical files, types, signals, and entrypoints that downstream slices MUST rel
 - `2026-11-30` `#7` `cli-config-add-flags` (`3555c01`) | Builder: `gemini-4-argon-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: `PASS (227 fast)`
 - `2026-11-30` `#8` `wait-ui-watch-wiring` (`cda6d8b`) | Builder: `gemini-4-argon-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: `PASS (229 fast)`
 - `2026-11-30` `#9` `plugin-docs-routing` (`49f14a4`) | Builder: `gemini-4-argon-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: `PASS (232 fast)`
+- `2026-11-30` `#10` `install-configure` (`d1296c1`) | Builder: `gemini-4-argon-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: `PASS (232 fast / 269 full)`
