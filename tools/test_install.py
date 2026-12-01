@@ -399,5 +399,64 @@ class TestRepairAndGuards(Sandbox):
         self.assertIn("statusLine", r.stderr)
 
 
+class TestInstallConfigure(Sandbox):
+    """SLICE-10: --configure, --non-interactive, and shared config status (BR-1, BR-7, CUJ-7, EDGE-8, D5)."""
+
+    def test_configure_non_interactive_standalone_writes_v1_schema_without_installing_targets(self):
+        r = self.install("--configure", "--non-interactive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg_file = self.home / ".config/ai-plugins/config.json"
+        self.assertTrue(cfg_file.is_file())
+        data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(set(data.keys()), {"version", "default_runner", "review_policy", "runners", "roles", "swarmctl"})
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["default_runner"], "claude")
+        self.assertEqual(data["review_policy"], "cross-vendor-if-available")
+        self.assertTrue(data["runners"]["claude"]["enabled"])
+        self.assertNotIn("codex", data["runners"])
+        self.assertIn("Codex", r.stdout)
+        self.assertEqual(self.names(self.home / ".gemini/config/plugins"), [])
+        self.assertEqual(self.names(self.home / ".local/bin"), [])
+
+    def test_configure_non_interactive_is_non_destructive_on_rerun(self):
+        self.assertEqual(self.install("--configure", "--non-interactive").returncode, 0)
+        cfg_file = self.home / ".config/ai-plugins/config.json"
+        data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        data["review_policy"] = "same-family-ok"
+        data["runners"]["codex"] = {"enabled": True}
+        cfg_file.write_text(json.dumps(data), encoding="utf-8")
+        r = self.install("--configure", "--non-interactive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        after = json.loads(cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(after["review_policy"], "same-family-ok")
+        self.assertTrue(after["runners"]["codex"]["enabled"])
+
+    def test_configure_non_interactive_fails_closed_on_corrupt_config(self):
+        cfg_file = self.home / ".config/ai-plugins/config.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text("{corrupt-json", encoding="utf-8")
+        r = self.install("--configure", "--non-interactive")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(cfg_file.read_text(encoding="utf-8"), "{corrupt-json")
+
+    def test_configure_combined_with_target_and_status_output(self):
+        st0 = self.install("--status")
+        self.assertEqual(st0.returncode, 0, st0.stderr)
+        self.assertIn("not configured (defaults to Claude-only)", st0.stdout)
+        r = self.install("--antigravity", "--configure", "--non-interactive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.names(self.home / ".gemini/config/plugins"), ["lean-runbook"])
+        self.assertTrue((self.home / ".config/ai-plugins/config.json").is_file())
+        st1 = self.install("--status")
+        self.assertEqual(st1.returncode, 0, st1.stderr)
+        self.assertIn("[configured] default_runner=claude review_policy=cross-vendor-if-available enabled_runners=claude", st1.stdout)
+        (self.home / ".config/ai-plugins/config.json").write_text("{bad", encoding="utf-8")
+        st2 = self.install("--status")
+        self.assertEqual(st2.returncode, 0, st2.stderr)
+        self.assertIn("[invalid]", st2.stdout)
+        self.assertNotEqual(self.install("--configure", "--status").returncode, 0)
+        self.assertNotEqual(self.install("--configure", "--uninstall").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
