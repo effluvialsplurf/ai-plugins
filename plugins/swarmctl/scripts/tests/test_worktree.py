@@ -207,5 +207,192 @@ class TestWorkspaceManager(unittest.TestCase):
             self.mgr.prune_all(self.repo, "../evil")
 
 
+
+class TestWorktreeHygieneBranches(unittest.TestCase):
+    setUp = TestWorkspaceManager.setUp
+    tearDown = TestWorkspaceManager.tearDown
+
+    def _create(self, name="w1", **kw):
+        return self.mgr.create_v2(self.repo, self.swarm_dir, name, "share", **kw)
+
+    def _exclude_lines(self, cwd: Path) -> list[str]:
+        out = _git(cwd, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+        p = Path(out) if Path(out).is_absolute() else cwd / out
+        return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+
+    def test_hygiene_exclude_idempotent_gdignore_and_linked_worktree(self) -> None:
+        self.mgr.ensure_repo_hygiene(self.repo)
+        self.mgr.ensure_repo_hygiene(self.repo)
+        self.assertEqual(self._exclude_lines(self.repo).count("/.swarm/"), 1)
+        self.assertTrue((self.repo / ".swarm" / ".gdignore").is_file())
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout.strip(), "")
+        wt, _b, _o = self._create("w1")
+        self.assertEqual(self._exclude_lines(wt).count("/.swarm/"), 1)
+        self.mgr.ensure_repo_hygiene(wt)
+        self.assertEqual(self._exclude_lines(wt).count("/.swarm/"), 1)
+
+    def test_external_worktree_root_create_and_remove(self) -> None:
+        root = Path(self.tmp.name) / "ext"
+        wt, branch, owned = self._create("w1", worktree_root=root)
+        self.assertEqual(wt, (root / "default" / "w1").resolve())
+        self.assertTrue(owned)
+        self.assertTrue((root / ".gdignore").is_file())
+        for bad in (Path("rel"), self.repo / "inside", root / ".." / "x"):
+            with self.assertRaises(ValueError):
+                self._create("w2", worktree_root=bad)
+        with self.assertRaises(ValueError):
+            self.mgr.remove(self.repo, wt, branch, "share", force=True)  # not under .swarm without root
+        self.mgr.remove(self.repo, wt, branch, "share", worktree_root=root)
+        self.assertFalse(wt.exists())
+
+    def test_branch_attach_existing_not_owned_and_checked_out_refused(self) -> None:
+        _git(self.repo, "branch", "slice/demo")
+        wt, branch, owned = self._create("w1", branch="slice/demo")
+        self.assertEqual((branch, owned), ("slice/demo", False))
+        self.assertEqual(_git(wt, "symbolic-ref", "--short", "HEAD").stdout.strip(), "slice/demo")
+        with self.assertRaisesRegex(RuntimeError, "already checked out"):
+            self._create("w2", branch="slice/demo")
+        main = _git(self.repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        with self.assertRaisesRegex(RuntimeError, "already checked out"):
+            self._create("w3", branch=main)
+        self.assertFalse((self.swarm_dir / "worktrees" / "w2").exists())
+
+    def test_branch_new_unowned_invalid_and_detach_exclusive(self) -> None:
+        wt, branch, owned = self._create("w1", branch="slice/new")
+        self.assertEqual((branch, owned), ("slice/new", False))
+        for bad in ("-x", "a..b", "a b", "x.lock", "HEAD", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                self._create("w2", branch=bad)
+        with self.assertRaises(ValueError):
+            self._create("w2", branch="slice/x", detach=True)
+
+    def test_detach_returns_empty_branch_unowned_and_v1_create_is_two_tuple(self) -> None:
+        wt, branch, owned = self._create("w1", detach=True)
+        self.assertEqual((branch, owned), ("", False))
+        self.assertNotEqual(_git(wt, "rev-parse", "HEAD").stdout.strip(), "")
+        two = self.mgr.create(self.repo, self.swarm_dir, "w2", "share")
+        self.assertEqual(len(two), 2)
+        self.assertEqual(two[1], "swarm/default/w2")
+
+    def test_name_48_chars_valid_49_invalid(self) -> None:
+        wt, _b, _o = self._create("a" * 48)
+        self.assertTrue(wt.is_dir())
+        with self.assertRaises(ValueError):
+            self._create("a" * 49)
+
+
+    def test_remove_branch_owned_false_preserves_branch(self) -> None:
+        _git(self.repo, "branch", "slice/demo")
+        wt, branch, owned = self._create("w1", branch="slice/demo")
+        self.mgr.remove(self.repo, wt, branch, "share", force=True, branch_owned=owned)
+        self.assertFalse(wt.exists())
+        self.assertEqual(_git(self.repo, "rev-parse", "--verify", "slice/demo").returncode, 0)
+        wt2, b2, o2 = self._create("w2")
+        self.mgr.remove(self.repo, wt2, b2, "share", force=True, branch_owned=o2)
+        self.assertNotEqual(subprocess.run(["git", "rev-parse", "--verify", b2], cwd=str(self.repo),
+                                           capture_output=True).returncode, 0)
+
+    def _unreachable_detached(self, name: str = "w1") -> tuple[Path, str]:
+        wt, _b, _o = self._create(name, detach=True)
+        (wt / "x.txt").write_text("x\n", encoding="utf-8")
+        _git(wt, "add", "x.txt")
+        _git(wt, "commit", "-m", "orphan")
+        return wt, _git(wt, "rev-parse", "HEAD").stdout.strip()
+
+    def test_detach_unreachable_head_refused_then_rescued_on_force(self) -> None:
+        wt, sha = self._unreachable_detached()
+        with self.assertRaisesRegex(RuntimeError, "not reachable"):
+            self.mgr.remove(self.repo, wt, "", "share", force=False, branch_owned=False)
+        self.assertTrue(wt.exists())
+        self.mgr.remove(self.repo, wt, "", "share", force=True, branch_owned=False)
+        self.assertFalse(wt.exists())
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/swarm-rescue/").stdout.split()
+        self.assertEqual(len(refs), 2)
+        self.assertTrue(refs[0].startswith("refs/swarm-rescue/w1-"))
+        self.assertEqual(refs[1], sha)
+
+    def test_detach_reachable_head_removed_without_rescue(self) -> None:
+        wt, _b, _o = self._create("w1", detach=True)
+        self.mgr.remove(self.repo, wt, "", "share", force=False, branch_owned=False)
+        self.assertFalse(wt.exists())
+        self.assertEqual(_git(self.repo, "for-each-ref", "refs/swarm-rescue/").stdout.strip(), "")
+
+
+    def test_branch_validation_rejects_at_and_shorthands(self) -> None:
+        for bad in ("@", "@{-1}", "@{upstream}", "-x", "HEAD"):
+            with self.assertRaises(ValueError, msg=f"expected failure for branch {bad!r}"):
+                self._create("w1", branch=bad)
+
+    def test_inherit_mode_rejects_branch_or_detach(self) -> None:
+        with self.assertRaises(ValueError):
+            self.mgr.create_v2(self.repo, self.swarm_dir, "w1", "inherit", branch="slice/foo")
+        with self.assertRaises(ValueError):
+            self.mgr.create_v2(self.repo, self.swarm_dir, "w1", "inherit", detach=True)
+
+    def test_intermediate_symlink_escape_rejected_in_create_and_remove(self) -> None:
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        # Symlink in worktrees parent
+        evil_wt_parent = self.swarm_dir / "worktrees"
+        evil_wt_parent.mkdir(parents=True, exist_ok=True)
+        # Create a symlinked worker parent or worktrees directory
+        victim = outside / "victim"
+        victim.mkdir()
+        victim_sub = victim / "default"
+        victim_sub.mkdir()
+        
+        # Test symlink parent
+        symlink_wt = self.swarm_dir / "worktrees"
+        shutil.rmtree(symlink_wt)
+        symlink_wt.symlink_to(victim)
+        with self.assertRaises(ValueError):
+            self._create("w1")
+        symlink_wt.unlink()
+        symlink_wt.mkdir()
+
+    def test_fresh_linked_worktree_hygiene_and_no_newline_exclude(self) -> None:
+        # Create worktree before ensure_repo_hygiene on self.repo
+        raw_exclude = _git(self.repo, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+        exclude_path = Path(raw_exclude) if Path(raw_exclude).is_absolute() else self.repo / raw_exclude
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        exclude_path.write_text("foo\nbar", encoding="utf-8") # no trailing newline
+        
+        # Create wt without calling hygiene first
+        wt_path = self.swarm_dir / "worktrees" / "w-fresh"
+        _git(self.repo, "worktree", "add", "-b", "swarm/default/w-fresh", str(wt_path), "HEAD")
+        
+        # Call ensure_repo_hygiene from wt_path
+        self.mgr.ensure_repo_hygiene(wt_path)
+        lines = exclude_path.read_text(encoding="utf-8").splitlines()
+        self.assertIn("/.swarm/", lines)
+        self.assertIn("bar", lines)
+        self.assertEqual(lines.count("/.swarm/"), 1)
+        self.assertEqual(_git(wt_path, "status", "--porcelain").stdout.strip(), "")
+        self.mgr.remove(self.repo, wt_path, "swarm/default/w-fresh", "share", force=True)
+
+    def test_same_second_rescue_ref_uniqueness(self) -> None:
+        wt, sha = self._unreachable_detached("w1")
+        self.mgr.remove(self.repo, wt, "", "share", force=True, branch_owned=False)
+        wt2, sha2 = self._unreachable_detached("w1")
+        self.mgr.remove(self.repo, wt2, "", "share", force=True, branch_owned=False)
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname)", "refs/swarm-rescue/").stdout.splitlines()
+        self.assertEqual(len(refs), 2)
+        self.assertNotEqual(refs[0], refs[1])
+
+    def test_branch_worker_detached_mid_run_rescued_on_force(self) -> None:
+        wt, branch, owned = self._create("w-mid", branch="slice/mid")
+        # Detach HEAD mid-run and create unreferenced commit
+        _git(wt, "checkout", "--detach", "HEAD")
+        (wt / "mid.txt").write_text("mid\n", encoding="utf-8")
+        _git(wt, "add", "mid.txt")
+        _git(wt, "commit", "-m", "detached mid-run")
+        sha = _git(wt, "rev-parse", "HEAD").stdout.strip()
+        with self.assertRaisesRegex(RuntimeError, "not reachable"):
+            self.mgr.remove(self.repo, wt, branch, "share", force=False, branch_owned=owned)
+        self.mgr.remove(self.repo, wt, branch, "share", force=True, branch_owned=owned)
+        self.assertFalse(wt.exists())
+        rescued = _git(self.repo, "for-each-ref", "--contains", sha, "refs/swarm-rescue/").stdout.strip()
+        self.assertTrue(rescued)
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,7 +58,16 @@ class TestCli(unittest.TestCase):
         _git(self.repo, "commit", "-m", "initial commit")
         self.swarm_dir = self.repo / ".swarm" / "default"
         self.db_path = self.swarm_dir / "board.db"
+        self.home = (Path(self.tmp.name) / "home").resolve()
+        self.home.mkdir()
+        self.fakebin = (Path(self.tmp.name) / "fakebin").resolve()
+        self.fakebin.mkdir()
+        stub_claude = self.fakebin / "claude"
+        stub_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub_claude.chmod(0o755)
         self._saved_env = dict(os.environ)
+        os.environ["HOME"] = str(self.home)
+        os.environ["PATH"] = f"{self.fakebin}{os.pathsep}{os.environ.get('PATH', '')}"
         for k in ("SWARMCTL_SWARM", "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT"):
             os.environ.pop(k, None)
 
@@ -663,22 +672,24 @@ class TestCli(unittest.TestCase):
             w1_token = w1_row["worker_token"]
 
         # Idle timeout exits 0 with timed_out: true
-        code, out, err = self._run_cli(
-            [
-                "--repo",
-                str(self.repo),
-                "wait",
-                "--for",
-                "coordinator",
-                "--since",
-                "1",
-                "--timeout",
-                "0.15",
-                "--poll-sec",
-                "0.05",
-                "--json",
-            ]
-        )
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_probe:
+            code, out, err = self._run_cli(
+                [
+                    "--repo",
+                    str(self.repo),
+                    "wait",
+                    "--for",
+                    "coordinator",
+                    "--since",
+                    "1",
+                    "--timeout",
+                    "0.15",
+                    "--poll-sec",
+                    "0.05",
+                    "--json",
+                ]
+            )
+            mock_probe.assert_called_with(self.swarm_dir)
         self.assertEqual(code, 0, err)
         res_to = json.loads(out)
         self.assertEqual(res_to, {"messages": [], "timed_out": True, "head_seq": 1})
@@ -935,6 +946,374 @@ class TestCli(unittest.TestCase):
         st = json.loads(r_status.stdout)
         self.assertEqual(st["head_seq"], 2)
         self.assertEqual([w["name"] for w in st["workers"]], ["wsym"])
+
+    def test_config_interactive_noninteractive_set_show_and_resolve_seat(self) -> None:
+        # 1. --non-interactive writes default user config (0600) without initialized swarm
+        code, out, err = self._run_cli(["config", "--non-interactive", "--json"], cwd=Path(self.tmp.name))
+        self.assertEqual(code, 0, err)
+        cfg = json.loads(out)
+        self.assertEqual(cfg["default_runner"], "claude")
+        self.assertEqual(cfg["review_policy"], "cross-vendor-if-available")
+        cfg_file = self.home / ".config" / "ai-plugins" / "config.json"
+        self.assertTrue(cfg_file.is_file())
+        self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
+
+        # 2. Interactive setup via stdin updates runners & review_policy
+        with patch.object(sys, "stdin", io.StringIO("y\nn\nn\nn\nsame-family-ok\n")):
+            code, out, err = self._run_cli(["config", "--json"], cwd=Path(self.tmp.name))
+        self.assertEqual(code, 0, err)
+        cfg2 = json.loads(out)
+        self.assertTrue(cfg2["runners"]["codex"]["enabled"])
+        self.assertEqual(cfg2["review_policy"], "same-family-ok")
+
+        # 3. --set updates dotted keys & --show outputs merged 4-layer config
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "config",
+            "--set", "review_policy=cross-vendor-if-available",
+            "--set", "runners.codex.enabled=false",
+            "--show", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        shown = json.loads(out)
+        self.assertEqual(shown["review_policy"], "cross-vendor-if-available")
+        self.assertFalse(shown["runners"]["codex"]["enabled"])
+
+        # Invalid --set syntax, empty segment, non-finite float, or invalid config value exits 1 (M5)
+        for bad_set in ("missing_equals", "roles..builder.model=sonnet", "roles.builder.timeout_sec=NaN",
+                        "roles.builder.timeout_sec=Infinity", "roles.builder.timeout_sec=1e999", "review_policy=invalid_policy"):
+            code, _, _ = self._run_cli(["config", "--set", bad_set])
+            self.assertEqual(code, 1, f"Expected exit 1 for --set {bad_set}")
+        self.assertEqual(self._run_cli(["config", "--review-for", "claude"])[0], 1)
+
+        # 4. --resolve-seat falls back to same-family when codex is disabled, and fails under strict-cross-vendor (EDGE-1)
+        code, out, err = self._run_cli(
+            ["--repo", str(self.repo), "config", "--resolve-seat", "reviewer", "--review-for", "claude", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        seat = json.loads(out)
+        self.assertEqual((seat["runner"], seat["model"], seat["same_family_fallback"]), ("claude", "sonnet", True))
+
+        self._run_cli(["config", "--set", "review_policy=strict-cross-vendor"])
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "config", "--resolve-seat", "reviewer", "--review-for", "claude"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("swarmctl config", err)
+
+        # 5. M2: --non-interactive fails closed on malformed existing user config instead of wiping it
+        cfg_file.write_text("{corrupt json", encoding="utf-8")
+        code, _, err = self._run_cli(["config", "--non-interactive"])
+        self.assertEqual(code, 1)
+        self.assertEqual(cfg_file.read_text(encoding="utf-8"), "{corrupt json")
+
+    def test_inspect_resume_init_worktree_hygiene_and_no_900(self) -> None:
+        # EDGE-9: zero hardcoded 900.0 in cli.py
+        cli_src = (Path(__file__).resolve().parents[1] / "swarmctl" / "cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("900.0", cli_src)
+
+        ext_root = (Path(self.tmp.name) / "ext_wt").resolve()
+        code, out, err = self._run_cli(
+            ["--repo", str(self.repo), "init", "--worktree-root", str(ext_root), "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        meta = json.loads(out)
+        self.assertEqual(meta["worktree_root"], str(ext_root))
+        self.assertTrue((self.repo / ".swarm" / ".gdignore").is_file())
+        self.assertTrue((ext_root / ".gdignore").is_file())
+        excl = _git(self.repo, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+        excl_path = Path(excl) if Path(excl).is_absolute() else (self.repo / excl)
+        self.assertIn("/.swarm/", excl_path.read_text(encoding="utf-8").splitlines())
+
+        # Add w1 + forked w2 (with transcript_seed), record turn usage, then inspect
+        self._run_cli(["--repo", str(self.repo), "add", "w1", "--brief", "seed brief", "--no-wake"])
+        self._run_cli(["--repo", str(self.repo), "add", "w2", "--brief", "child", "--fork", "w1", "--no-wake"])
+        with SwarmStore(self.db_path) as store:
+            store.record_turn_usage("w2", 1, model="sonnet", input_tokens=120, output_tokens=30, cost_usd=0.015, duration_ms=500)
+            w2_tok = str(store.get_worker("w2")["worker_token"])
+
+        code, out, err = self._run_cli(["--repo", str(self.repo), "inspect", "w2", "--json"])
+        self.assertEqual(code, 0, err)
+        insp = json.loads(out)
+        self.assertEqual(insp["name"], "w2")
+        self.assertIn("seed brief", insp["transcript_seed"])
+        self.assertNotIn("worker_token", insp)
+        self.assertNotIn(w2_tok, out)
+        self.assertEqual(insp["usage_totals"]["input_tokens"], 120)
+        self.assertEqual(len(insp["turn_usage"]), 1)
+
+        code_h, out_h, err_h = self._run_cli(["--repo", str(self.repo), "inspect", "w2"])
+        self.assertEqual(code_h, 0, err_h)
+        self.assertIn("Worker: w2", out_h)
+        self.assertNotIn(w2_tok, out_h)
+
+        # Unknown worker inspect exits 1
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "inspect", "ghost"])[0], 1)
+
+        # Rate limit pause -> resume clears rate_limited_* and wakes supervisor
+        with SwarmStore(self.db_path) as store:
+            store.set_rate_limit("429 limit", "2026-12-01T00:00:00Z", worker_name="w1")
+            self.assertEqual(store.claim_runnable_workers(), [])
+
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_wake:
+            code, out, err = self._run_cli(["--repo", str(self.repo), "resume", "--json"])
+            self.assertEqual(code, 0, err)
+            resumed = json.loads(out)
+            self.assertEqual(resumed["rate_limited_at"], "")
+            self.assertEqual(resumed["rate_limit_reason"], "")
+            mock_wake.assert_called_once_with(self.swarm_dir)
+
+        # Worker mode blocks config, inspect, and resume
+        w_env = {"SWARMCTL_ROLE": "worker", "SWARMCTL_AGENT": "w2", "SWARMCTL_WORKER_TOKEN": w2_tok}
+        for sub_argv in (["config", "--show"], ["inspect", "w1"], ["resume"]):
+            c_w, _, err_w = self._run_cli(["--repo", str(self.repo), *sub_argv], env=w_env)
+            self.assertEqual(c_w, 1)
+            self.assertIn("Worker role cannot execute", err_w)
+
+    def test_add_role_preflight_timeouts_allow_write_subagents_and_review_for(self) -> None:
+        self._run_cli(["--repo", str(self.repo), "init"])
+
+        # EDGE-1: unconfigured codex fails <2s pre-worktree with swarmctl config hint
+        t0 = time.monotonic()
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wcodex", "--brief", "b", "--runner", "codex", "--workspace", "share", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIn("swarmctl config", err)
+        self.assertFalse((self.swarm_dir / "worktrees" / "wcodex").exists())
+        with SwarmStore(self.db_path) as st:
+            self.assertIsNone(st.get_worker("wcodex"))
+
+        # EDGE-2: invalid --allow-write ../escape.md rejected pre-worktree even in share mode
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wesc", "--brief", "b", "--allow-write", "../escape.md", "--workspace", "share", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse((self.swarm_dir / "worktrees" / "wesc").exists())
+
+        # Invalid --timeout / --stall-timeout rejected
+        for bad_flags in (["--timeout", "0"], ["--timeout", "-5"], ["--stall-timeout", "0"]):
+            code, _, _ = self._run_cli(["--repo", str(self.repo), "add", "wbad", "--brief", "b", *bad_flags, "--no-wake"])
+            self.assertEqual(code, 1)
+
+        # --role builder resolves runner=claude, model=sonnet, timeout_sec=2400.0; repeatable --allow-write & --allow-subagents persist
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wbld", "--brief", "build it", "--role", "builder",
+            "--allow-write", "docs/specs/a.md", "--allow-write", ".loop/a/plan.md",
+            "--allow-subagents", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        wbld = json.loads(out)
+        self.assertEqual((wbld["runner"], wbld["model"], wbld["timeout_sec"], wbld["stall_timeout_sec"]),
+                         ("claude", "sonnet", 2400.0, 180.0))
+        self.assertEqual(json.loads(wbld["allow_write_json"]), ["docs/specs/a.md", ".loop/a/plan.md"])
+        self.assertEqual(wbld["allow_subagents"], 1)
+
+        # Explicit --timeout > role timeout > default 1800.0
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wovr", "--brief", "b", "--role", "builder",
+            "--timeout", "3600", "--stall-timeout", "90", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        wovr = json.loads(out)
+        self.assertEqual((wovr["timeout_sec"], wovr["stall_timeout_sec"]), (3600.0, 90.0))
+
+        # M3 & M4: --review-for conflicts with --runner; --review-for without --role inherits roles.reviewer.timeout_sec
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wconflict", "--brief", "b", "--review-for", "claude", "--runner", "claude", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("mutually exclusive", err)
+
+        self._run_cli(["config", "--set", "roles.reviewer.timeout_sec=1500"])
+        code, out, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wrev", "--brief", "review", "--review-for", "claude", "--no-wake", "--json"]
+        )
+        self.assertEqual(code, 0, err)
+        wrev = json.loads(out)
+        self.assertEqual((wrev["runner"], wrev["model"], wrev["timeout_sec"]), ("claude", "sonnet", 1500.0))
+
+        self._run_cli(["config", "--set", "review_policy=strict-cross-vendor"])
+        code, _, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "wrev2", "--brief", "review", "--review-for", "claude", "--no-wake"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("swarmctl config", err)
+
+    def test_add_and_kill_branch_owned_detach_rescue_and_external_worktree_root(self) -> None:
+        ext_root = (Path(self.tmp.name) / "wt_ext").resolve()
+        self._run_cli(["--repo", str(self.repo), "init", "--worktree-root", str(ext_root)])
+
+        # 1. 48-char worker name + --branch slice/demo creates branch_owned=0 worktree under external worktree_root (CUJ-4)
+        w48 = "w" + "a" * 47
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", w48, "--brief", "user branch work",
+            "--workspace", "share", "--branch", "slice/demo", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        w_data = json.loads(out)
+        self.assertEqual(w_data["branch_name"], "slice/demo")
+        self.assertEqual(w_data["branch_owned"], 0)
+        self.assertEqual(Path(w_data["workspace_path"]), ext_root / "default" / w48)
+
+        # Split-brain checkout of slice/demo refused (EDGE-5)
+        code, _, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wsplit", "--brief", "dup branch",
+            "--workspace", "share", "--branch", "slice/demo", "--no-wake",
+        ])
+        self.assertEqual(code, 1)
+        self.assertIn("already checked out", err)
+
+        # Rollback on DB failure with --branch slice/keep removes worktree and preserves user branch slice/keep (L7)
+        _git(self.repo, "branch", "slice/keep")
+        code, _, _ = self._run_cli([
+            "--repo", str(self.repo), "add", "wroll", "--brief", "rollback test",
+            "--workspace", "share", "--branch", "slice/keep", "--fork", "nonexistent", "--no-wake",
+        ])
+        self.assertEqual(code, 1)
+        self.assertFalse((ext_root / "default" / "wroll").exists())
+        self.assertEqual(_git(self.repo, "show-ref", "--verify", "refs/heads/slice/keep").returncode, 0)
+
+        # Non-force kill of clean worker on --branch slice/demo removes worktree and NEVER deletes slice/demo (EDGE-5)
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", w48, "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse((ext_root / "default" / w48).exists())
+        self.assertEqual(_git(self.repo, "show-ref", "--verify", "refs/heads/slice/demo").returncode, 0)
+
+        # H1: swarm initialized without worktree_root ignores post-init swarmctl.worktree_root config changes in add & kill
+        self._run_cli(["--repo", str(self.repo), "--swarm", "noext", "init"])
+        self._run_cli(["config", "--set", f"swarmctl.worktree_root={ext_root}"])
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "--swarm", "noext", "add", "wnoext", "--brief", "b",
+            "--workspace", "share", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(Path(json.loads(out)["workspace_path"]), self.repo / ".swarm" / "noext" / "worktrees" / "wnoext")
+        code, _, err = self._run_cli(["--repo", str(self.repo), "--swarm", "noext", "kill", "wnoext", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.repo / ".swarm" / "noext" / "worktrees" / "wnoext").exists())
+
+        # 2. --detach worktree with unreferenced commit: non-force kill refuses in waiting state; --force rescues ref (EDGE-5)
+        code, out, err = self._run_cli([
+            "--repo", str(self.repo), "add", "wdet", "--brief", "detached work",
+            "--workspace", "share", "--detach", "--no-wake", "--json",
+        ])
+        self.assertEqual(code, 0, err)
+        wt_det = Path(json.loads(out)["workspace_path"])
+        (wt_det / "detached.txt").write_text("rescue me\n", encoding="utf-8")
+        _git(wt_det, "add", "detached.txt")
+        _git(wt_det, "commit", "-m", "detached commit")
+        det_sha = _git(wt_det, "rev-parse", "HEAD").stdout.strip()
+
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "wdet"])
+        self.assertEqual(code, 1)
+        self.assertIn("refs/swarm-rescue/", err)
+        self.assertTrue(wt_det.exists())
+        with SwarmStore(self.db_path) as st:
+            self.assertEqual(st.get_worker("wdet")["state"], "waiting")
+
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "wdet", "--force", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertFalse(wt_det.exists())
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/swarm-rescue/").stdout
+        self.assertIn(det_sha, refs)
+
+    def test_ui_watch_per_host_wait_timeout_and_supervisor_probe(self) -> None:
+        from swarmctl.cli import _resolve_wait_timeout
+        from swarmctl.ui import _SPA_HTML
+        import sqlite3
+
+        # 1. Discovery D4: SPA never overwrites global fallback logOffset with per-worker t.next_offset
+        self.assertNotIn("logOffset = t.next_offset", _SPA_HTML)
+        self.assertIn("logOffsets[w] =", _SPA_HTML)
+
+        # 2. Uninitialized DB & unmigrated v1 DB fail closed on ui and watch without mutating user_version (INV-8)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "ui"])[0], 1)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "watch", "--once"])[0], 1)
+
+        v1_dir = self.repo / ".swarm" / "v1"
+        v1_dir.mkdir(parents=True)
+        v1_db = v1_dir / "board.db"
+        conn = sqlite3.connect(str(v1_db))
+        conn.execute("CREATE TABLE meta (id INTEGER PRIMARY KEY, swarm_id TEXT, title TEXT, repo_root TEXT)")
+        conn.execute("INSERT INTO meta VALUES (1, 'v1', 'Legacy', ?)", (str(self.repo),))
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+        conn.close()
+        for sub_argv in (["ui"], ["watch", "--once"]):
+            code, _, err = self._run_cli(["--repo", str(self.repo), "--swarm", "v1", *sub_argv])
+            self.assertEqual(code, 1)
+            self.assertIn("user_version=1 < 2", err)
+        conn = sqlite3.connect(str(v1_db))
+        self.assertEqual(int(conn.execute("PRAGMA user_version").fetchone()[0]), 1)
+        conn.close()
+
+        # 3. Initialized swarm: watch --once (--json & human) and ui dispatch; worker role blocked
+        self._run_cli(["--repo", str(self.repo), "init", "--title", "Watch Swarm"])
+        self._run_cli(["--repo", str(self.repo), "add", "w1", "--brief", "do watch", "--no-wake"])
+        with SwarmStore(self.db_path) as st:
+            st.record_turn_usage("w1", 1, model="sonnet", input_tokens=50, output_tokens=10, cost_usd=0.005, duration_ms=100)
+            w1_tok = str(st.get_worker("w1")["worker_token"])
+
+        code, out, err = self._run_cli(["--repo", str(self.repo), "watch", "--once", "--json"])
+        self.assertEqual(code, 0, err)
+        snap = json.loads(out)
+        self.assertEqual(snap["meta"]["title"], "Watch Swarm")
+        self.assertEqual(snap["usage_totals"]["w1"]["input_tokens"], 50)
+
+        code, out_h, err = self._run_cli(["--repo", str(self.repo), "watch", "--once", "--worker", "w1"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Watch Swarm", out_h)
+        self.assertIn("w1:", out_h)
+
+        with patch("swarmctl.cli.serve_ui", return_value="http://127.0.0.1:4321/?token=t") as mock_ui:
+            code, _, err = self._run_cli(["--repo", str(self.repo), "ui", "--host", "127.0.0.1", "--port", "4321", "--open"])
+            self.assertEqual(code, 0, err)
+            mock_ui.assert_called_once_with(self.swarm_dir, host="127.0.0.1", port=4321, open_browser=True)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "ui", "--host", "0.0.0.0"])[0], 1)
+
+        w_env = {"SWARMCTL_ROLE": "worker", "SWARMCTL_AGENT": "w1", "SWARMCTL_WORKER_TOKEN": w1_tok}
+        for sub_argv in (["ui"], ["watch", "--once"]):
+            c_w, _, err_w = self._run_cli(["--repo", str(self.repo), *sub_argv], env=w_env)
+            self.assertEqual(c_w, 1)
+            self.assertIn("Worker role cannot execute", err_w)
+
+        # 4. Per-host wait_timeout_sec default resolution & dead-supervisor probe (RISK-8, EDGE-3)
+        self.assertEqual(_resolve_wait_timeout(self.repo), 300.0)
+        with patch.dict(os.environ, {"SWARMCTL_HOST": "codex"}):
+            self.assertEqual(_resolve_wait_timeout(self.repo), 45.0)
+        self._run_cli(["config", "--set", "default_runner=codex"])
+        self.assertEqual(_resolve_wait_timeout(self.repo), 45.0)
+        self._run_cli(["config", "--set", "default_runner=claude", "--set", "roles.orchestrator.runner=codex"])
+        self.assertEqual(_resolve_wait_timeout(self.repo), 45.0)
+
+        def _fake_restart(sdir: Path) -> None:
+            with SwarmStore(sdir / "board.db") as s_probe:
+                s_probe.post_message("system", "[circuit-breaker] worker w1 halted: orphan PID 999 died @coordinator")
+
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_skip:
+            # timeout=0 and worker_mode never probe ensure_supervisor (M5)
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1", "--timeout", "0", "--json"])
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "w1", "--since", "1", "--timeout", "0.1", "--poll-sec", "0.02", "--json"], env=w_env)
+            mock_skip.assert_not_called()
+
+        with patch("swarmctl.cli._wake_supervisor_best_effort", side_effect=_fake_restart) as mock_probe:
+            code, out, err = self._run_cli([
+                "--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1",
+                "--timeout", "1.0", "--poll-sec", "0.02", "--json",
+            ])
+            self.assertEqual(code, 0, err)
+            mock_probe.assert_called_once_with(self.swarm_dir)
+            woke = json.loads(out)
+            self.assertFalse(woke["timed_out"])
+            self.assertIn("[circuit-breaker]", woke["messages"][-1]["body"])
+
+        # Idle swarm (0 pending work) never probes ensure_supervisor during wait (M1)
+        with SwarmStore(self.db_path) as st:
+            st.mark_killed("w1")
+        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_idle:
+            self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "2", "--timeout", "0.1", "--poll-sec", "0.02", "--json"])
+            mock_idle.assert_not_called()
 
 
 if __name__ == "__main__":

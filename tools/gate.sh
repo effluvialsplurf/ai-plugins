@@ -2,7 +2,7 @@
 # Quiet verification gate: one "gate: PASS (N tests)" line, or the failing tail and exit 1.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MIN_TESTS=86
+MIN_TESTS=230
 (( $# <= 1 )) || { echo "usage: tools/gate.sh [--fast]" >&2; exit 2; }
 case "${1:-}" in ""|--fast) ;; *) echo "usage: tools/gate.sh [--fast]" >&2; exit 2 ;; esac
 cd "$ROOT"

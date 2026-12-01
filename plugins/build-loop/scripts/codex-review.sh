@@ -21,6 +21,51 @@ for a in "$@"; do if [ "$a" = --dry-run ]; then DRY=1; else ARGS+=("$a"); fi; do
 [ "${#ARGS[@]}" -eq 5 ] || { echo "usage: $0 <worktree> <base> <context-file> <rubric-file> <out.md> [--dry-run]" >&2; exit 64; }
 WT="${ARGS[0]}"; BASE="${ARGS[1]}"; CTX="${ARGS[2]}"; RUBRIC="${ARGS[3]}"; OUT="${ARGS[4]}"
 MODEL="${CODEX_MODEL:-gpt-6-astra}"; EFFORT="${CODEX_EFFORT:-high}"; AUTH="${CODEX_AUTH_FILE:-$HOME/.codex/auth.json}"
+command -v python3 >/dev/null || { echo "python3 not found on PATH" >&2; exit 127; }
+python3 - "${AI_PLUGINS_CONFIG:-$HOME/.config/ai-plugins/config.json}" "$PWD/.ai-plugins.json" "$WT/.ai-plugins.json" <<'PY' || exit $?
+import json, pathlib, sys
+
+def merge(base, over):
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            merge(base[k], v)
+        else:
+            base[k] = v
+
+cfg = {"runners": {"claude": {"enabled": True}, "codex": {"enabled": False}}}
+seen = set()
+for raw in sys.argv[1:]:
+    p = pathlib.Path(raw)
+    key = str(p.resolve()) if p.exists() else str(p)
+    if key in seen or not p.is_file():
+        continue
+    seen.add(key)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.stderr.write(f"{p}: invalid config JSON ({exc}); run 'swarmctl config'\n")
+        sys.exit(2)
+    if not isinstance(data, dict):
+        sys.stderr.write(f"{p}: config must be a JSON object; run 'swarmctl config'\n")
+        sys.exit(2)
+    runners = data.get("runners")
+    if runners is not None:
+        if not isinstance(runners, dict):
+            sys.stderr.write(f"{p}: runners must be an object; run 'swarmctl config'\n")
+            sys.exit(2)
+        for rname, rspec in runners.items():
+            if not isinstance(rspec, dict):
+                sys.stderr.write(f"{p}: runners.{rname} must be an object; run 'swarmctl config'\n")
+                sys.exit(2)
+            if "enabled" in rspec and not isinstance(rspec["enabled"], bool):
+                sys.stderr.write(f"{p}: runners.{rname}.enabled must be true or false; run 'swarmctl config'\n")
+                sys.exit(2)
+    merge(cfg, data)
+
+if (cfg.get("runners", {}).get("codex") or {}).get("enabled") is not True:
+    sys.stderr.write("codex runner is not enabled in config; run 'swarmctl config' to enable and configure codex\n")
+    sys.exit(2)
+PY
 command -v codex >/dev/null || { echo "codex CLI not found on PATH (install Codex CLI and log in)" >&2; exit 127; }
 command -v git >/dev/null || { echo "git not found on PATH" >&2; exit 127; }
 [ -f "$CTX" ] && [ -f "$RUBRIC" ] || { echo "missing context file or rubric file" >&2; exit 2; }

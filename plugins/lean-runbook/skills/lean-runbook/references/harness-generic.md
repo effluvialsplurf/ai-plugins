@@ -2,14 +2,16 @@
 
 Use when no dedicated adapter exists. The CLIs and templates are plain Python 3.9+ and Markdown.
 
-| Role | Seat | Model |
+| Role | Seat | Model (via `~/.config/ai-plugins/config.json` or harness) |
 |---|---|---|
-| `orchestrator` | main session | whatever you chat with; keep thin |
-| `explorer` | read-only subagent or fresh session | cheapest capable |
-| `planner` | fresh session | strongest available |
-| `builder` | fresh session on the feature branch | mid-tier |
-| `reviewer` | fresh session | strongest, a different family from the `builder` when you have one |
+| `orchestrator` | main session | whatever you chat with; keep thin (owns `done`/`finish`) |
+| `explorer` | read-only subagent, `swarmctl add --role explorer`, or fresh session | cheapest capable (`roles.explorer`) |
+| `planner` | fresh read-only session or `swarmctl add --role planner --allow-write .loop/<slug>/plan.md` | mid-to-strong (`roles.planner`) |
+| `builder` | fresh session or `swarmctl add --role builder --workspace share --branch <branch>` | mid-tier (`roles.builder`) |
+| `reviewer` | fresh session or `swarmctl add --role reviewer --review-for <builder>` | resolved via `swarmctl config --resolve-seat reviewer --review-for <builder>` (`review_policy`) |
 
-- **Ladder:** use `swarmctl` (tier 2) when `command -v swarmctl` succeeds; otherwise native subagents (tier 3) or one fresh session per role (tier 4), handing off only through `docs/specs/`, `.loop/`, and git.
+- **Ladder & Shared Config (`swarmctl config`):** use `swarmctl` (tier 2) when `command -v swarmctl` succeeds; otherwise native subagents (tier 3) or one fresh session per role (tier 4), handing off through `docs/specs/`, `.loop/`, and git. Configure enabled runners, per-role models, and `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`) once in `~/.config/ai-plugins/config.json` (or `<repo>/.ai-plugins.json`) via `swarmctl config` so unconfigured CLIs never hang and single-subscription setups cleanly fall back to a fresh same-family reviewer with an honest receipt in `branch-review.md`.
+- **Coordinator Owns Stage Transitions (`T4`):** headless background workers commit or write report artifacts and notify `@coordinator`; only the `orchestrator` runs `lean-runbook done`, `lean-runbook finish`, or `lean-design done`.
+- **Structured Handoffs & Consolidation:** pass exact file/symbol/test pointers in worker briefs to avoid re-exploration, and optionally combine Stage 2 `goldfish-critic` + Stage 3 `planner` into one fresh turn on small/medium low-risk slices (`<=2` commits, `<=300` LOC).
 - **Gate:** without hooks, call `lean-runbook pre-commit` from a git `pre-commit` hook so the Spec Gate still blocks code commits.
-- **Shims:** run `install.sh --bin-dir <dir>` once to put `lean-runbook` and `lean-design` on `PATH`.
+- **Shims:** run `install.sh --bin-dir <dir>` (and `--configure` to initialize `~/.config/ai-plugins/config.json`) once to put `lean-runbook`, `lean-design`, and `swarmctl` on `PATH`.

@@ -33,6 +33,7 @@ heavy reading, coding, or raw diff review. Dispatch every other role down this l
 
 Never ask the user to define workers or model tiers. Prefer a strong model for `planner` and `reviewer`, a mid model
 for `builder`, a fast one for `explorer`, and a different model family for the final `reviewer` when available.
+When using `swarmctl`, resolve role models and `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`) from shared config (`~/.config/ai-plugins/config.json` or `.ai-plugins.json` via `swarmctl config --resolve-seat <role> --review-for <builder>`) so unconfigured runners never stall and single-subscription setups fall back cleanly with an honest receipt.
 Model names, tool calls, and quota routing live only in `references/harness-*.md`; read yours: [Claude Code](./references/harness-claude.md), [Antigravity](./references/harness-antigravity.md), or [generic](./references/harness-generic.md) (the fallback for any other harness).
 
 ## Stage 0: Pre-Flight & Scope Triage (BEFORE `lean-runbook start`)
@@ -79,6 +80,8 @@ Whenever the user asks to build a feature, feature set, or epic, **do not cram e
 
 ## Organizing Agents
 - **Keep the orchestrator thin:** never read large diffs or write slice code in the main chat.
+- **Coordinator owns stage transitions (`T4`):** headless background workers commit or write report files and notify `@coordinator`; only the `orchestrator` runs `lean-runbook done` or `lean-runbook finish`.
+- **Structured handoff briefs & small-slice consolidation:** include exact file paths, symbol signatures, and quiet test commands in every worker brief to cut re-exploration tokens; on small/medium low-risk slices (`<=2` commits, `<=300` LOC), you may consolidate `goldfish-critic` and `planner` into a single fresh pass before the coordinator records `done goldfish` and `done plan`.
 - **Retire workers** once their output is consumed; move seats to whichever tier or model pool has capacity.
 - **Per-harness details** (tool calls, model pools, workflows, quota rules): `references/harness-*.md`.
 

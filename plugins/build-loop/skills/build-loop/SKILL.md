@@ -23,9 +23,12 @@ before the first build; it applies to any work with subagents, not only this loo
 
 ## Setup: once per project
 
-1. **Pick the version for the tools this person has.** Run `command -v codex; command -v kiro-cli`, propose a version
-   from the table, and confirm it with the user before going on (having a CLI installed is not the same as having a
-   plan that covers loop work).
+1. **Pick the version for the tools this person has configured.** Never assume a second vendor or Codex subscription
+   exists just because a binary is on `PATH`. Check shared config (`~/.config/ai-plugins/config.json` or
+   `<repo>/.ai-plugins.json`, managed via `swarmctl config`) and honor `review_policy`
+   (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`), or run `command -v codex; command -v kiro-cli`,
+   propose a version from the table, and confirm it with the user before going on (having a CLI installed is not the
+   same as having an active subscription enabled in `swarmctl config`).
 
    | Has | Version | Read |
    |---|---|---|

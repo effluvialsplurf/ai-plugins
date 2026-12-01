@@ -1,18 +1,24 @@
 """UNIX CLI subcommands, worker-role auth guardrails, and output formatting (`ADR-5`, `BR-5`, `BR-7`, `INV-7`, `INV-8`)."""
 from __future__ import annotations
 
-import argparse, fcntl, json, math, os, re, signal, sqlite3, subprocess, sys, time
+import argparse, fcntl, io, json, math, os, re, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, get_adapter
+from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
+from .config import (
+    ROLES, _deep_merge, _read_layer, default_config, load_config, preflight_runner,
+    resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
+)
 from .store import SwarmStore, _public_worker, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
+from .ui import open_readonly_db, serve_ui
+from .watch import run_watch
 from .worktree import WorkspaceManager
 
 CLAUDE_MODELS: tuple[str, ...] = ("sonnet", "opus", "haiku")
 CLAUDE_MODELS_ALL: tuple[str, ...] = ("sonnet", "opus", "haiku", "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5")
-_BATCH_LIMIT, _KILL_POLL_SEC, _KILL_GRACE_SEC = 200, 0.05, 3.0
+_BATCH_LIMIT, _KILL_POLL_SEC, _KILL_GRACE_SEC, _WAIT_PROBE_SEC = 200, 0.05, 3.0, 1.0
 _WORKER_ENV_KEYS = ("SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT")
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
@@ -91,6 +97,22 @@ def _wake_supervisor_best_effort(swarm_dir: Path) -> None:
         print(f"warning: failed to wake supervisor: {exc}", file=sys.stderr)
 
 
+def _resolve_wait_timeout(repo_root: Path, default_runner: str = "") -> float:
+    cfg = load_config(repo_root)
+    waits = (cfg.get("swarmctl") or {}).get("wait_timeout_sec") or {}
+    orch_runner = str(((cfg.get("roles") or {}).get("orchestrator") or {}).get("runner") or "")
+    cfg_runner = str(cfg.get("default_runner") or "")
+    host = (
+        os.environ.get("SWARMCTL_HOST")
+        or (cfg_runner if cfg_runner and cfg_runner != "claude" else "")
+        or (orch_runner if orch_runner and orch_runner != "claude" else "")
+        or (default_runner if default_runner and default_runner != "claude" else "")
+        or cfg_runner
+        or "default"
+    )
+    return float(waits.get(host, waits.get("default", 300.0)))
+
+
 def _drain_since(store: SwarmStore, since: int, limit: int = _BATCH_LIMIT) -> tuple[list[dict[str, Any]], int]:
     cursor, msgs, head = int(since), [], int(since)
     while True:
@@ -128,9 +150,22 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(fl, **kw)  # type: ignore[arg-type]
     sub = p.add_subparsers(dest="subcommand", required=True)
     _add_sub(sub, "init", ("--title", {"default": ""}), ("--runner", {"default": "claude"}), ("--model", {"default": ""}),
-             ("--max-concurrent", {"type": int, "default": 4}), ("--max-turns", {"type": int, "default": 25}))
+             ("--max-concurrent", {"type": int, "default": 4}), ("--max-turns", {"type": int, "default": 25}),
+             ("--worktree-root", {"default": None, "dest": "worktree_root"}))
+    _add_sub(sub, "config", ("--show", {"action": "store_true", "default": False}),
+             ("--non-interactive", {"action": "store_true", "default": False, "dest": "non_interactive"}),
+             ("--set", {"action": "append", "default": None, "dest": "set_kv"}),
+             ("--resolve-seat", {"choices": list(ROLES), "default": None, "dest": "resolve_seat"}),
+             ("--review-for", {"default": None, "dest": "review_for"}))
+    _add_sub(sub, "inspect", ("name", {}))
+    _add_sub(sub, "resume", ("--no-wake", {"action": "store_true", "default": False}))
     _add_sub(sub, "add", ("name", {}), ("--brief", {"required": True}), ("--workspace", {"choices": ["inherit", "share"], "default": "inherit"}),
              ("--model", {"default": None}), ("--runner", {"default": None}), ("--fork", {"default": None}),
+             ("--role", {"choices": list(ROLES), "default": None}), ("--review-for", {"default": None, "dest": "review_for"}),
+             ("--branch", {"default": None}), ("--detach", {"action": "store_true", "default": False}),
+             ("--timeout", {"type": float, "default": None}), ("--stall-timeout", {"type": float, "default": None, "dest": "stall_timeout"}),
+             ("--allow-write", {"action": "append", "default": None, "dest": "allow_write"}),
+             ("--allow-subagents", {"action": "store_true", "default": False, "dest": "allow_subagents"}),
              ("--unsafe", {"action": "store_true", "default": False}), ("--no-wake", {"action": "store_true", "default": False}))
     _add_sub(sub, "status")
     _add_sub(sub, "models", ("--all", {"action": "store_true", "default": False, "dest": "all_models"}))
@@ -142,14 +177,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sub(sub, "read", ("--since", {"type": int, "default": None}), ("--limit", {"type": int, "default": 20}),
              ("--seqs", {"default": None}), ("--status", {"action": "store_true", "default": False}))
     p_wait = _add_sub(sub, "wait", ("--for", {"required": True, "dest": "for_name"}), ("--since", {"type": int, "required": True}),
-                      ("--timeout", {"type": float, "default": 45.0}), ("--poll-sec", {"type": float, "default": 0.2}))
+                      ("--timeout", {"type": float, "default": None}), ("--poll-sec", {"type": float, "default": 0.2}))
     m_grp = p_wait.add_mutually_exclusive_group()
     m_grp.add_argument("--mentions-only", action="store_true", dest="mentions_only", default=True)
     m_grp.add_argument("--no-mentions-only", action="store_false", dest="mentions_only")
     _add_sub(sub, "tail", ("--since", {"type": int, "default": None}), ("--follow", {"action": "store_true", "default": False}),
              ("--poll-sec", {"type": float, "default": 0.2}))
+    _add_sub(sub, "ui", ("--host", {"default": "127.0.0.1"}), ("--port", {"type": int, "default": 0}),
+             ("--open", {"action": "store_true", "default": False, "dest": "open_browser"}))
+    _add_sub(sub, "watch", ("--worker", {"default": None}), ("--interval", {"type": float, "default": 1.0}),
+             ("--once", {"action": "store_true", "default": False}))
     _add_sub(sub, "supervise", ("--daemon", {"action": "store_true", "default": False}), ("--idle-timeout", {"type": float, "default": 60.0}),
-             ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": 900.0}),
+             ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),
              ("--kill-grace", {"type": float, "default": 3.0}))
     _add_sub(sub, "mcp", ("--agent", {"default": None}), ("--role", {"choices": ["coordinator", "worker"], "default": None}))
     return p
@@ -157,7 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, timeout: float) -> dict[str, Any]:
     _finite_float(timeout, "--timeout", min_val=0.0)
-    repo_root, wm = Path(store.get_meta()["repo_root"]).resolve(), WorkspaceManager()
+    meta, wm = store.get_meta(), WorkspaceManager()
+    repo_root, wt_root = Path(meta["repo_root"]).resolve(), (str(meta.get("worktree_root") or "") or None)
     w = store.get_worker(name)
     if w is None:
         raise ValueError(f"Unknown worker: {name!r}")
@@ -168,6 +208,7 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
         is_clean, dirty_out = wm.verify_clean(wt_path)
         if not is_clean:
             raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {wt_path} (merge changes or pass --force):\n{dirty_out}")
+        wm._guard_detached_head(repo_root, wt_path, False)
     swarm_dir.mkdir(parents=True, exist_ok=True)
     lock_f = open(swarm_dir / "supervisor.lock", "a+", encoding="utf-8")
     holds_lock, should_wake = False, False
@@ -186,7 +227,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 curr = store.get_worker(name)
                 if curr is not None and curr["state"] == "killed":
                     if force and curr["workspace_mode"] == "share":
-                        wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True)
+                        wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True,
+                                  branch_owned=bool(curr.get("branch_owned", 1)), worktree_root=wt_root)
                     return _public_worker(curr)
                 try:
                     fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -203,7 +245,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
         curr_wt = Path(w_curr["workspace_path"])
         if w_curr["state"] == "killed":
             if force and w_curr["workspace_mode"] == "share":
-                wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=True)
+                wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=True,
+                          branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
                 should_wake = True
                 return _public_worker(w_curr)
             raise ValueError(f"Worker {name!r} is already killed")
@@ -211,6 +254,7 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
             is_clean, dirty_out = wm.verify_clean(curr_wt)
             if not is_clean:
                 raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {curr_wt} (merge changes or pass --force):\n{dirty_out}")
+            wm._guard_detached_head(repo_root, curr_wt, False)
         pid = int(w_curr["pid"] or 0)
         tok = str(w_curr["worker_token"])
         if pid > 0 and _is_pid_alive(pid) and not _verify_pid_worker_token(pid, tok):
@@ -232,7 +276,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 if _is_pid_alive(pid):
                     raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
         if w_curr["workspace_mode"] == "share":
-            wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=force)
+            wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=force,
+                      branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
         return store.mark_killed(name)
     finally:
         if holds_lock:
@@ -249,14 +294,71 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 print(f"warning: post-kill supervisor check failed: {exc}", file=sys.stderr)
 
 
+def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
+    if args.review_for and not args.resolve_seat:
+        raise ValueError("--review-for requires --resolve-seat")
+    repo_root = resolve_repo_root(args.repo)
+    if args.set_kv:
+        u_path = user_config_path()
+        cfg = validate_config(_deep_merge(default_config(), _read_layer(u_path))) if u_path.exists() else default_config()
+        for item in args.set_kv:
+            if "=" not in str(item):
+                raise ValueError(f"--set requires KEY=VALUE, got {item!r}")
+            k_raw, v_raw = str(item).split("=", 1)
+            keys = [p.strip() for p in k_raw.split(".")]
+            if not keys or any(not p for p in keys):
+                raise ValueError(f"Invalid --set key: {k_raw!r}")
+            if v_raw.strip().lower() in ("nan", "inf", "-inf", "+inf", "infinity", "-infinity", "+infinity"):
+                raise ValueError(f"Non-finite --set value: {v_raw!r}")
+            try:
+                val: Any = json.loads(v_raw)
+            except ValueError:
+                val = v_raw
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"Non-finite --set value: {v_raw!r}")
+            cur: Any = cfg
+            for k in keys[:-1]:
+                if not isinstance(cur.get(k), dict):
+                    cur[k] = {}
+                cur = cur[k]
+            cur[keys[-1]] = val
+        saved = save_user_config(cfg)
+        if not args.show and not args.resolve_seat:
+            _emit(load_config(repo_root), as_json, lambda _: print(f"saved {saved}", flush=True))
+            return 0
+    if args.resolve_seat:
+        cfg = load_config(repo_root)
+        builder = args.review_for or str(cfg.get("default_runner") or "claude")
+        seat = resolve_review_seat(cfg, args.resolve_seat, builder)
+        data = {"role": args.resolve_seat, "builder_runner": builder, "runner": seat.runner,
+                "model": seat.model, "same_family_fallback": seat.same_family_fallback}
+        _emit(data, as_json, lambda d: print(
+            f"role={d['role']} runner={d['runner']} model={d['model']} same_family_fallback={d['same_family_fallback']}", flush=True))
+        return 0
+    if args.show:
+        _emit(load_config(repo_root), as_json, lambda c: print(json.dumps(c, indent=2, sort_keys=True), flush=True))
+        return 0
+    if args.non_interactive and (u_path := user_config_path()).exists():
+        validate_config(_deep_merge(default_config(), _read_layer(u_path)))
+    in_s = io.StringIO("") if args.non_interactive else sys.stdin
+    out_s = io.StringIO() if as_json else sys.stdout
+    cfg = run_interactive_setup(in_s, out_s)
+    if as_json:
+        _emit(cfg, True)
+    return 0
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     cmd = str(args.subcommand)
     as_json = bool(args.json_global or getattr(args, "json_sub", False))
     swarm_id = args.swarm if args.swarm is not None else (os.environ.get("SWARMCTL_SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
-    if worker_mode and cmd in ("init", "add", "model", "kill", "title", "supervise"):
+    if worker_mode and cmd in ("init", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume", "ui", "watch"):
         raise PermissionError(f"Worker role cannot execute `swarmctl {cmd}`")
+
+    if cmd == "config":
+        return _handle_config(args, as_json)
 
     if cmd == "models":
         if args.repo is not None:
@@ -303,13 +405,37 @@ def _dispatch(args: argparse.Namespace) -> int:
         get_adapter(args.runner)
         if args.model:
             _validate_cli_arg(args.model, "model")
+        cfg = load_config(repo_root)
+        wt_root = str(args.worktree_root if args.worktree_root is not None else (cfg.get("swarmctl", {}).get("worktree_root") or ""))
+        WorkspaceManager().ensure_repo_hygiene(repo_root, worktree_root=wt_root or None)
         with SwarmStore(swarm_dir / "board.db") as store:
             meta = store.init_swarm(swarm_id, str(repo_root), title=args.title, default_runner=args.runner,
-                                    default_model=args.model, max_concurrent=args.max_concurrent, max_turns=args.max_turns)
+                                    default_model=args.model, max_concurrent=args.max_concurrent,
+                                    max_turns=args.max_turns, worktree_root=wt_root)
         _emit(meta, as_json, lambda m: print(f"Initialized swarm {m['swarm_id']!r} at {swarm_dir}", flush=True))
         return 0
 
+    if cmd == "watch":
+        return run_watch(swarm_dir, worker=args.worker, interval=args.interval, once=bool(args.once), as_json=as_json)
+
+    if cmd == "ui":
+        open_readonly_db(swarm_dir).close()
+        serve_ui(swarm_dir, host=args.host, port=args.port, open_browser=bool(args.open_browser))
+        return 0
+
     with _open_existing_store(swarm_dir) as store:
+        if cmd == "inspect":
+            _emit(store.inspect_worker(args.name), as_json, lambda w: print(
+                f"Worker: {w['name']} ({w['state']}, {w['runner']} {_sanitize_human(w['model'])})\n"
+                f"  turns: {w['turn_count']} (logged={w['usage_totals']['turns']} cost=${w['usage_totals']['cost_usd']:.4f})\n"
+                f"  timeout: {w['timeout_sec']}s (stall={w['stall_timeout_sec']}s)", flush=True))
+            return 0
+        if cmd == "resume":
+            meta = store.clear_rate_limit()
+            if not args.no_wake:
+                _wake_supervisor_best_effort(swarm_dir)
+            _emit(meta, as_json, lambda m: print(f"Resumed swarm {m['swarm_id']!r}", flush=True))
+            return 0
         if cmd == "title":
             _emit(store.set_title(args.title), as_json, lambda m: print(f"Swarm {m['swarm_id']}: {_sanitize_human(m['title'])}", flush=True))
             return 0
@@ -327,30 +453,52 @@ def _dispatch(args: argparse.Namespace) -> int:
             validate_ident(args.name, "worker")
             if not isinstance(args.brief, str) or not args.brief.strip():
                 raise ValueError("Worker brief must be non-empty")
+            if args.review_for is not None and args.runner is not None:
+                raise ValueError("--review-for and --runner are mutually exclusive")
             existing = store.get_worker(args.name)
             if existing is not None and existing["state"] != "killed":
                 raise ValueError(f"Worker {args.name!r} already exists in state {existing['state']!r}")
-            meta = store.get_meta()
-            resolved_runner = args.runner or str(meta["default_runner"])
-            resolved_model = str(meta["default_model"]) if args.model is None else _validate_cli_arg(args.model, "model")
+            meta, cfg = store.get_meta(), load_config(repo_root)
+            eff_role = args.role or ("reviewer" if args.review_for is not None else None)
+            role_spec = (cfg.get("roles") or {}).get(eff_role) or {} if eff_role else {}
+            if args.review_for is not None:
+                seat = resolve_review_seat(cfg, eff_role or "reviewer", args.review_for)
+                resolved_runner = seat.runner
+                resolved_model = _validate_cli_arg(args.model, "model") if args.model is not None else seat.model
+            else:
+                resolved_runner = args.runner or str(role_spec.get("runner") or meta["default_runner"])
+                resolved_model = (_validate_cli_arg(args.model, "model") if args.model is not None
+                                  else str(role_spec.get("model") or meta["default_model"]))
             if resolved_model:
                 _validate_cli_arg(resolved_model, "model")
+            sw_cfg = cfg.get("swarmctl") or {}
+            t_sec = (_finite_float(args.timeout, "--timeout", min_val=0.0, strict_gt=True) if args.timeout is not None
+                     else float(role_spec.get("timeout_sec") or sw_cfg.get("default_timeout_sec") or 1800.0))
+            s_sec = (_finite_float(args.stall_timeout, "--stall-timeout", min_val=0.0, strict_gt=True) if args.stall_timeout is not None
+                     else float(sw_cfg.get("stall_timeout_sec") or 180.0))
+            allow_w = tuple(_validate_write_path(p) for p in (args.allow_write or ()))
+            preflight_runner(resolved_runner, cfg)
             perm_mode = "unsafe" if args.unsafe else ("readonly" if args.workspace == "inherit" else "edit")
             get_adapter(resolved_runner).build_command(TurnRequest(
                 swarm_id=swarm_id, worker_name=args.name, worker_token="dry-run-token", runner=resolved_runner,
                 model=resolved_model, workspace_path=str(repo_root), permission_mode=perm_mode, session_id="",
-                fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0))
-            wm = WorkspaceManager()
-            wt_path, branch = wm.create(repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id)
+                fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0,
+                timeout_sec=t_sec, allow_write=allow_w, allow_subagents=bool(args.allow_subagents), swarm_dir=str(swarm_dir)))
+            wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or "") or None)
+            wt_path, branch, b_owned = wm.create_v2(
+                repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id,
+                branch=args.branch, detach=bool(args.detach), worktree_root=wt_root)
             created_wt = args.workspace == "share"
             try:
-                raw_w = store.add_worker(args.name, args.brief, runner=resolved_runner, model=resolved_model,
-                                         workspace_mode=args.workspace, workspace_path=str(wt_path),
-                                         branch_name=branch, permission_mode=perm_mode, fork_from=args.fork)
+                raw_w = store.add_worker(
+                    args.name, args.brief, runner=resolved_runner, model=resolved_model,
+                    workspace_mode=args.workspace, workspace_path=str(wt_path), branch_name=branch,
+                    permission_mode=perm_mode, fork_from=args.fork, timeout_sec=t_sec, stall_timeout_sec=s_sec,
+                    branch_owned=int(b_owned), allow_write=allow_w, allow_subagents=int(bool(args.allow_subagents)))
             except Exception:
                 if created_wt:
                     try:
-                        wm.remove(repo_root, wt_path, branch, "share", force=True)
+                        wm.remove(repo_root, wt_path, branch, "share", force=True, branch_owned=b_owned, worktree_root=wt_root)
                     except Exception:
                         pass
                 raise
@@ -399,9 +547,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             for_name = str(args.for_name).strip()
             if not for_name or for_name.startswith("@"):
                 raise ValueError("--for must be a valid non-empty agent name without leading '@'")
-            timeout = _finite_float(args.timeout, "--timeout", min_val=0.0)
+            timeout = (_finite_float(args.timeout, "--timeout", min_val=0.0) if args.timeout is not None
+                       else _resolve_wait_timeout(repo_root, str(store.get_meta().get("default_runner") or "")))
             poll_sec = _finite_float(args.poll_sec, "--poll-sec", min_val=0.0, strict_gt=True)
-            deadline = time.monotonic() + timeout
+            deadline, next_probe = time.monotonic() + timeout, 0.0
             cursor, all_msgs = int(args.since), []
             while True:
                 batch, head = _drain_since(store, cursor)
@@ -412,9 +561,14 @@ def _dispatch(args: argparse.Namespace) -> int:
                     _emit({"messages": all_msgs, "timed_out": False, "head_seq": head}, as_json,
                           lambda d: print("\n".join(f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}" for m in d["messages"]), flush=True))
                     return 0
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     _emit({"messages": [], "timed_out": True, "head_seq": head}, as_json, lambda _: None)
                     return 0
+                if not worker_mode and now >= next_probe:
+                    if _has_pending_work(store):
+                        _wake_supervisor_best_effort(swarm_dir)
+                    next_probe = time.monotonic() + _WAIT_PROBE_SEC
                 time.sleep(min(poll_sec, max(0.0, deadline - time.monotonic())))
         if cmd == "tail":
             poll_sec = _finite_float(args.poll_sec, "--poll-sec", min_val=0.0, strict_gt=True)
@@ -442,12 +596,13 @@ def _dispatch(args: argparse.Namespace) -> int:
                 return 0
         if cmd == "supervise":
             store.get_meta()
-            kw = dict(
+            kw: dict[str, Any] = dict(
                 idle_timeout_sec=_finite_float(args.idle_timeout, "--idle-timeout", min_val=0.0),
                 tick_sec=_finite_float(args.tick_sec, "--tick-sec", min_val=0.0, strict_gt=True),
-                turn_timeout_sec=_finite_float(args.turn_timeout, "--turn-timeout", min_val=0.0, strict_gt=True),
                 kill_grace_sec=_finite_float(args.kill_grace, "--kill-grace", min_val=0.0),
             )
+            if args.turn_timeout is not None:
+                kw["turn_timeout_sec"] = _finite_float(args.turn_timeout, "--turn-timeout", min_val=0.0, strict_gt=True)
             if args.daemon:
                 pid = _safe_ensure_supervisor(swarm_dir, **kw)
                 _emit({"pid": pid, "already_running": pid is None}, as_json,
