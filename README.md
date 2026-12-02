@@ -212,3 +212,7 @@ One `gate: PASS (N tests)` line means success; otherwise the failing section's t
 - Add the plugin folder under `plugins/<name>/` with `.claude-plugin/plugin.json` (Claude Code), plus a root `plugin.json` only if it should be an Antigravity plugin, and register it in `.claude-plugin/marketplace.json` with source `./plugins/<name>`. `install.sh` and the gate derive everything from there (no plugin lists to edit).
 - Keep skills, agents, templates and rules free of model IDs, `~/.gemini` and `${CLAUDE_PLUGIN_ROOT}` outside `references/harness-*.md` / `references/version-*.md`; agents use `model: inherit`; manifests declare no `dependencies`. `tools/check_agnostic.py` enforces this.
 - Add an entry for the plugin to `docs/PORTABILITY.md`, then run `claude plugin validate .` and `tools/gate.sh`.
+
+## License
+
+Licensed under the [MIT License](./LICENSE).

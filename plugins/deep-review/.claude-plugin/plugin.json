@@ -1,9 +1,10 @@
 {
   "name": "deep-review",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Three-axis code review of a branch or PR (correctness, structure, testing), plus a skill for acting on the review's findings.",
   "author": {
     "name": "effluvialsplurf"
   },
-  "repository": "https://github.com/effluvialsplurf/ai-plugins"
+  "repository": "https://github.com/effluvialsplurf/ai-plugins",
+  "license": "MIT"
 }
