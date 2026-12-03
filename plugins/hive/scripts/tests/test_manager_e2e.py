@@ -303,6 +303,46 @@ class TestManagerE2E(unittest.TestCase):
         self.assertEqual(len(snaps), 1)
         self.assertIn("child.py", (self.swarm_dir / snaps[0]["diff_relpath"]).read_text(encoding="utf-8"))
 
+    def test_diff_mnemonic_prefix_global_config_regression(self) -> None:
+        """diff.mnemonicPrefix=true in host git config must not break a/b headers or flagged_only=1 UI filtering."""
+        wm = WorkspaceManager()
+        wt, branch, b_owned = wm.create_v2(self.root, self.swarm_dir, "bld-mp", "share", swarm_id="default")
+        self.store.add_worker(
+            "bld-mp", "Mnemonic prefix test", role="builder", workspace_mode="share",
+            workspace_path=str(wt), branch_name=branch, branch_owned=int(b_owned),
+            base_sha=_git(wt, "rev-parse", "HEAD"),
+        )
+        (wt / "mp.py").write_text("x = 1\n", encoding="utf-8")
+        _git(wt, "add", "mp.py")
+        _git(wt, "commit", "-m", "add mp.py")
+        self.store.add_review_flag("bld-mp", "coordinator", severity="warn", file_path="mp.py", line_start=1, line_end=1, summary="check")
+
+        env_override = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "diff.mnemonicPrefix",
+            "GIT_CONFIG_VALUE_0": "true",
+        }
+        with mock.patch.dict(os.environ, env_override, clear=False):
+            os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            rc, _, err = _run_cli(["--repo", str(self.root), "--swarm", "default", "--json", "kill", "bld-mp", "--force"])
+        self.assertEqual(rc, 0, err)
+
+        snaps = self.store.list_review_snapshots("bld-mp")
+        self.assertEqual(len(snaps), 1)
+        raw_diff = (self.swarm_dir / snaps[0]["diff_relpath"]).read_text(encoding="utf-8")
+        self.assertTrue(raw_diff.startswith("diff --git a/mp.py b/mp.py"), raw_diff)
+
+        srv = create_ui_server(self.swarm_dir, token="tok-mp")
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            st, body = self._ui_get(srv.server_port, "/api/reviews/bld-mp/diff?flagged_only=1&token=tok-mp")
+            self.assertEqual(st, 200)
+            self.assertIn("mp.py", body["diff"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
