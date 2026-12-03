@@ -161,7 +161,7 @@ class TestMcpSubprocessCUJ5(_Base):
         p.stdin.flush()
         self.assertEqual(self.rpc(p, req(2, "ping"))["result"], {})  # next line is ping => notification emitted nothing
         tools = self.rpc(p, req(3, "tools/list"))["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"swarm", "post_message", "read_board", "swarm_wait"})
+        self.assertEqual({t["name"] for t in tools}, {"swarm", "post_message", "read_board", "swarm_wait", "flag_review"})
         for t in tools:
             self.assertIs(t["inputSchema"]["additionalProperties"], False)
         p.stdin.close()
