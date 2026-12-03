@@ -17,8 +17,8 @@ from typing import Any
 
 from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
-from .config import ROLES, load_config, preflight_runner, resolve_review_seat
-from .store import SwarmStore, _public_worker, default_swarm_title, validate_ident
+from .config import load_config, preflight_runner, resolve_review_seat
+from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor
 from .worktree import WorkspaceManager
 
@@ -36,8 +36,12 @@ def _env(suffix: str, default: str = "") -> str:
     return os.environ.get(f"HIVE_{suffix}") or os.environ.get(f"SWARMCTL_{suffix}") or default
 _E_PARSE, _E_REQ, _E_METHOD, _E_PARAMS, _E_INTERNAL = -32700, -32600, -32601, -32602, -32603
 _ACTIONS = ("status", "list", "models", "add", "model", "kill", "title", "inspect", "resume")
+_LEAF_ROLES = frozenset(VALID_ROLES - {"manager"})
+_MANAGER_SWARM_ACTIONS = frozenset({"add", "status", "inspect", "kill"})
 _WORKER_TOOLS = ("post_message", "read_board")
-_ALL_TOOLS = ("swarm", "post_message", "read_board", "swarm_wait")
+_REVIEWER_TOOLS = ("post_message", "read_board", "flag_review")
+_MANAGER_TOOLS = ("swarm", "post_message", "read_board", "flag_review")
+_ALL_TOOLS = ("swarm", "post_message", "read_board", "swarm_wait", "flag_review")
 
 
 class _RpcError(Exception):
@@ -54,6 +58,7 @@ class _Ctx:
     role: str
     agent: str
     token: str | None
+    worker_role: str = ""
     client_host: str = ""
 
 
@@ -187,12 +192,12 @@ _I0 = {"type": "integer", "minimum": 0}
 _TOOLS: dict[str, dict[str, Any]] = {
     "swarm": {
         "name": "swarm",
-        "description": "Manage swarms (coordinator only): status, list, models, add, model, kill, title, inspect, resume. Pass swarm='<project-or-feature-slug>' and title='<Project: Feature>' instead of reusing 'default'.",
+        "description": "Manage swarms (coordinator, or manager for own team): status, list, models, add, model, kill, title, inspect, resume. Pass swarm='<project-or-feature-slug>' and title='<Project: Feature>' instead of reusing 'default'.",
         "inputSchema": _obj({
             "action": {"type": "string", "enum": list(_ACTIONS)}, "swarm": _S, "name": _S, "brief": _S, "model": _S, "runner": _S,
             "fork": _S, "title": _S, "workspace": {"type": "string", "enum": ["inherit", "share"]},
-            "role": {"type": "string", "enum": list(ROLES)}, "review_for": _S, "branch": _S, "detach": _B,
-            "all": _B, "unsafe": _B, "force": _B, "timeout_sec": {"type": "number", "minimum": 0},
+            "role": {"type": "string", "enum": sorted(VALID_ROLES)}, "review_for": _S, "branch": _S, "detach": _B,
+            "all": _B, "unsafe": _B, "force": _B, "cascade": _B, "timeout_sec": {"type": "number", "minimum": 0},
             "stall_timeout_sec": {"type": "number", "minimum": 0},
             "allow_write": {"type": "array", "items": _S}, "allow_subagents": _B,
         }, ["action"]),
@@ -202,7 +207,7 @@ _TOOLS: dict[str, dict[str, Any]] = {
         "inputSchema": _obj({"text": _S, "sender": _S, "swarm": _S}, ["text"]),
     },
     "read_board": {
-        "name": "read_board", "description": "Read messages from the shared board (or swarm status, coordinator only). Coordinators may pass swarm='<slug>' to target a named swarm.",
+        "name": "read_board", "description": "Read messages from the shared board (or swarm status, coordinator/manager). Coordinators may pass swarm='<slug>' to target a named swarm.",
         "inputSchema": _obj({"since": _I0, "limit": _I0, "seqs": {"type": "array", "items": _I0}, "status": _B, "swarm": _S}, []),
     },
     "swarm_wait": {
@@ -210,11 +215,43 @@ _TOOLS: dict[str, dict[str, Any]] = {
         "inputSchema": _obj({"since": _I0, "mentions_only": _B, "for_agent": _S, "swarm": _S,
                              "timeout_sec": {"type": "number", "minimum": 0, "maximum": 300}}, ["since"]),
     },
+    "flag_review": {
+        "name": "flag_review",
+        "description": "Attach a non-blocking review flag to a worker (coordinator, manager for own team, or reviewer for own-team siblings).",
+        "inputSchema": _obj({
+            "worker": _S, "severity": {"type": "string", "enum": sorted(VALID_FLAG_SEVERITIES)}, "summary": _S,
+            "file": _S, "line_start": _I0, "line_end": _I0, "turn": _I0, "swarm": _S, "repo": _S,
+        }, ["worker", "severity", "summary"]),
+    },
 }
 
 
-def _tools_for(role: str) -> list[dict[str, Any]]:
-    names = _ALL_TOOLS if role == "coordinator" else _WORKER_TOOLS
+def _refresh_worker_role(ctx: _Ctx) -> str:
+    if ctx.role != "worker":
+        return ""
+    db = ctx.swarm_dir / "board.db"
+    if not db.is_file():
+        raise PermissionError("Swarm store missing")
+    with SwarmStore(db) as st:
+        st.verify_worker_token(ctx.token or "", expected_name=ctx.agent)
+        w = st.get_worker(ctx.agent)
+    if w is None or w["state"] == "killed":
+        raise PermissionError("Invalid, revoked, or missing worker")
+    ctx.worker_role = str(w["role"])
+    return ctx.worker_role
+
+
+def _tools_for(ctx: _Ctx) -> list[dict[str, Any]]:
+    if ctx.role == "coordinator":
+        names = _ALL_TOOLS
+    else:
+        wrole = ctx.worker_role
+        if wrole == "manager":
+            names = _MANAGER_TOOLS
+        elif wrole == "reviewer":
+            names = _REVIEWER_TOOLS
+        else:
+            names = _WORKER_TOOLS
     return [_TOOLS[n] for n in names]
 
 
@@ -227,7 +264,7 @@ def _with_swarm(ctx: _Ctx, a: dict[str, Any]) -> _Ctx:
         raise PermissionError(f"Worker {ctx.agent!r} cannot target another swarm {sid!r}")
     if sid == ctx.swarm_id:
         return ctx
-    return _Ctx(ctx.repo_root / ".hive" / sid, sid, ctx.repo_root, ctx.role, ctx.agent, ctx.token, ctx.client_host)
+    return _Ctx(ctx.repo_root / ".hive" / sid, sid, ctx.repo_root, ctx.role, ctx.agent, ctx.token, ctx.worker_role, ctx.client_host)
 
 
 # ------------------------------------------------------------------ store use
@@ -248,7 +285,7 @@ def _open(ctx: _Ctx, create: bool = False, title: str | None = None) -> SwarmSto
     return SwarmStore(db) if db.is_file() else None
 
 
-def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: float) -> dict[str, Any]:
+def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: float, cascade: bool = False) -> dict[str, Any]:
     swarm_dir, meta, wm = ctx.swarm_dir, store.get_meta(), WorkspaceManager()
     repo_root, wt_root = Path(meta["repo_root"]).resolve(), (str(meta.get("worktree_root") or "") or None)
     w = store.get_worker(name)
@@ -257,6 +294,22 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
     wt_path = Path(w["workspace_path"])
     if w["state"] == "killed" and not (force and w["workspace_mode"] == "share"):
         raise ValueError(f"Worker {name!r} is already killed")
+    if not cascade:
+        live_children = store.list_live_children(name)
+        if live_children:
+            raise RuntimeError(f"Refusing to kill worker {name!r} with live children {[c['name'] for c in live_children]}; pass cascade=True")
+    else:
+        if w["state"] != "killed":
+            store.mark_killing(name)
+        while True:
+            children = store.list_live_children(name)
+            if not children:
+                break
+            for child in children:
+                _kill_worker(ctx, store, str(child["name"]), force=force, timeout=timeout, cascade=False)
+        w = store.get_worker(name)
+        if w is not None and w["state"] == "killed" and not (force and w["workspace_mode"] == "share"):
+            return _public_worker(w)
     if w["workspace_mode"] == "share" and not force and (wt_path.exists() or wt_path.is_symlink()):
         clean, out = wm.verify_clean(wt_path)
         if not clean:
@@ -301,6 +354,8 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
                 wm.remove(repo_root, cwt, wc["branch_name"], "share", force=True,
                           branch_owned=bool(wc.get("branch_owned", 1)), worktree_root=wt_root)
                 should_wake = True
+                return _public_worker(wc)
+            if cascade:
                 return _public_worker(wc)
             raise ValueError(f"Worker {name!r} is already killed")
         if wc["workspace_mode"] == "share" and not force and (cwt.exists() or cwt.is_symlink()):
@@ -385,13 +440,18 @@ def _list_repo_swarms(repo_root: Path, default_swarm_id: str) -> dict[str, Any]:
 def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     _check_keys(a, {
         "action", "swarm", "name", "brief", "model", "runner", "fork", "title", "workspace",
-        "role", "review_for", "branch", "detach", "all", "unsafe", "force",
+        "role", "review_for", "branch", "detach", "all", "unsafe", "force", "cascade",
         "timeout_sec", "stall_timeout_sec", "allow_write", "allow_subagents",
     }, {"action"})
     ctx = _with_swarm(ctx, a)
     action = _str_arg(a["action"], "action")
     if action not in _ACTIONS:
         raise ValueError(f"Invalid action: {action!r}")
+    if ctx.role == "worker":
+        if ctx.worker_role != "manager":
+            raise PermissionError(f"Worker role {ctx.worker_role!r} cannot call 'swarm'")
+        if action not in _MANAGER_SWARM_ACTIONS:
+            raise PermissionError(f"Manager {ctx.agent!r} cannot perform swarm action {action!r}")
     if action == "models":
         return _models_payload(_bool_arg(a.get("all", False), "all"))
     if action == "list":
@@ -401,13 +461,22 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
         if st is None:
             return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []}
         with st:
-            return st.read_board(status=True)
+            res = st.read_board(status=True)
+        if ctx.role == "worker":
+            res["workers"] = [w for w in res["workers"] if w["name"] == ctx.agent or w.get("parent_worker") == ctx.agent]
+        return res
     if action == "inspect":
         name = _str_arg(a.get("name"), "name")
         st = _open(ctx)
         if st is None:
             raise ValueError(f"Unknown worker: {name!r}")
         with st:
+            if ctx.role == "worker":
+                w = st.get_worker(name)
+                if w is None:
+                    raise ValueError(f"Unknown worker: {name!r}")
+                if w.get("parent_worker") != ctx.agent:
+                    raise PermissionError(f"Manager {ctx.agent!r} cannot inspect {name!r}")
             return st.inspect_worker(name)
     if action == "resume":
         st = _open(ctx)
@@ -427,13 +496,20 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
         model = _validate_cli_arg(a.get("model"), "model") if action == "model" else None
         timeout = _finite_float(a.get("timeout_sec", 10.0), "timeout_sec", lo=0.0) if action == "kill" else 0.0
         force = _bool_arg(a.get("force", False), "force") if action == "kill" else False
+        cascade = _bool_arg(a.get("cascade", False), "cascade") if action == "kill" else False
         st = _open(ctx)
         if st is None:
             raise ValueError(f"Unknown worker: {name!r}")
         with st:
             if action == "model":
                 return st.switch_model(name, model)  # type: ignore[arg-type]
-            return _kill_worker(ctx, st, name, force, timeout)
+            if ctx.role == "worker":
+                w = st.get_worker(name)
+                if w is None:
+                    raise ValueError(f"Unknown worker: {name!r}")
+                if w.get("parent_worker") != ctx.agent:
+                    raise PermissionError(f"Manager {ctx.agent!r} cannot kill {name!r}")
+            return _kill_worker(ctx, st, name, force, timeout, cascade=cascade)
     # add
     name = validate_ident(_str_arg(a.get("name"), "name"), "worker")
     brief = _str_arg(a.get("brief"), "brief")
@@ -443,7 +519,7 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     unsafe = _bool_arg(a.get("unsafe", False), "unsafe")
     fork = _str_arg(a["fork"], "fork") if a.get("fork") is not None else None
     role_arg = _str_arg(a["role"], "role") if a.get("role") is not None else None
-    if role_arg is not None and role_arg not in ROLES:
+    if role_arg is not None and role_arg not in VALID_ROLES:
         raise ValueError(f"Invalid role: {role_arg!r}")
     review_for = _str_arg(a["review_for"], "review_for") if a.get("review_for") is not None else None
     runner_arg = _str_arg(a["runner"], "runner") if a.get("runner") is not None else None
@@ -452,6 +528,21 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     branch_arg = _str_arg(a["branch"], "branch") if a.get("branch") is not None else None
     detach = _bool_arg(a.get("detach", False), "detach")
     allow_sub = _bool_arg(a.get("allow_subagents", False), "allow_subagents")
+    eff_role = role_arg or ("reviewer" if review_for is not None else "builder")
+    if ctx.role == "worker":
+        if eff_role not in _LEAF_ROLES:
+            raise PermissionError(f"Manager {ctx.agent!r} can only add leaf roles ({sorted(_LEAF_ROLES)}), not {eff_role!r}")
+        if fork is not None:
+            raise PermissionError(f"Manager {ctx.agent!r} cannot fork workers")
+        if unsafe:
+            raise PermissionError(f"Manager {ctx.agent!r} cannot add unsafe workers")
+        if allow_sub:
+            raise PermissionError(f"Manager {ctx.agent!r} cannot enable allow_subagents")
+        if a.get("title") is not None:
+            raise PermissionError(f"Manager {ctx.agent!r} cannot set swarm title")
+        parent_worker = ctx.agent
+    else:
+        parent_worker = ""
     raw_aw = a.get("allow_write")
     if raw_aw is not None and not isinstance(raw_aw, list):
         raise ValueError("allow_write must be an array of strings")
@@ -462,13 +553,12 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     st = _open(ctx, create=True, title=add_title)
     with st:  # type: ignore[union-attr]
         existing = st.get_worker(name)
-        if existing is not None and existing["state"] != "killed":
+        if existing is not None:
             raise ValueError(f"Worker {name!r} already exists in state {existing['state']!r}")
         meta, cfg = st.get_meta(), load_config(ctx.repo_root)
-        eff_role = role_arg or ("reviewer" if review_for is not None else None)
-        role_spec = (cfg.get("roles") or {}).get(eff_role) or {} if eff_role else {}
+        role_spec = (cfg.get("roles") or {}).get(eff_role) or {}
         if review_for is not None:
-            seat = resolve_review_seat(cfg, eff_role or "reviewer", review_for)
+            seat = resolve_review_seat(cfg, eff_role, review_for)
             runner = seat.runner
             model = seat.model if a.get("model") is None else (
                 _validate_cli_arg(_str_arg(a["model"], "model", allow_empty=True), "model") if a["model"] != "" else "")
@@ -497,11 +587,20 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
             ctx.repo_root, ctx.swarm_dir, name, workspace, swarm_id=ctx.swarm_id,
             branch=branch_arg, detach=detach, worktree_root=wt_root)
         try:
+            base_sha = ""
+            if workspace == "share":
+                res = subprocess.run(
+                    ["git", "-C", str(wt_path), "rev-parse", "--verify", "HEAD"],
+                    capture_output=True, text=True, check=False,
+                )
+                if res.returncode == 0:
+                    base_sha = res.stdout.strip()
             raw = st.add_worker(
                 name, brief, runner=runner, model=model, workspace_mode=workspace,
                 workspace_path=str(wt_path), branch_name=branch, permission_mode=perm, fork_from=fork,
                 timeout_sec=t_sec, stall_timeout_sec=s_sec, branch_owned=int(b_owned),
-                allow_write=allow_w, allow_subagents=int(allow_sub))
+                allow_write=allow_w, allow_subagents=int(allow_sub),
+                parent_worker=parent_worker, role=eff_role, base_sha=base_sha)
         except Exception:
             if workspace == "share":
                 try:
@@ -547,13 +646,16 @@ def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
             raise ValueError("seqs must be an array of integers")
         seqs = [_int_arg(s, "seqs[]") for s in a["seqs"]]
     status = _bool_arg(a.get("status", False), "status")
-    if ctx.role == "worker" and status:
+    if ctx.role == "worker" and status and ctx.worker_role != "manager":
         raise PermissionError("Worker role cannot read swarm status")
     st = _open(ctx)
     if st is None:
         return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []} if status else {"messages": [], "head_seq": 0}
     with st:
-        return st.read_board(since=since, limit=limit, seqs=seqs, status=status)
+        res = st.read_board(since=since, limit=limit, seqs=seqs, status=status)
+    if status and ctx.role == "worker":
+        res["workers"] = [w for w in res["workers"] if w["name"] == ctx.agent or w.get("parent_worker") == ctx.agent]
+    return res
 
 
 def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
@@ -623,8 +725,50 @@ def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
         time.sleep(min(_POLL_SEC, max(0.0, deadline - time.monotonic())))
 
 
-_HANDLERS = {"swarm": _t_swarm, "post_message": _t_post, "read_board": _t_read, "swarm_wait": _t_wait}
-_COORD_ONLY = {"swarm", "swarm_wait"}
+def _t_flag_review(ctx: _Ctx, a: dict[str, Any]) -> Any:
+    _check_keys(a, {"worker", "severity", "summary", "file", "line_start", "line_end", "turn", "swarm", "repo"},
+                {"worker", "severity", "summary"})
+    ctx = _with_swarm(ctx, a)
+    if a.get("repo") is not None:
+        repo_arg = Path(_str_arg(a["repo"], "repo")).resolve()
+        if repo_arg != ctx.repo_root:
+            raise PermissionError(f"Cannot target another repo {str(repo_arg)!r}")
+    worker_name = validate_ident(_str_arg(a["worker"], "worker"), "worker")
+    severity = _str_arg(a["severity"], "severity")
+    if severity not in VALID_FLAG_SEVERITIES:
+        raise ValueError(f"Invalid flag severity: {severity!r}")
+    summary = _str_arg(a["summary"], "summary")
+    file_path = _str_arg(a["file"], "file", allow_empty=True) if a.get("file") is not None else ""
+    line_start = _int_arg(a["line_start"], "line_start") if a.get("line_start") is not None else 0
+    line_end = _int_arg(a["line_end"], "line_end") if a.get("line_end") is not None else 0
+    turn_no = _int_arg(a["turn"], "turn") if a.get("turn") is not None else 0
+    st = _open(ctx)
+    if st is None:
+        raise ValueError(f"Unknown worker: {worker_name!r}")
+    with st:
+        target = st.get_worker(worker_name)
+        if target is None:
+            raise ValueError(f"Unknown worker: {worker_name!r}")
+        if ctx.role == "worker":
+            if ctx.worker_role == "manager":
+                if target.get("parent_worker") != ctx.agent:
+                    raise PermissionError(f"Manager {ctx.agent!r} can only flag own-team children, not {worker_name!r}")
+            elif ctx.worker_role == "reviewer":
+                caller = st.get_worker(ctx.agent)
+                if caller is None or target["name"] == ctx.agent or target.get("parent_worker") != caller.get("parent_worker"):
+                    raise PermissionError(f"Reviewer {ctx.agent!r} can only flag own-team siblings, not {worker_name!r}")
+            else:
+                raise PermissionError(f"Worker role {ctx.worker_role!r} cannot call 'flag_review'")
+        return st.add_review_flag(
+            worker_name, ctx.agent, severity, summary,
+            turn_no=turn_no, file_path=file_path, line_start=line_start, line_end=line_end,
+        )
+
+
+_HANDLERS = {
+    "swarm": _t_swarm, "post_message": _t_post, "read_board": _t_read,
+    "swarm_wait": _t_wait, "flag_review": _t_flag_review,
+}
 
 
 # -------------------------------------------------------------------- dispatch
@@ -648,13 +792,13 @@ def _call_tool(ctx: _Ctx, params: Any) -> dict[str, Any]:
         raise _RpcError(_E_PARAMS, f"Unknown tool: {name!r}")
     try:
         if ctx.role == "worker":
-            if name in _COORD_ONLY:
-                raise PermissionError(f"Worker role cannot call {name!r}")
-            db = ctx.swarm_dir / "board.db"
-            if not db.is_file():
-                raise PermissionError("Swarm store missing")
-            with SwarmStore(db) as st:
-                st.verify_worker_token(ctx.token or "", expected_name=ctx.agent)
+            wrole = _refresh_worker_role(ctx)
+            if name == "swarm_wait":
+                raise PermissionError("Worker role cannot call 'swarm_wait'")
+            if name == "swarm" and wrole != "manager":
+                raise PermissionError(f"Worker role {wrole!r} cannot call 'swarm'")
+            if name == "flag_review" and wrole not in ("manager", "reviewer"):
+                raise PermissionError(f"Worker role {wrole!r} cannot call 'flag_review'")
         res = _HANDLERS[name](ctx, args)
         return {"content": [{"type": "text", "text": json.dumps(res, allow_nan=False)}], "isError": False}
     except PermissionError as exc:
@@ -687,7 +831,12 @@ def _handle(ctx: _Ctx, msg: Any) -> dict[str, Any] | None:
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": _tools_for(ctx.role)}
+            if ctx.role == "worker":
+                try:
+                    _refresh_worker_role(ctx)
+                except PermissionError as exc:
+                    raise _RpcError(_E_REQ, str(exc))
+            result = {"tools": _tools_for(ctx)}
         elif method == "tools/call":
             result = _call_tool(ctx, params)
         else:
@@ -704,6 +853,8 @@ def serve_stdio(swarm_dir: Path | str, agent_name: str | None = None, role: str 
     raw_dir, swarm_id, repo_root = _resolve_swarm_dir(swarm_dir)
     eff_role, agent, token = _resolve_identity(raw_dir, agent_name, role)
     ctx = _Ctx(raw_dir, swarm_id, repo_root, eff_role, agent, token)
+    if eff_role == "worker":
+        _refresh_worker_role(ctx)
     proto_fd: int | None = None
     if stdout is None:
         try:

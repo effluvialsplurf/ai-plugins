@@ -161,7 +161,7 @@ class TestMcpSubprocessCUJ5(_Base):
         p.stdin.flush()
         self.assertEqual(self.rpc(p, req(2, "ping"))["result"], {})  # next line is ping => notification emitted nothing
         tools = self.rpc(p, req(3, "tools/list"))["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"swarm", "post_message", "read_board", "swarm_wait"})
+        self.assertEqual({t["name"] for t in tools}, {"swarm", "post_message", "read_board", "swarm_wait", "flag_review"})
         for t in tools:
             self.assertIs(t["inputSchema"]["additionalProperties"], False)
         p.stdin.close()
@@ -606,6 +606,217 @@ class TestMcpParity(_Base):
             self.assertEqual(resp["error"]["code"], -32600)
             self.assertIn("cannot target another swarm", resp["error"]["message"])
 
+
+class TestMcpManagerAuthz(_Base):
+    def _add_coord(self, name: str, role: str = "builder", workspace: str = "inherit") -> dict:
+        out = run_direct(self.sdir, [call(1, "swarm", {
+            "action": "add", "name": name, "brief": f"{name} task\nmore", "role": role, "workspace": workspace,
+        })])
+        self.assertIs(out[0]["result"]["isError"], False, out)
+        return payload(out[0])
+
+    def _worker_env(self, name: str, **extra: str) -> dict[str, str]:
+        with SwarmStore(self.sdir / "board.db") as st:
+            tok = st.get_worker(name)["worker_token"]
+        return {"HIVE_WORKER_TOKEN": tok, **extra}
+
+    def test_manager_cuj2_add_status_inspect_kill_and_base_sha(self) -> None:
+        head_sha = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self._add_coord("mgr-a", role="manager")
+        self._add_coord("mgr-b", role="manager")
+        cb = self._add_coord("coord-bld", role="builder", workspace="share")
+        self.assertEqual(cb["role"], "builder")
+        self.assertEqual(cb["base_sha"], head_sha)
+
+        mgr_env = self._worker_env("mgr-a")
+        tools = run_direct(self.sdir, [req(1, "tools/list")], role="worker", agent="mgr-a", env=mgr_env)[0]["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["swarm", "post_message", "read_board", "flag_review"])
+
+        # Manager adds share child -> parent_worker, role, task_summary, base_sha populated
+        r_add = run_direct(self.sdir, [call(1, "swarm", {
+            "action": "add", "name": "bld-1", "brief": "build slice\ndetails", "role": "builder", "workspace": "share",
+        })], role="worker", agent="mgr-a", env=mgr_env)
+        bld = payload(r_add[0])
+        self.assertEqual((bld["parent_worker"], bld["role"], bld["task_summary"], bld["base_sha"]),
+                         ("mgr-a", "builder", "build slice", head_sha))
+
+        # Other manager adds child
+        mgr_b_env = self._worker_env("mgr-b")
+        run_direct(self.sdir, [call(1, "swarm", {"action": "add", "name": "bld-2", "brief": "other"})],
+                   role="worker", agent="mgr-b", env=mgr_b_env)
+
+        # status & read_board(status=True) scoped strictly to self + own children
+        st1 = payload(run_direct(self.sdir, [call(1, "swarm", {"action": "status"})], role="worker", agent="mgr-a", env=mgr_env)[0])
+        st2 = payload(run_direct(self.sdir, [call(1, "read_board", {"status": True})], role="worker", agent="mgr-a", env=mgr_env)[0])
+        self.assertEqual({w["name"] for w in st1["workers"]}, {"mgr-a", "bld-1"})
+        self.assertEqual({w["name"] for w in st2["workers"]}, {"mgr-a", "bld-1"})
+
+        # inspect & kill own child
+        insp = payload(run_direct(self.sdir, [call(1, "swarm", {"action": "inspect", "name": "bld-1"})],
+                                  role="worker", agent="mgr-a", env=mgr_env)[0])
+        self.assertEqual(insp["name"], "bld-1")
+        killed = payload(run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "bld-1"})],
+                                    role="worker", agent="mgr-a", env=mgr_env)[0])
+        self.assertEqual(killed["state"], "killed")
+
+    def test_manager_edge1_authz_denials_and_killed_name_reuse(self) -> None:
+        self._add_coord("mgr-a", role="manager")
+        self._add_coord("mgr-b", role="manager")
+        mgr_env = self._worker_env("mgr-a", HIVE_ROLE="coordinator", SWARMCTL_ROLE="coordinator")
+        mgr_b_env = self._worker_env("mgr-b")
+        run_direct(self.sdir, [call(1, "swarm", {"action": "add", "name": "bld-2", "brief": "other"})],
+                   role="worker", agent="mgr-b", env=mgr_b_env)
+
+        with self.assertRaises(PermissionError):
+            run_direct(self.sdir, [], role="coordinator", env=mgr_env)
+
+        denied = [
+            call(1, "swarm", {"action": "add", "name": "sub-mgr", "brief": "b", "role": "manager"}),
+            call(2, "swarm", {"action": "add", "name": "bad-orch", "brief": "b", "role": "orchestrator"}),
+            call(3, "swarm", {"action": "add", "name": "fk", "brief": "b", "fork": "mgr-a"}),
+            call(4, "swarm", {"action": "add", "name": "un", "brief": "b", "unsafe": True}),
+            call(5, "swarm", {"action": "add", "name": "sa", "brief": "b", "allow_subagents": True}),
+            call(6, "swarm_wait", {"since": 0}),
+            call(7, "swarm", {"action": "resume"}),
+            call(8, "swarm", {"action": "model", "name": "mgr-a", "model": "opus"}),
+            call(9, "swarm", {"action": "title", "title": "hijack"}),
+            call(10, "swarm", {"action": "list"}),
+            call(11, "swarm", {"action": "models"}),
+            call(12, "swarm", {"action": "inspect", "name": "bld-2"}),
+            call(13, "swarm", {"action": "kill", "name": "bld-2"}),
+            call(14, "swarm", {"action": "inspect", "name": "mgr-a"}),
+            call(15, "swarm", {"action": "add", "name": "bld-t", "brief": "b", "title": "hijack"}),
+        ]
+        out = run_direct(self.sdir, denied, role="worker", agent="mgr-a", env=mgr_env)
+        for resp in out:
+            if resp["id"] == 2:
+                self.assertEqual(resp["error"]["code"], -32602, resp)
+            else:
+                self.assertEqual(resp["error"]["code"], -32600, resp)
+
+        # Killed-name reuse fails fast before worktree creation (T4)
+        self._add_coord("dead-1", role="builder")
+        run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "dead-1"})])
+        with mock.patch.object(mcp_server.WorkspaceManager, "create_v2") as m_wt:
+            reuse = run_direct(self.sdir, [call(1, "swarm", {"action": "add", "name": "dead-1", "brief": "reuse", "workspace": "share"})])
+        self.assertEqual(reuse[0]["error"]["code"], -32602)
+        m_wt.assert_not_called()
+
+    def test_kill_cascade_inv3_edge2_and_live_supervisor(self) -> None:
+        self._add_coord("mgr-a", role="manager")
+        mgr_env = self._worker_env("mgr-a")
+        run_direct(self.sdir, [call(1, "swarm", {"action": "add", "name": "bld-1", "brief": "b"})],
+                   role="worker", agent="mgr-a", env=mgr_env)
+
+        # Without cascade -> fails closed (isError=True)
+        no_cas = run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "mgr-a"})])
+        self.assertIs(no_cas[0]["result"]["isError"], True)
+        self.assertIn("live children", payload(no_cas[0])["error"])
+
+        # With cascade=True -> mark_killing(mgr-a) happens BEFORE list_live_children(mgr-a)
+        events: list[str] = []
+        orig_mk = SwarmStore.mark_killing
+        orig_lc = SwarmStore.list_live_children
+
+        def spy_mk(st_self, name: str):
+            events.append(f"mark_killing:{name}")
+            return orig_mk(st_self, name)
+
+        def spy_lc(st_self, parent_worker: str):
+            events.append(f"list_live_children:{parent_worker}")
+            return orig_lc(st_self, parent_worker)
+
+        with mock.patch.object(SwarmStore, "mark_killing", spy_mk), mock.patch.object(SwarmStore, "list_live_children", spy_lc):
+            cas = run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "mgr-a", "cascade": True})])
+        self.assertIs(cas[0]["result"]["isError"], False, cas)
+        self.assertEqual(payload(cas[0])["state"], "killed")
+        self.assertLess(events.index("mark_killing:mgr-a"), events.index("list_live_children:mgr-a"))
+
+        # Live supervisor reaps manager while children are killed -> returns cleanly
+        self._add_coord("mgr-b", role="manager")
+        mgr_b_env = self._worker_env("mgr-b")
+        run_direct(self.sdir, [call(1, "swarm", {"action": "add", "name": "bld-2", "brief": "b"})],
+                   role="worker", agent="mgr-b", env=mgr_b_env)
+        orig_killed = SwarmStore.mark_killed
+
+        def spy_killed(st_self, name: str):
+            res = orig_killed(st_self, name)
+            if name == "bld-2":
+                orig_killed(st_self, "mgr-b")
+            return res
+
+        with mock.patch.object(SwarmStore, "mark_killed", spy_killed):
+            sup_cas = run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "mgr-b", "cascade": True})])
+        self.assertIs(sup_cas[0]["result"]["isError"], False, sup_cas)
+        self.assertEqual(payload(sup_cas[0])["state"], "killed")
+
+    def test_flag_review_cuj5_edge4_scoping(self) -> None:
+        self._add_coord("mgr-a", role="manager")
+        self._add_coord("mgr-b", role="manager")
+        self._add_coord("coord-bld", role="builder")
+        self._add_coord("coord-rev", role="reviewer")
+        mgr_a_env = self._worker_env("mgr-a")
+        mgr_b_env = self._worker_env("mgr-b")
+        run_direct(self.sdir, [
+            call(1, "swarm", {"action": "add", "name": "bld-1", "brief": "b", "role": "builder"}),
+            call(2, "swarm", {"action": "add", "name": "rev-a", "brief": "r", "role": "reviewer"}),
+        ], role="worker", agent="mgr-a", env=mgr_a_env)
+        run_direct(self.sdir, [
+            call(1, "swarm", {"action": "add", "name": "bld-2", "brief": "b", "role": "builder"}),
+        ], role="worker", agent="mgr-b", env=mgr_b_env)
+
+        rev_a_env = self._worker_env("rev-a")
+        coord_rev_env = self._worker_env("coord-rev")
+        bld_1_env = self._worker_env("bld-1")
+
+        # tools/list visibility
+        rev_tools = run_direct(self.sdir, [req(1, "tools/list")], role="worker", agent="rev-a", env=rev_a_env)[0]["result"]["tools"]
+        bld_tools = run_direct(self.sdir, [req(1, "tools/list")], role="worker", agent="bld-1", env=bld_1_env)[0]["result"]["tools"]
+        self.assertEqual([t["name"] for t in rev_tools], ["post_message", "read_board", "flag_review"])
+        self.assertEqual([t["name"] for t in bld_tools], ["post_message", "read_board"])
+
+        # rev-a flags own-team sibling bld-1 (CUJ-5)
+        self.wake_mock.reset_mock()
+        ok_rev = run_direct(self.sdir, [call(1, "flag_review", {
+            "worker": "bld-1", "severity": "blocker", "summary": "null deref", "file": "a.py", "line_start": 5, "line_end": 9, "turn": 1,
+        })], role="worker", agent="rev-a", env=rev_a_env)
+        self.assertIs(ok_rev[0]["result"]["isError"], False, ok_rev)
+        self.assertEqual(payload(ok_rev[0])["reviewer_name"], "rev-a")
+
+        # mgr-a flags own child bld-1
+        ok_mgr = run_direct(self.sdir, [call(1, "flag_review", {"worker": "bld-1", "severity": "warn", "summary": "check"})],
+                            role="worker", agent="mgr-a", env=mgr_a_env)
+        self.assertIs(ok_mgr[0]["result"]["isError"], False, ok_mgr)
+
+        # coord-rev flags coord-bld (allowed), denied on mgr-a's bld-1
+        ok_crev = run_direct(self.sdir, [call(1, "flag_review", {"worker": "coord-bld", "severity": "note", "summary": "nit"})],
+                             role="worker", agent="coord-rev", env=coord_rev_env)
+        self.assertIs(ok_crev[0]["result"]["isError"], False, ok_crev)
+        bad_crev = run_direct(self.sdir, [call(1, "flag_review", {"worker": "bld-1", "severity": "note", "summary": "cross"})],
+                              role="worker", agent="coord-rev", env=coord_rev_env)
+        self.assertEqual(bad_crev[0]["error"]["code"], -32600)
+
+        # Cross-team, self, parent, and builder denials (EDGE-4)
+        for agent, env, target in [
+            ("rev-a", rev_a_env, "bld-2"),
+            ("rev-a", rev_a_env, "coord-bld"),
+            ("rev-a", rev_a_env, "mgr-a"),
+            ("rev-a", rev_a_env, "rev-a"),
+            ("mgr-a", mgr_a_env, "bld-2"),
+            ("bld-1", bld_1_env, "bld-1"),
+        ]:
+            resp = run_direct(self.sdir, [call(1, "flag_review", {"worker": target, "severity": "note", "summary": "x"})],
+                              role="worker", agent=agent, env=env)
+            self.assertEqual(resp[0]["error"]["code"], -32600, (agent, target, resp))
+
+        self.wake_mock.assert_not_called()
+
+        with SwarmStore(self.sdir / "board.db") as st:
+            self.assertEqual(len(st.list_review_flags("bld-1")), 2)
+            self.assertEqual(len(st.list_review_flags("coord-bld")), 1)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
