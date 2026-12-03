@@ -26,7 +26,7 @@ COMMAND_V_RE = re.compile(r"\bcommand\s+-v\s+([\w-]+)")
 ALLOWED_COMMAND_V = {"lean-runbook": {"hivectl"}, "build-loop": {"hivectl", "codex", "kiro-cli"}}
 ALLOWED = re.compile(r"^plugins/[^/]+/skills/[^/]+/references/(?:harness|version)-[^/]+\.md$")  # strict adapter paths
 # Antigravity hooks.json is scanned; Claude-only hooks/hooks.json and .claude-plugin manifests are not text-scanned
-# (swarmctl's mcpServers legitimately uses ${CLAUDE_PLUGIN_ROOT}); manifests get the key check below instead.
+# (hive's mcpServers legitimately uses ${CLAUDE_PLUGIN_ROOT}); manifests get the key check below instead.
 TEXT_GLOBS = ("skills/**/*.md", "agents/*.md", "templates/*.md", "rules/*.md", "hooks.json")
 BAD_KEYS = ("dependencies", "allowCrossMarketplaceDependenciesOn")
 

@@ -26,7 +26,7 @@ Always name each swarm after the project, feature, or epic being worked on (lowe
 
 For multi-slice epics, the `coordinator` can spawn `--role manager` workers (`coordinator → manager → leaf`, depth=1 only) that each run an independent leaf team (`planner|builder|reviewer|explorer`) sharing global `meta.max_concurrent` via round-robin scheduling:
 
-- **Async CLI-only managers:** Managers run with `--strict-mcp-config empty.json` and no `hivectl wait`; they spawn/manage their own leaf workers via CLI, exit their turn, and wake on `@<manager>` board mentions.
+- **Async CLI-only spawned managers:** Spawned Claude-runner managers run async CLI-only (`--strict-mcp-config empty.json`, no `hivectl wait`); they spawn/manage their own leaf workers via CLI, exit their turn, and wake on `@<manager>` board mentions. Direct MCP callers with manager tokens also have team-scoped `swarm` and `flag_review`.
 - **DB-backed AuthZ & isolation:** Managers can `add` leaf roles only (auto-sets `parent_worker`, rejects killed-name reuse), and `status`, `inspect`, `kill`, and `flag` only their own children. `wait`, `resume`, `--fork`, `--unsafe`, `--allow-subagents`, and `add --role manager` are denied for managers.
 - **Cascade teardown:** `hivectl kill <manager> --cascade` marks the manager `killing` first (blocking concurrent child `add`), captures & kills all live children, then kills the manager. `kill <manager>` without `--cascade` fails closed if any child is still live.
 
@@ -45,7 +45,7 @@ For multi-slice epics, the `coordinator` can spawn `--role manager` workers (`co
 | `post_message` | Post to the board (`text`, optional `sender`, optional `swarm`); `@worker-name` or `@all` wakes the target. |
 | `read_board` | Read messages (`since`, `limit`, `seqs`, `status`, optional `swarm`). |
 | `swarm_wait` | Block until a message for you arrives (`since`, `timeout_sec`, optional `swarm`; per-host default from config, e.g. `300s` for Claude hosts, `45s` when capped, and probes/restarts dead supervisors). Returns `timed_out` and `head_seq`. |
-| `flag_review` | Attach a non-blocking team-scoped review flag (`worker`, `severity`, `summary`, optional `file_path`, `line_start`, `line_end`, `turn`). |
+| `flag_review` | Attach a non-blocking team-scoped review flag (`worker`, `severity`, `summary`, optional `file`, `line_start`, `line_end`, `turn`). |
 
 ## CLI Subcommands
 
