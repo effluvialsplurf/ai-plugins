@@ -12,7 +12,7 @@ from .config import (
     resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
 from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, validate_ident
-from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
+from .supervisor import _capture_review_best_effort, _has_pending_work, _is_pid_alive, _kill_turn_no, _signal_pgid, ensure_supervisor, run_supervisor_loop
 from .ui import list_swarms, open_readonly_db, serve_ui
 from .watch import run_watch
 from .worktree import WorkspaceManager
@@ -352,6 +352,10 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 if _is_pid_alive(pid):
                     raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
         if w_curr["workspace_mode"] == "share":
+            _capture_review_best_effort(
+                store, repo_root, swarm_dir, name,
+                _kill_turn_no(store, name, int(w_curr["turn_count"])),
+            )
             wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=force,
                       branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
         return store.mark_killed(name)

@@ -21,7 +21,7 @@ _MAX_COMMITS = 100
 
 def _run_git(wt: Path, args: list[str], *, text: bool = True, timeout: float = GIT_TIMEOUT_SEC) -> subprocess.CompletedProcess[Any]:
     return subprocess.run(
-        ["git", "-C", str(wt), *args],
+        ["git", "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false", "-c", "diff.relative=false", "-C", str(wt), *args],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=text,
