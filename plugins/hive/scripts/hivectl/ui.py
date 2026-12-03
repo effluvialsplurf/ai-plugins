@@ -14,8 +14,7 @@ from .ui_spa import SPA_HTML
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 _TURN_LOG_RE = re.compile(r"\Aturn-([1-9][0-9]*)\.jsonl\Z")
-_DIFF_GIT_RE = re.compile(r"\Adiff --git a/(.*) b/(.*)\Z")
-_HUNK_RE = re.compile(r"\A@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HUNK_RE = re.compile(r"\A@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _MAX_INT, _INITIAL_MSG_LIMIT, _MAX_EVENT_TEXT = (1 << 63) - 1, 200, 32768
 _SPA_HTML = SPA_HTML
 
@@ -638,27 +637,36 @@ def _resolve_confined_review_diff(swarm_dir: Path | str, worker_name: str, diff_
     return diff_file
 
 
-def _split_diff_sections(diff_text: str) -> list[tuple[str, list[str]]]:
-    """Split unified diff into `(file_path, lines)` sections."""
+def _split_diff_sections(diff_text: str) -> list[tuple[frozenset[str], list[str]]]:
+    """Split unified diff into `(candidate_paths, lines)` sections."""
     sections: list[list[str]] = []
     for line in diff_text.splitlines(keepends=True):
         if line.startswith("diff --git ") or not sections:
             sections.append([line])
         else:
             sections[-1].append(line)
-    out: list[tuple[str, list[str]]] = []
+    out: list[tuple[frozenset[str], list[str]]] = []
     for sec in sections:
-        fpath = ""
-        m = _DIFF_GIT_RE.match(sec[0].rstrip("\r\n"))
-        if m:
-            a_p, b_p = m.group(1), m.group(2)
-            fpath = a_p if b_p == "/dev/null" else b_p
-        if not fpath or fpath == "dev/null":
-            for ln in sec:
-                if ln.startswith("+++ b/"):
-                    fpath = ln[6:].rstrip("\r\n")
+        paths: set[str] = set()
+        for ln in sec:
+            if ln.startswith("@@ "):
+                break
+            s = ln.rstrip("\r\n")
+            for pfx in ("--- a/", "+++ b/", "rename from ", "rename to "):
+                if s.startswith(pfx):
+                    paths.add(s[len(pfx) :])
                     break
-        out.append((fpath, sec))
+        if not paths and sec[0].startswith("diff --git a/"):
+            rest = sec[0].rstrip("\r\n")[len("diff --git a/") :]
+            mid = (len(rest) - 3) // 2
+            if len(rest) >= 3 and (len(rest) - 3) % 2 == 0 and rest[mid : mid + 3] == " b/" and rest[:mid] == rest[mid + 3 :]:
+                paths.add(rest[:mid])
+            elif " b/" in rest:
+                ap, bp = rest.split(" b/", 1)
+                paths.update((ap, bp))
+        paths.discard("dev/null")
+        paths.discard("/dev/null")
+        out.append((frozenset(paths), sec))
     return out
 
 
@@ -675,10 +683,16 @@ def _filter_section_hunks(lines: list[str], file_flags: list[Mapping[str, Any]])
         if m:
             if cur_hunk is not None:
                 hunks.append((cur_start, cur_end, cur_hunk))
-            ns = int(m.group(1))
-            nc = int(m.group(2)) if m.group(2) is not None else 1
-            cur_start = ns
-            cur_end = ns if nc == 0 else ns + nc - 1
+            os_ = int(m.group(1))
+            oc = int(m.group(2)) if m.group(2) is not None else 1
+            ns = int(m.group(3))
+            nc = int(m.group(4)) if m.group(4) is not None else 1
+            if ns == 0 and nc == 0:
+                cur_start = os_
+                cur_end = os_ if oc == 0 else os_ + oc - 1
+            else:
+                cur_start = ns
+                cur_end = ns if nc == 0 else ns + nc - 1
             cur_hunk = [ln]
         elif cur_hunk is not None:
             cur_hunk.append(ln)
@@ -709,8 +723,8 @@ def filter_diff_by_flags(diff_text: str, flags: list[Mapping[str, Any]]) -> str:
         fp = str(f.get("file_path") or "").strip()
         by_file.setdefault(fp, []).append(f)
     kept_sections: list[str] = []
-    for fpath, sec_lines in _split_diff_sections(diff_text):
-        matched = by_file.get(fpath)
+    for paths, sec_lines in _split_diff_sections(diff_text):
+        matched = [f for p in paths for f in by_file.get(p, ())]
         if not matched:
             continue
         filtered = _filter_section_hunks(sec_lines, matched)
@@ -929,12 +943,15 @@ class SwarmUIRequestHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self._send_json(403, {"error": "invalid_worker_name"}, head_only=head_only)
                 turn_s = q.get("turn", [None])[0]
-                if turn_s is not None and not turn_s.isdigit():
-                    return self._send_json(400, {"error": "invalid_query_param"}, head_only=head_only)
+                turn_val: int | None = None
+                if turn_s is not None and turn_s != "":
+                    if not turn_s.isdigit():
+                        return self._send_json(400, {"error": "invalid_query_param"}, head_only=head_only)
+                    turn_val = int(turn_s)
                 flagged = _parse_bool_flag(q.get("flagged_only", [None])[0], "flagged_only")
                 target_dir = self._resolve_target_swarm(q.get("swarm", [None])[0])
                 res = read_worker_review_diff(
-                    target_dir, w_name, turn=int(turn_s) if turn_s is not None else None, flagged_only=flagged,
+                    target_dir, w_name, turn=turn_val, flagged_only=flagged,
                 )
                 return self._send_json(200, res, head_only=head_only)
         except PermissionError as exc:

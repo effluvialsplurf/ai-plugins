@@ -512,8 +512,44 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
             shutil.rmtree(self.swarm_dir / "reviews")
             (self.swarm_dir / "reviews").symlink_to(outside_d)
             self.assertEqual(self._request(port, "GET", "/api/reviews/alpha/diff?token=difftok")[0], 403)
+            # Empty ?turn= defaults to latest turn; SQLite diff_relpath traversal -> 403
+            (self.swarm_dir / "reviews").unlink()
+            (self.swarm_dir / "reviews" / "beta").mkdir(parents=True, exist_ok=True)
+            (self.swarm_dir / "reviews" / "beta" / "turn-1.diff").write_text(diff_t0, encoding="utf-8")
+            c_emp, _, r_emp = self._request(port, "GET", "/api/reviews/beta/diff?turn=&token=difftok")
+            self.assertEqual((c_emp, json.loads(r_emp.decode("utf-8"))["turn_no"]), (200, 1))
+            with SwarmStore(self.swarm_dir / "board.db") as st:
+                st.record_review_snapshot("beta", 2, head_sha="hbad", diff_relpath="../secret.diff", diff_bytes=6)
+            self.assertEqual(self._request(port, "GET", "/api/reviews/beta/diff?turn=2&token=difftok")[0], 403)
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_filter_diff_by_flags_edge_cases(self) -> None:
+        from hivectl.ui import filter_diff_by_flags
+
+        diff_multi = (
+            "diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+            "diff --git a/del.py b/del.py\ndeleted file mode 100644\n--- a/del.py\n+++ /dev/null\n"
+            "@@ -1,3 +0,0 @@\n-a\n-b\n-c\n"
+            "diff --git a/mid.py b/mid.py\n--- a/mid.py\n+++ b/mid.py\n"
+            "@@ -9,2 +9,0 @@\n-x\n-y\n"
+            "@@ -30,2 +28,3 @@\n keep\n+add\n"
+        )
+        # Renamed file matched via old.py or new.py, omitted ',1' hunk, single-line line_end=0
+        f_old = filter_diff_by_flags(diff_multi, [{"file_path": "old.py", "line_start": 1, "line_end": 0}])
+        self.assertIn("rename to new.py", f_old)
+        self.assertNotIn("del.py", f_old)
+        f_new = filter_diff_by_flags(diff_multi, [{"file_path": "new.py", "line_start": 1, "line_end": 0}])
+        self.assertEqual(f_old, f_new)
+        # Whole-file deletion (@@ -1,3 +0,0 @@) matched by line flag on old range
+        f_del = filter_diff_by_flags(diff_multi, [{"file_path": "del.py", "line_start": 2, "line_end": 0}])
+        self.assertIn("+++ /dev/null", f_del)
+        self.assertNotIn("mid.py", f_del)
+        # Mid-file deletion (@@ -9,2 +9,0 @@) matched at line 9 without pulling second hunk
+        f_mid = filter_diff_by_flags(diff_multi, [{"file_path": "mid.py", "line_start": 9, "line_end": 0}])
+        self.assertIn("-x", f_mid)
+        self.assertNotIn("+add", f_mid)
 
 
 if __name__ == "__main__":
