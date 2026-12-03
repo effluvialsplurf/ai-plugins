@@ -942,6 +942,34 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(self.store.get_worker("w-giterr")["state"], "killed")  # type: ignore[index]
         self.assertFalse(wt_err.exists())
 
+    def test_auto_review_capture_on_max_turns_clean_exit(self) -> None:
+        _git(self.root, "init", "-b", "main")
+        (self.root / "m.txt").write_text("0\n", encoding="utf-8")
+        _git(self.root, "add", "m.txt")
+        _git(self.root, "commit", "-m", "init")
+
+        self.store.init_swarm("default", str(self.root), max_concurrent=1, max_turns=1)
+        wm = WorkspaceManager()
+        wt, branch, owned = wm.create_v2(self.root, self.swarm_dir, "w-max1", "share", swarm_id="default")
+        self.store.add_worker(
+            "w-max1", "single turn", workspace_mode="share", workspace_path=str(wt),
+            branch_name=branch, branch_owned=int(owned),
+        )
+        fac = self._stream_stub(
+            "import subprocess\n"
+            "wt = os.getcwd()\n"
+            "open(os.path.join(wt, 'm.txt'), 'w').write('max1\\n')\n"
+            "subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@e.c', '-c', 'commit.gpgsign=false', 'commit', '-am', 'm1'], cwd=wt, check=True, stdout=subprocess.DEVNULL)\n"
+            "emit({'type':'system','subtype':'init','session_id':'s-max1'})\n"
+            "emit({'type':'result','result':'done'})\n"
+        )
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01, adapter_factory=fac)
+        self.assertEqual(self.store.get_worker("w-max1")["state"], "stopped")  # type: ignore[index]
+        snaps = self.store.list_review_snapshots("w-max1")
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0]["turn_no"], 1)
+        self.assertIn("max1", (self.swarm_dir / snaps[0]["diff_relpath"]).read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

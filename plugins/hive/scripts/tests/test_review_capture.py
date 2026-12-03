@@ -149,6 +149,52 @@ class TestReviewCapture(unittest.TestCase):
         self.assertIsNone(snap)
         self.assertEqual(self.store.list_review_snapshots("bld-4"), [])
 
+    def test_tracked_oversize_shrunk_base_budget_zero_newline_and_symlink(self) -> None:
+        # 1. Tracked >512 KB base file shrunk to 10 bytes: base_sha blob size checked unconditionally
+        (self.repo / "0_huge_base.txt").write_bytes((b"z" * 100 + b"\n") * 6000)
+        _git(self.repo, "add", "0_huge_base.txt")
+        _git(self.repo, "commit", "-m", "huge base")
+        self.base_sha = _git(self.repo, "rev-parse", "HEAD")
+
+        wt = self._add_share_worker("bld-5")
+        (wt / "0_huge_base.txt").write_text("shrunk\n", encoding="utf-8")
+        _git(wt, "commit", "-am", "shrink")
+
+        # Also add a file that is truncated by MAX_SNAPSHOT_BYTES + following files when budget == 0
+        from hivectl import review_capture as rc
+        (wt / "first.txt").write_text(("a" * 50 + "\n") * 20, encoding="utf-8")
+        (wt / "second.txt").write_text("b1\nb2\n", encoding="utf-8")
+        (wt / "untracked_after.txt").write_text("u1\n", encoding="utf-8")
+        _git(wt, "add", "first.txt", "second.txt")
+        _git(wt, "commit", "-m", "more files")
+
+        with mock.patch.object(rc, "MAX_SNAPSHOT_BYTES", 350):
+            snap = capture_worker_review(self.store, self.repo, self.hive_dir, "bld-5", 1)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap["truncated"], 1)
+        files = {f["path"]: f for f in json.loads(snap["files_json"])}
+        self.assertTrue(files["0_huge_base.txt"]["truncated"])
+        self.assertTrue(files["second.txt"]["truncated"])
+        self.assertTrue(files["untracked_after.txt"]["truncated"])
+        diff_text = (self.hive_dir / snap["diff_relpath"]).read_text(encoding="utf-8")
+        self.assertIn("exceeds 512 KB cap", diff_text)
+        # Newline-safe truncation: every 'diff --git ' starts at line start
+        for idx in range(1, len(diff_text)):
+            if diff_text.startswith("diff --git ", idx):
+                self.assertEqual(diff_text[idx - 1], "\n")
+
+        # 2. Symlinked reviews/ directory rejected cleanly
+        wt6 = self._add_share_worker("bld-sym")
+        (wt6 / "app.py").write_text("print('v3')\n", encoding="utf-8")
+        import shutil
+        shutil.rmtree(self.hive_dir / "reviews")
+        target = self.root / "outside"
+        target.mkdir()
+        (self.hive_dir / "reviews").symlink_to(target)
+        self.assertIsNone(capture_worker_review(self.store, self.repo, self.hive_dir, "bld-sym", 1))
+        self.assertEqual(list(target.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

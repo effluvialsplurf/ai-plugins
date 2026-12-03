@@ -172,6 +172,8 @@ def _finish_turn(
         except ValueError: pass
     if n >= max_turns:
         store.mark_stopped(name, dmax, error=f"Reached max_turns ({max_turns})")
+        if hive_dir:
+            _capture_review_best_effort(store, repo_root, hive_dir, name, n)
         return _alert(store, "circuit-breaker", f"worker {name} halted: reached max_turns ({max_turns})", tok)
     store.complete_turn(name, dmax, session_id=res.session_id or t.sid)
     if hive_dir:

@@ -76,8 +76,15 @@ def _is_binary_prefix(path: Path) -> bool:
 def _truncate_utf8(data: bytes, limit: int) -> bytes:
     if len(data) <= limit:
         return data
-    sliced = data[:limit]
-    return sliced.decode("utf-8", errors="ignore").encode("utf-8")
+    if limit <= 0:
+        return b""
+    if limit == 1:
+        return b"\n"
+    valid = data[: limit - 1].decode("utf-8", errors="ignore").encode("utf-8")
+    nl = valid.rfind(b"\n")
+    if nl != -1:
+        return valid[: nl + 1]
+    return valid + b"\n"
 
 
 def _truncation_notice(rel_path: str, reason: str) -> bytes:
@@ -108,7 +115,7 @@ def _format_untracked_diff(rel_path: str, raw: bytes) -> tuple[bytes, int]:
 def _collect_commits(wt: Path, base_sha: str, head_sha: str) -> list[dict[str, str]]:
     if not base_sha or not head_sha or base_sha == head_sha:
         return []
-    res = _run_git(wt, ["log", f"--format=%H%x1f%s%x1f%aI", f"-n{_MAX_COMMITS}", f"{base_sha}..{head_sha}"], text=True)
+    res = _run_git(wt, ["log", f"--format=%H%x1f%aI%x1f%s", f"-n{_MAX_COMMITS}", f"{base_sha}..{head_sha}"], text=True)
     if res.returncode != 0:
         return []
     commits: list[dict[str, str]] = []
@@ -117,7 +124,7 @@ def _collect_commits(wt: Path, base_sha: str, head_sha: str) -> list[dict[str, s
             continue
         parts = line.split("\x1f", 2)
         if len(parts) == 3:
-            commits.append({"sha": parts[0], "subject": parts[1], "author_time": parts[2]})
+            commits.append({"sha": parts[0], "subject": parts[2], "author_time": parts[1]})
     return commits
 
 
@@ -148,9 +155,14 @@ def _collect_tracked(
             files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": True, "untracked": False, "truncated": False})
             continue
 
+        if budget <= 0:
+            snap_truncated = True
+            files.append({"path": rel_path, "added": added, "deleted": deleted, "binary": False, "untracked": False, "truncated": True})
+            continue
+
         wt_size = _regular_file_size(wt / rel_path) or 0
         head_size = _git_blob_size(wt, f"{head_sha}:{rel_path}")
-        base_size = _git_blob_size(wt, f"{base_sha}:{rel_path}") if wt_size == 0 and head_size == 0 else 0
+        base_size = _git_blob_size(wt, f"{base_sha}:{rel_path}")
         if max(wt_size, head_size, base_size) > MAX_FILE_BYTES:
             snap_truncated = True
             files.append({"path": rel_path, "added": added, "deleted": deleted, "binary": False, "untracked": False, "truncated": True})
@@ -204,6 +216,10 @@ def _collect_untracked(
         if _is_binary_prefix(full):
             files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": True, "untracked": True, "truncated": False})
             continue
+        if budget <= 0:
+            snap_truncated = True
+            files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": False, "untracked": True, "truncated": True})
+            continue
         if fsize > MAX_FILE_BYTES:
             snap_truncated = True
             files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": False, "untracked": True, "truncated": True})
@@ -237,11 +253,13 @@ def _write_diff_atomic(hive_dir: Path, worker_name: str, turn_no: int, diff_byte
     reviews_dir = hive_dir / "reviews"
     if reviews_dir.is_symlink():
         raise OSError(f"Refusing symlinked reviews directory: {reviews_dir}")
-    reviews_dir.mkdir(parents=True, exist_ok=True)
+    reviews_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(reviews_dir, 0o700)
     worker_dir = reviews_dir / worker_name
     if worker_dir.is_symlink():
         raise OSError(f"Refusing symlinked worker review directory: {worker_dir}")
-    worker_dir.mkdir(parents=True, exist_ok=True)
+    worker_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(worker_dir, 0o700)
 
     dest = worker_dir / f"turn-{turn_no}.diff"
     tmp_path: Path | None = None
@@ -274,6 +292,9 @@ def capture_worker_review(
     _ = repo_root
     try:
         validate_ident(worker_name, "worker")
+        t_no = int(turn_no)
+        if t_no < 0:
+            raise ValueError("turn_no must be >= 0")
         w = store.get_worker(worker_name)
         if w is None or w.get("workspace_mode") != "share":
             return None
@@ -292,10 +313,10 @@ def capture_worker_review(
         u_files, u_chunks, _, u_trunc = _collect_untracked(wt, budget)
 
         diff_bytes = b"".join(t_chunks + u_chunks)
-        diff_relpath = _write_diff_atomic(Path(hive_dir), worker_name, int(turn_no), diff_bytes)
+        diff_relpath = _write_diff_atomic(Path(hive_dir), worker_name, t_no, diff_bytes)
         return store.record_review_snapshot(
             worker_name,
-            int(turn_no),
+            t_no,
             base_sha=base_sha,
             head_sha=head_sha,
             branch_name=branch_name,
