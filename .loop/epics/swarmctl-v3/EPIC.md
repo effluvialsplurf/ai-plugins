@@ -1,0 +1,53 @@
+# Epic Ledger: Hive (`swarmctl-v3`) — Manager Teams, Auto-Review UI & Rename
+
+Read this file first after compaction or when dispatching/merging any slice. Keep total file ≤150 lines.
+
+- **Epic Slug:** `swarmctl-v3`
+- **Design Suite:** `docs/designs/swarmctl-v3/{design.md,tech-plan.md,spec.md}` (`Status: Approved`)
+- **Integration Branch:** `epic/swarmctl-v3` (branched from `main`)
+- **Quiet Gate:** `tools/gate.sh` (fast: `tools/gate.sh --fast`)
+- **Project Rigor Rules:** Python 3.9+ stdlib only (0 third-party deps); inline vanilla SPA (`ui_spa.py`); loopback-only UI (`127.0.0.1`/`::1`/`localhost`), `mode=ro` SQLite, `hmac.compare_digest` auth; `tools/check_agnostic.py` clean; `install.sh` zero hardcoded plugin/skill names; `MIN_TESTS` ≥230 (278+ baseline); `tools/bump_version.py --check --check-changed` green.
+
+## 1. Epic Goal & Locked Design Rulings
+Seeded directly from `docs/designs/swarmctl-v3/{design.md,tech-plan.md,spec.md}` (`ADR-1`..`ADR-5`, `INV-1`..`INV-8`):
+
+| ID | Ruling | Rationale |
+|---|---|---|
+| E1 | **Strict 2-level hierarchy (`ADR-1`, `INV-1`..`INV-4`, `T1`)**: `coordinator → manager → leaf` (depth=1). Async CLI-only managers (`--strict-mcp-config empty.json`, no `hivectl wait`, wake on `@<manager>`); DB-backed `workers.role` AuthZ; freeze manager before `--cascade`; round-robin `rr_cursor` across `['', mgrs...]`; serialized `@coordinator` merges. | Eliminates single-coordinator bottleneck without slot deadlocks, recursive spawning, or concurrent merge races. |
+| E2 | **Zero-token automated Review capture & UI (`ADR-3`, `ADR-4`, `INV-5`..`INV-7`, `T3`, `T4`)**: Supervisor auto-captures `share`-only diffs/commits on turn exit & post-reap/pre-`kill` (bounded `512 KB/file`, `2 MB/snap`, `0600`); `inherit` excluded; killed worker name reuse forbidden; existing reviewers attach non-blocking `hivectl flag` / `flag_review`; 5th read-only `Review` tab with **Flagged Only** filter & `v2` fallback. | Full worker code visibility after worktree cleanup with 0 extra LLM tokens and 0 workflow blocking. |
+| E3 | **Hive / `hivectl` rename (`ADR-5`, `INV-8`, `T2`)**: `plugins/swarmctl` → `plugins/hive` (`v0.4.0`), CLI `scripts/bin/hivectl` + package `scripts/hivectl/` (preserving `install.sh` zero-hardcoded-names), deprecated `swarmctl` shim, per-layer `"swarmctl"`→`"hive"` config merge, fail-closed `.swarm/` (`mv .swarm .hive`), rename-safe `tools/bump_version.py`. | Avoids `hive` PATH collisions (Apache Hive, `rllm-org/hive`) while keeping `tools/gate.sh` green on every slice. |
+
+## 2. Shared Contracts Registry
+Canonical files, types, schemas, and entrypoints (`(planned)` until merged into `epic/swarmctl-v3`):
+
+- `plugins/hive/scripts/bin/hivectl`, `tools/bump_version.py` — v0.4.0 layout & rename-safe gate *(planned: `SLICE-1`)*
+- `config.py::load_config`, `cli.py::resolve_hive_dir` — per-layer `"swarmctl"`→`"hive"` merge, `ROLES += manager`, `HIVE_*`/`SWARMCTL_*` env resolver, fail-closed `.swarm/` *(planned: `SLICE-2`)*
+- `store.py::SwarmStore` — v3 schema (`workers.{parent_worker,role,task_summary,base_sha}`, `meta.rr_cursor`, `review_snapshots`, `review_flags`), RR claim, no killed-name reuse *(planned: `SLICE-4`)*
+- `review_capture.py::capture_worker_review` — bounded `share`-only capture (`INV-5`) & locked JSON schemas *(planned: `SLICE-7`)*
+- `ui.py` — `GET /api/reviews`, `GET /api/reviews/<worker>/diff` *(planned: `SLICE-8`)*
+
+## 3. Slice Board (≤3 commits / ≤600 LOC per slice; cap ≤3 concurrent)
+
+| # | Slice Slug | Wave | Worker | Status | Est. Size | Depends On | Builder / Reviewer | Branch |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `hive-rename-core` | 1 | `slice-rename-core` | Queued | 3c / ~450L | none | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/hive-rename-core` |
+| 2 | `hive-rename-compat` | 2 | `slice-rename-compat` | Queued | 2c / ~380L | #1 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/hive-rename-compat` |
+| 3 | `hive-repo-tools-docs` | 2 | `slice-repo-tools-docs` | Queued | 2c / ~320L | #1 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/hive-repo-tools-docs` |
+| 4 | `hive-schema-v3` | 2 | `slice-schema-v3` | Queued | 2c / ~380L | #1 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/hive-schema-v3` |
+| 5 | `manager-authz-cli` | 3 | `slice-mgr-cli` | Queued | 3c / ~460L | #2, #4 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/manager-authz-cli` |
+| 6 | `manager-authz-mcp` | 3 | `slice-mgr-mcp` | Queued | 2c / ~340L | #4 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/manager-authz-mcp` |
+| 7 | `auto-review-capture` | 3 | `slice-review-capture` | Queued | 2c / ~450L | #4 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/auto-review-capture` |
+| 8 | `review-ui-api` | 3 | `slice-review-api` | Queued | 2c / ~320L | #4 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/review-ui-api` |
+| 9 | `review-ui-spa` | 4 | `slice-review-spa` | Queued | 2c / ~360L | #8 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/review-ui-spa` |
+| 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Queued | 2c / ~280L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/prekill-capture-e2e` |
+| 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Queued | 2c / ~260L | #3, #5 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/lean-runbook-manager-epic` |
+
+## 4. Unforeseen Work / Discovery Inbox
+Logged by Slice Workers instead of scope-creeping their active slice. Triage with the user.
+
+| ID | From Slice | Discovery / Unexpected Coupling | Disposition |
+|---|---|---|---|
+| — | — | *(none yet)* | — |
+
+## 5. Merge & Verification Log
+- `2026-12-03` initialized `epic/swarmctl-v3` from `main` (seeded from `docs/designs/swarmctl-v3/spec.md`)
