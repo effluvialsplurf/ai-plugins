@@ -15,6 +15,8 @@ UNAUTH_SENDERS = frozenset({"coordinator", "system", "human"})
 VALID_STATES = frozenset({"waiting", "working", "killing", "stopped", "killed"})
 VALID_WORKSPACE_MODES = frozenset({"inherit", "share"})
 VALID_PERMISSION_MODES = frozenset({"readonly", "edit", "unsafe"})
+VALID_ROLES = frozenset({"manager", "planner", "builder", "reviewer", "explorer"})
+VALID_FLAG_SEVERITIES = frozenset({"blocker", "warn", "note"})
 MAX_SEED_BYTES = 4096
 
 _META_V2_COLS = (
@@ -22,6 +24,7 @@ _META_V2_COLS = (
     ("rate_limited_at", "TEXT DEFAULT ''"), ("rate_limited_until", "TEXT DEFAULT ''"),
     ("rate_limit_reason", "TEXT DEFAULT ''"),
 )
+_META_V3_COLS = (("rr_cursor", "TEXT NOT NULL DEFAULT ''"),)
 _WORKER_V2_COLS = (
     ("timeout_sec", "REAL DEFAULT 1800.0"), ("stall_timeout_sec", "REAL DEFAULT 180.0"),
     ("branch_owned", "INTEGER DEFAULT 1"), ("allow_write_json", "TEXT DEFAULT '[]'"),
@@ -29,12 +32,19 @@ _WORKER_V2_COLS = (
     ("turn_start_seq", "INTEGER DEFAULT 0"), ("log_offset", "INTEGER DEFAULT 0"),
     ("last_activity_at", "TEXT DEFAULT ''"),
 )
+_WORKER_V3_COLS = (
+    ("parent_worker", "TEXT NOT NULL DEFAULT ''"),
+    ("role", "TEXT NOT NULL DEFAULT 'builder'"),
+    ("task_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("base_sha", "TEXT NOT NULL DEFAULT ''"),
+)
 _SCHEMA_STMTS = (
     """CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK(id = 1), swarm_id TEXT NOT NULL,
       title TEXT DEFAULT '', repo_root TEXT NOT NULL, default_runner TEXT DEFAULT 'claude',
       default_model TEXT DEFAULT '', max_concurrent INTEGER DEFAULT 4, max_turns INTEGER DEFAULT 25,
       worktree_root TEXT DEFAULT '', supervisor_version INTEGER DEFAULT 2,
-      rate_limited_at TEXT DEFAULT '', rate_limited_until TEXT DEFAULT '', rate_limit_reason TEXT DEFAULT '')""",
+      rate_limited_at TEXT DEFAULT '', rate_limited_until TEXT DEFAULT '', rate_limit_reason TEXT DEFAULT '',
+      rr_cursor TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS workers (name TEXT PRIMARY KEY, runner TEXT NOT NULL, model TEXT DEFAULT '',
       state TEXT NOT NULL CHECK(state IN ('waiting','working','killing','stopped','killed')),
       workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('inherit','share')),
@@ -45,7 +55,9 @@ _SCHEMA_STMTS = (
       pid INTEGER, last_error TEXT DEFAULT '', updated_at TEXT NOT NULL,
       timeout_sec REAL DEFAULT 1800.0, stall_timeout_sec REAL DEFAULT 180.0, branch_owned INTEGER DEFAULT 1,
       allow_write_json TEXT DEFAULT '[]', allow_subagents INTEGER DEFAULT 0, turn_started_at TEXT DEFAULT '',
-      turn_start_seq INTEGER DEFAULT 0, log_offset INTEGER DEFAULT 0, last_activity_at TEXT DEFAULT '')""",
+      turn_start_seq INTEGER DEFAULT 0, log_offset INTEGER DEFAULT 0, last_activity_at TEXT DEFAULT '',
+      parent_worker TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'builder',
+      task_summary TEXT NOT NULL DEFAULT '', base_sha TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
       body TEXT NOT NULL, mentions_json TEXT NOT NULL, created_at TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS turn_usage (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,6 +67,17 @@ _SCHEMA_STMTS = (
       cost_usd REAL DEFAULT 0.0, duration_ms INTEGER DEFAULT 0,
       exit_code INTEGER DEFAULT 0, created_at TEXT NOT NULL,
       UNIQUE(worker_name, turn_no))""",
+    """CREATE TABLE IF NOT EXISTS review_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT,
+      worker_name TEXT NOT NULL, turn_no INTEGER NOT NULL,
+      base_sha TEXT DEFAULT '', head_sha TEXT DEFAULT '', branch_name TEXT DEFAULT '',
+      commit_count INTEGER DEFAULT 0, commits_json TEXT DEFAULT '[]', files_json TEXT DEFAULT '[]',
+      diff_relpath TEXT DEFAULT '', diff_bytes INTEGER DEFAULT 0, truncated INTEGER DEFAULT 0,
+      captured_at TEXT NOT NULL, UNIQUE(worker_name, turn_no))""",
+    """CREATE TABLE IF NOT EXISTS review_flags (id INTEGER PRIMARY KEY AUTOINCREMENT,
+      worker_name TEXT NOT NULL, reviewer_name TEXT NOT NULL,
+      turn_no INTEGER DEFAULT 0, severity TEXT NOT NULL CHECK(severity IN ('blocker','warn','note')),
+      file_path TEXT DEFAULT '', line_start INTEGER DEFAULT 0, line_end INTEGER DEFAULT 0,
+      summary TEXT NOT NULL, created_at TEXT NOT NULL)""",
     """CREATE VIEW IF NOT EXISTS worker_usage_totals AS
       SELECT worker_name, COUNT(*) AS turns,
         COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -140,7 +163,8 @@ class SwarmStore:
     def _migrate(self, conn: sqlite3.Connection) -> None:
         for stmt in _SCHEMA_STMTS:
             conn.execute(stmt)
-        if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 2:
+        ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if ver < 2:
             added_sup_ver = False
             for tbl, cols in (("meta", _META_V2_COLS), ("workers", _WORKER_V2_COLS)):
                 existing = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
@@ -152,6 +176,13 @@ class SwarmStore:
             if added_sup_ver:
                 conn.execute("UPDATE meta SET supervisor_version = 1")
             conn.execute("PRAGMA user_version = 2")
+        if ver < 3:
+            for tbl, cols in (("meta", _META_V3_COLS), ("workers", _WORKER_V3_COLS)):
+                existing = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                for col, cdef in cols:
+                    if col not in existing:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {cdef}")
+            conn.execute("PRAGMA user_version = 3")
 
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -263,7 +294,8 @@ class SwarmStore:
                    workspace_mode: str = "inherit", workspace_path: str = "", branch_name: str = "",
                    permission_mode: str | None = None, fork_from: str | None = None, sender: str = "coordinator",
                    timeout_sec: float = 1800.0, stall_timeout_sec: float = 180.0, branch_owned: bool | int = 1,
-                   allow_write: Iterable[str] | None = None, allow_subagents: bool | int = 0) -> dict[str, Any]:
+                   allow_write: Iterable[str] | None = None, allow_subagents: bool | int = 0,
+                   parent_worker: str = "", role: str = "builder", base_sha: str = "") -> dict[str, Any]:
         validate_ident(name, "worker")
         if not isinstance(brief, str) or not brief.strip():
             raise ValueError("Worker brief must be non-empty")
@@ -276,6 +308,17 @@ class SwarmStore:
         resolved_perm = permission_mode or ("readonly" if workspace_mode == "inherit" else "edit")
         if resolved_perm not in VALID_PERMISSION_MODES:
             raise ValueError(f"Invalid permission_mode: {resolved_perm!r}")
+        if not isinstance(role, str) or role not in VALID_ROLES:
+            raise ValueError(f"Invalid worker role: {role!r}")
+        if not isinstance(parent_worker, str):
+            raise ValueError("parent_worker must be a string")
+        parent_name = parent_worker.strip()
+        if parent_name and role == "manager":
+            raise ValueError("Manager workers cannot have a parent_worker (depth=1 only)")
+        if not isinstance(base_sha, str):
+            raise ValueError("base_sha must be a string")
+        base_sha_str = base_sha.strip()
+        task_summary = (brief.strip().splitlines()[0].strip())[:140]
         t_sec = _pos_finite(timeout_sec, "timeout_sec")
         s_sec = _pos_finite(stall_timeout_sec, "stall_timeout_sec")
         if isinstance(allow_write, (str, bytes)):
@@ -288,10 +331,14 @@ class SwarmStore:
         with self._write_tx() as conn:
             meta = self.get_meta()
             existing = conn.execute("SELECT state FROM workers WHERE name = ?", (name,)).fetchone()
-            if existing is not None and existing["state"] != "killed":
-                raise ValueError(f"Worker {name!r} already exists in state {existing['state']!r}")
             if existing is not None:
-                conn.execute("DELETE FROM turn_usage WHERE worker_name = ?", (name,))
+                raise ValueError(f"Worker {name!r} already exists in state {existing['state']!r}")
+            if parent_name:
+                p_row = self._require_worker_row(conn, parent_name)
+                if p_row["state"] in ("killing", "killed"):
+                    raise ValueError(f"Cannot attach child to parent {parent_name!r} in state {p_row['state']!r}")
+                if p_row["role"] != "manager":
+                    raise ValueError(f"Parent worker {parent_name!r} must have role 'manager', got {p_row['role']!r}")
             resolved_runner = runner or meta["default_runner"]
             resolved_path = (workspace_path or meta["repo_root"]) if workspace_mode == "inherit" else workspace_path
             resolved_model = meta["default_model"] if model is None else model
@@ -308,14 +355,16 @@ class SwarmStore:
                         transcript_seed = self.get_transcript_seed(fork_from, max_bytes=MAX_SEED_BYTES)
             now = _now_iso()
             conn.execute(
-                """INSERT OR REPLACE INTO workers (name, runner, model, state, workspace_mode, workspace_path,
+                """INSERT INTO workers (name, runner, model, state, workspace_mode, workspace_path,
                   branch_name, permission_mode, session_id, fork_session_id, transcript_seed, worker_token,
                   last_seen_seq, turn_count, pid, last_error, updated_at, timeout_sec, stall_timeout_sec,
-                  branch_owned, allow_write_json, allow_subagents, turn_started_at, turn_start_seq, log_offset, last_activity_at)
-                VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, '', ?, ?, ?, 0, 0, NULL, '', ?, ?, ?, ?, ?, ?, '', 0, 0, '')""",
+                  branch_owned, allow_write_json, allow_subagents, turn_started_at, turn_start_seq, log_offset, last_activity_at,
+                  parent_worker, role, task_summary, base_sha)
+                VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, '', ?, ?, ?, 0, 0, NULL, '', ?, ?, ?, ?, ?, ?, '', 0, 0, '', ?, ?, ?, ?)""",
                 (name, resolved_runner, resolved_model, workspace_mode, resolved_path, branch_name,
                  resolved_perm, fork_session_id, transcript_seed, secrets.token_urlsafe(24), now,
-                 t_sec, s_sec, int(bool(branch_owned)), json.dumps(allow_list), int(bool(allow_subagents))),
+                 t_sec, s_sec, int(bool(branch_owned)), json.dumps(allow_list), int(bool(allow_subagents)),
+                 parent_name, role, task_summary, base_sha_str),
             )
             body = brief if name in parse_mentions(brief) else f"@{name} {brief}"
             cur = conn.execute("INSERT INTO messages (sender, body, mentions_json, created_at) VALUES (?, ?, ?, ?)",
@@ -388,20 +437,44 @@ class SwarmStore:
                 return []
             head_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()[0])
             rows = conn.execute(
-                """SELECT w.name, MIN(m.seq) AS first_unread_seq FROM workers w
+                """SELECT w.name, w.parent_worker, MIN(m.seq) AS first_unread_seq FROM workers w
                 JOIN messages m ON m.seq > w.last_seen_seq AND m.sender != w.name
                 WHERE w.state IN ('waiting', 'stopped') AND w.turn_count < ?
                   AND EXISTS (SELECT 1 FROM json_each(m.mentions_json) j WHERE j.value = w.name OR j.value = 'all')
-                GROUP BY w.name ORDER BY first_unread_seq ASC, w.name ASC LIMIT ?""",
-                (int(meta["max_turns"]), slots),
+                GROUP BY w.name ORDER BY first_unread_seq ASC, w.name ASC""",
+                (int(meta["max_turns"]),),
             ).fetchall()
-            now, claimed = _now_iso(), []
+            if not rows:
+                return []
+            buckets: dict[str, list[str]] = {}
             for r in rows:
+                buckets.setdefault(str(r["parent_worker"]), []).append(str(r["name"]))
+            keys = sorted(buckets.keys())
+            rr_cursor = str(meta.get("rr_cursor") or "")
+            start_idx = next((i for i, k in enumerate(keys) if k > rr_cursor), 0)
+            ordered_keys = keys[start_idx:] + keys[:start_idx]
+            selected: list[str] = []
+            last_key = rr_cursor
+            while len(selected) < slots:
+                progressed = False
+                for k in ordered_keys:
+                    if len(selected) >= slots:
+                        break
+                    if buckets[k]:
+                        selected.append(buckets[k].pop(0))
+                        last_key = k
+                        progressed = True
+                if not progressed:
+                    break
+            now, claimed = _now_iso(), []
+            for w_name in selected:
                 conn.execute(
                     "UPDATE workers SET state = 'working', last_error = '', turn_started_at = ?, turn_start_seq = ?, log_offset = 0, last_activity_at = ?, updated_at = ? WHERE name = ?",
-                    (now, head_seq, now, now, r["name"]),
+                    (now, head_seq, now, now, w_name),
                 )
-                claimed.append({**dict(self._require_worker_row(conn, r["name"])), "delivered_max_seq": head_seq})
+                claimed.append({**dict(self._require_worker_row(conn, w_name)), "delivered_max_seq": head_seq})
+            if selected:
+                conn.execute("UPDATE meta SET rr_cursor = ? WHERE id = 1", (last_key,))
             return claimed
 
     def update_worker_session(
@@ -576,3 +649,116 @@ class SwarmStore:
             f"[{m['sender']} (#{m['seq']})]: {m['body']}\n" for m in recent
         ]
         return "".join(lines).encode("utf-8")[:capped_bytes].decode("utf-8", errors="ignore")
+
+    def set_worker_base_sha(self, name: str, base_sha: str) -> dict[str, Any]:
+        if not isinstance(base_sha, str):
+            raise ValueError("base_sha must be a string")
+        with self._write_tx() as conn:
+            self._require_worker_row(conn, name)
+            conn.execute("UPDATE workers SET base_sha = ?, updated_at = ? WHERE name = ?",
+                         (base_sha.strip(), _now_iso(), name))
+            return _public_worker(self._require_worker_row(conn, name))
+
+    def list_live_children(self, parent_worker: str) -> list[dict[str, Any]]:
+        if not isinstance(parent_worker, str):
+            raise ValueError("parent_worker must be a string")
+        rows = self._conn().execute(
+            "SELECT * FROM workers WHERE parent_worker = ? AND state != 'killed' ORDER BY name ASC",
+            (parent_worker.strip(),),
+        ).fetchall()
+        return [_public_worker(r) for r in rows]
+
+    def list_team_workers(self, parent_worker: str, include_killed: bool = True) -> list[dict[str, Any]]:
+        if not isinstance(parent_worker, str):
+            raise ValueError("parent_worker must be a string")
+        clause = "" if include_killed else " AND state != 'killed'"
+        rows = self._conn().execute(
+            f"SELECT * FROM workers WHERE parent_worker = ?{clause} ORDER BY name ASC",
+            (parent_worker.strip(),),
+        ).fetchall()
+        return [_public_worker(r) for r in rows]
+
+    def record_review_snapshot(
+        self, worker_name: str, turn_no: int, *, base_sha: str = "", head_sha: str = "", branch_name: str = "",
+        commit_count: int = 0, commits: list[dict[str, Any]] | None = None, files: list[dict[str, Any]] | None = None,
+        diff_relpath: str = "", diff_bytes: int = 0, truncated: bool | int = 0,
+    ) -> dict[str, Any]:
+        t_no = _nonneg_int(turn_no, "turn_no")
+        c_cnt = _nonneg_int(commit_count, "commit_count")
+        d_bytes = _nonneg_int(diff_bytes, "diff_bytes")
+        for s_val, s_name in ((base_sha, "base_sha"), (head_sha, "head_sha"), (branch_name, "branch_name"), (diff_relpath, "diff_relpath")):
+            if not isinstance(s_val, str):
+                raise ValueError(f"{s_name} must be a string")
+        if commits is not None and not isinstance(commits, list):
+            raise ValueError("commits must be a list or None")
+        if files is not None and not isinstance(files, list):
+            raise ValueError("files must be a list or None")
+        with self._write_tx() as conn:
+            self._require_worker_row(conn, worker_name)
+            now = _now_iso()
+            conn.execute(
+                """INSERT INTO review_snapshots (worker_name, turn_no, base_sha, head_sha, branch_name,
+                  commit_count, commits_json, files_json, diff_relpath, diff_bytes, truncated, captured_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(worker_name, turn_no) DO UPDATE SET
+                  base_sha = excluded.base_sha, head_sha = excluded.head_sha, branch_name = excluded.branch_name,
+                  commit_count = excluded.commit_count, commits_json = excluded.commits_json,
+                  files_json = excluded.files_json, diff_relpath = excluded.diff_relpath,
+                  diff_bytes = excluded.diff_bytes, truncated = excluded.truncated, captured_at = excluded.captured_at""",
+                (worker_name, t_no, base_sha.strip(), head_sha.strip(), branch_name.strip(),
+                 c_cnt, json.dumps(commits or []), json.dumps(files or []),
+                 diff_relpath.strip(), d_bytes, int(bool(truncated)), now),
+            )
+            return dict(conn.execute("SELECT * FROM review_snapshots WHERE worker_name = ? AND turn_no = ?", (worker_name, t_no)).fetchone())
+
+    def add_review_flag(
+        self, worker_name: str, reviewer_name: str, severity: str, summary: str, *,
+        turn_no: int = 0, file_path: str = "", line_start: int = 0, line_end: int = 0,
+    ) -> dict[str, Any]:
+        if not isinstance(reviewer_name, str) or not reviewer_name.strip():
+            raise ValueError("reviewer_name must be non-empty")
+        if not isinstance(severity, str) or severity not in VALID_FLAG_SEVERITIES:
+            raise ValueError(f"Invalid flag severity: {severity!r}")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("Flag summary must be non-empty")
+        if not isinstance(file_path, str):
+            raise ValueError("file_path must be a string")
+        t_no = _nonneg_int(turn_no, "turn_no")
+        ls = _nonneg_int(line_start, "line_start")
+        le = _nonneg_int(line_end, "line_end")
+        if ls > 0 and le > 0 and le < ls:
+            raise ValueError("line_end must be >= line_start")
+        with self._write_tx() as conn:
+            self._require_worker_row(conn, worker_name)
+            cur = conn.execute(
+                """INSERT INTO review_flags (worker_name, reviewer_name, turn_no, severity,
+                  file_path, line_start, line_end, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (worker_name, reviewer_name.strip(), t_no, severity, file_path.strip(), ls, le, summary.strip(), _now_iso()),
+            )
+            return dict(conn.execute("SELECT * FROM review_flags WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    def list_review_snapshots(self, worker_name: str | None = None) -> list[dict[str, Any]]:
+        if worker_name is not None:
+            rows = self._conn().execute(
+                "SELECT * FROM review_snapshots WHERE worker_name = ? ORDER BY turn_no ASC, id ASC", (worker_name,)
+            ).fetchall()
+        else:
+            rows = self._conn().execute(
+                "SELECT * FROM review_snapshots ORDER BY worker_name ASC, turn_no ASC, id ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_review_flags(self, worker_name: str | None = None, *, severity: str | None = None) -> list[dict[str, Any]]:
+        if severity is not None and severity not in VALID_FLAG_SEVERITIES:
+            raise ValueError(f"Invalid flag severity: {severity!r}")
+        clauses, params = [], []
+        if worker_name is not None:
+            clauses.append("worker_name = ?")
+            params.append(worker_name)
+        if severity is not None:
+            clauses.append("severity = ?")
+            params.append(severity)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._conn().execute(f"SELECT * FROM review_flags{where} ORDER BY id ASC", params).fetchall()
+        return [dict(r) for r in rows]
