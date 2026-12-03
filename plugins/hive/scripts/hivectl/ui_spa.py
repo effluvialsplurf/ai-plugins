@@ -222,6 +222,7 @@ function loadWidgets(){
 }
 
 let since = 0, logOffset = 0, logOffsets = {}, lastRenderSig = "", lastSwarmOptsHtml = "";
+let reviewsReqSeq = 0, reviewDiffReqSeq = 0;
 const S = {
   tab: "overview",
   polling: true,
@@ -401,19 +402,27 @@ function reviewSnapSig(w){
   return sn ? `${sn.turn_no}:${sn.head_sha||""}:${sn.captured_at||""}` : "none";
 }
 
-function reviewDiffKey(swarmId, worker, turn, flaggedOnly, snapSig){
-  return `${swarmId}|${worker}|${turn ?? "latest"}|${flaggedOnly?1:0}|${snapSig}`;
+function reviewFlagSig(w){
+  return ((w && w.flags) || []).map(fl => fl.id).join(",");
 }
 
-async function fetchReviews(){
+function reviewDiffKey(swarmId, worker, turn, flaggedOnly, snapSig, flagSig){
+  return `${swarmId}|${worker}|${turn ?? "latest"}|${flaggedOnly?1:0}|${snapSig}|${flaggedOnly?(flagSig||""):""}`;
+}
+
+async function fetchReviews(fromPoll = false){
   if(!S.swarmId) return;
-  const f = S.reviewFlaggedOnly ? "1" : "0";
+  const seq = ++reviewsReqSeq;
+  const reqSwarm = S.swarmId;
+  const reqFlagged = S.reviewFlaggedOnly;
+  const f = reqFlagged ? "1" : "0";
   try{
-    const r = await fetch(`/api/reviews?swarm=${encodeURIComponent(S.swarmId)}&flagged_only=${f}&token=${encodeURIComponent(token)}`);
+    const r = await fetch(`/api/reviews?swarm=${encodeURIComponent(reqSwarm)}&flagged_only=${f}&token=${encodeURIComponent(token)}`);
     const d = await r.json().catch(() => ({}));
+    if(seq !== reviewsReqSeq || reqSwarm !== S.swarmId || reqFlagged !== S.reviewFlaggedOnly) return;
     if(!r.ok){
       S.reviewError = d.detail || d.error || ("HTTP " + r.status);
-      render();
+      if(!fromPoll) render();
       return;
     }
     S.reviewError = "";
@@ -422,11 +431,15 @@ async function fetchReviews(){
     if(!ws.some(x => x.name === S.reviewSelectedWorker)){
       S.reviewSelectedWorker = ws.length ? ws[0].name : "";
     }
-    render();
+    if(!fromPoll){
+      lastRenderSig = computeDataSig();
+      render();
+    }
     if(S.tab === "review") fetchReviewDiffIfNeeded();
   }catch(err){
+    if(seq !== reviewsReqSeq || reqSwarm !== S.swarmId || reqFlagged !== S.reviewFlaggedOnly) return;
     S.reviewError = String(err || "Failed to fetch reviews");
-    render();
+    if(!fromPoll) render();
   }
 }
 
@@ -435,15 +448,23 @@ async function fetchReviewDiffIfNeeded(){
   const w = (S.reviewData.workers || []).find(x => x.name === S.reviewSelectedWorker);
   if(!w || !w.snapshot) return;
   const turn = S.reviewSelectedTurn[w.name] ?? w.snapshot.turn_no;
-  const key = reviewDiffKey(S.swarmId, w.name, turn, S.reviewFlaggedOnly, reviewSnapSig(w));
-  if(S.reviewDiffCache[key] || S.reviewDiffLoading === key) return;
+  const key = reviewDiffKey(S.swarmId, w.name, turn, S.reviewFlaggedOnly, reviewSnapSig(w), reviewFlagSig(w));
+  if(S.reviewDiffCache[key]){
+    if(S.reviewDiffError){ S.reviewDiffError = ""; render(); }
+    return;
+  }
+  if(S.reviewDiffLoading === key) return;
+  const seq = ++reviewDiffReqSeq;
+  const reqSwarm = S.swarmId;
+  const reqFlagged = S.reviewFlaggedOnly;
   S.reviewDiffLoading = key;
   S.reviewDiffError = "";
   render();
   try{
-    const f = S.reviewFlaggedOnly ? "1" : "0";
-    const r = await fetch(`/api/reviews/${encodeURIComponent(w.name)}/diff?swarm=${encodeURIComponent(S.swarmId)}&turn=${encodeURIComponent(turn)}&flagged_only=${f}&token=${encodeURIComponent(token)}`);
+    const f = reqFlagged ? "1" : "0";
+    const r = await fetch(`/api/reviews/${encodeURIComponent(w.name)}/diff?swarm=${encodeURIComponent(reqSwarm)}&turn=${encodeURIComponent(turn)}&flagged_only=${f}&token=${encodeURIComponent(token)}`);
     const d = await r.json().catch(() => ({}));
+    if(seq !== reviewDiffReqSeq || reqSwarm !== S.swarmId || reqFlagged !== S.reviewFlaggedOnly) return;
     if(!r.ok){
       S.reviewDiffError = d.detail || d.error || ("HTTP " + r.status);
     } else {
@@ -451,10 +472,11 @@ async function fetchReviewDiffIfNeeded(){
       S.reviewDiffError = "";
     }
   }catch(err){
+    if(seq !== reviewDiffReqSeq || reqSwarm !== S.swarmId || reqFlagged !== S.reviewFlaggedOnly) return;
     S.reviewDiffError = String(err || "Failed to fetch diff");
   }finally{
     if(S.reviewDiffLoading === key) S.reviewDiffLoading = "";
-    render();
+    if(seq === reviewDiffReqSeq) render();
   }
 }
 
@@ -466,7 +488,7 @@ function computeDataSig(){
   const aSig = JSON.stringify((S.snap && S.snap.available_turns) || {});
   const rl = (S.snap && S.snap.meta && S.snap.meta.rate_limited_at) || "";
   const title = (S.snap && S.snap.meta && S.snap.meta.title) || "";
-  const revSig = S.reviewData ? (S.reviewData.workers || []).map(w => `${w.name}:${reviewSnapSig(w)}:${(w.flag_counts||{}).total||0}`).join(",") : "null";
+  const revSig = S.reviewData ? (S.reviewData.workers || []).map(w => `${w.name}:${reviewSnapSig(w)}:${reviewFlagSig(w)}`).join(",") : "null";
   return `${S.swarmId}#${S.snap?S.snap.head_seq:0}#${S.messages.length}#${S.snapError}#${rl}#${title}#${swSig}#${wSig}#${uSig}#${lSig}#${aSig}#${S.reviewFlaggedOnly}#${S.reviewSelectedWorker}#${revSig}#${S.reviewError}`;
 }
 
@@ -524,7 +546,7 @@ async function poll(){
     if(typeof t.next_offset === "number"){ logOffsets[w] = {turn: t.turn || 0, offset: t.next_offset}; }
   }
   ensureAgents();
-  if(S.tab === "review" && (S.reviewData === null || S.pollTicks % 4 === 0)) await fetchReviews();
+  if(S.tab === "review" && (S.reviewData === null || S.pollTicks % 4 === 0)) await fetchReviews(true);
   const sig = computeDataSig();
   if(sig === lastRenderSig && !S.pendingRender){
     updateElapsedInPlace();
@@ -1112,7 +1134,7 @@ function renderReviewTab(){
     const sn = sel.snapshot;
     const turns = sel.available_turns || [];
     const activeTurn = sn ? (S.reviewSelectedTurn[sel.name] ?? sn.turn_no) : null;
-    const key = sn ? reviewDiffKey(S.swarmId, sel.name, activeTurn, S.reviewFlaggedOnly, reviewSnapSig(sel)) : "";
+    const key = sn ? reviewDiffKey(S.swarmId, sel.name, activeTurn, S.reviewFlaggedOnly, reviewSnapSig(sel), reviewFlagSig(sel)) : "";
     const diffRes = key ? S.reviewDiffCache[key] : null;
     const flags = (diffRes && diffRes.flags) || sel.flags || [];
     const files = (diffRes && diffRes.files) || (sn && sn.files) || [];
@@ -1333,13 +1355,26 @@ function bindEvents(){
     el.onclick = () => { S.reviewFlaggedOnly = !S.reviewFlaggedOnly; fetchReviews(); };
   });
   document.querySelectorAll("[data-review-worker]").forEach(el => {
-    el.onclick = () => { S.reviewSelectedWorker = el.dataset.reviewWorker; render(); fetchReviewDiffIfNeeded(); };
+    el.onclick = () => { S.reviewSelectedWorker = el.dataset.reviewWorker; S.reviewDiffError = ""; render(); fetchReviewDiffIfNeeded(); };
   });
   document.querySelectorAll("[data-review-turn]").forEach(el => {
-    el.onchange = () => { S.reviewSelectedTurn[el.dataset.reviewTurn] = Number(el.value); render(); fetchReviewDiffIfNeeded(); };
+    el.onchange = () => { S.reviewSelectedTurn[el.dataset.reviewTurn] = Number(el.value); S.reviewDiffError = ""; render(); fetchReviewDiffIfNeeded(); };
   });
   document.querySelectorAll("[data-review-search]").forEach(el => {
-    el.oninput = e => { const p = e.target.selectionStart; S.reviewSearch = e.target.value; render(); const n = document.querySelector("[data-review-search]"); if(n){ n.focus(); n.setSelectionRange(p,p); } };
+    el.oninput = e => {
+      const p = e.target.selectionStart;
+      S.reviewSearch = e.target.value;
+      const q = S.reviewSearch.trim().toLowerCase();
+      const vis = ((S.reviewData && S.reviewData.workers) || []).filter(w => !q || [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q)));
+      if(vis.length && !vis.some(w => w.name === S.reviewSelectedWorker)){
+        S.reviewSelectedWorker = vis[0].name;
+        S.reviewDiffError = "";
+      }
+      render();
+      fetchReviewDiffIfNeeded();
+      const n = document.querySelector("[data-review-search]");
+      if(n){ n.focus(); n.setSelectionRange(p,p); }
+    };
   });
 
   const cmp = document.getElementById("chk-compare");

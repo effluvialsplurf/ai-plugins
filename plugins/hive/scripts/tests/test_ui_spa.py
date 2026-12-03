@@ -48,10 +48,15 @@ class TestReviewUISPA(unittest.TestCase):
         poll_body = script.split("async function poll(){")[1].split("async function confirmDeleteSwarm()")[0]
         self.assertNotIn("/diff", poll_body)
         self.assertNotIn("fetchReviewDiffIfNeeded", poll_body)
-        # fetchReviewDiffIfNeeded must gate on reviewDiffCache[key]
+        # fetchReviewDiffIfNeeded must gate on reviewDiffCache[key] and discard stale responses
         diff_fn = script.split("async function fetchReviewDiffIfNeeded(){")[1].split("function sevBadge(")[0]
-        self.assertIn("if(S.reviewDiffCache[key] || S.reviewDiffLoading === key) return;", diff_fn)
-        self.assertIn("reviewDiffKey(S.swarmId, w.name, turn, S.reviewFlaggedOnly, reviewSnapSig(w))", diff_fn)
+        self.assertIn("if(S.reviewDiffCache[key]){", diff_fn)
+        self.assertIn("if(seq !== reviewDiffReqSeq", diff_fn)
+        self.assertIn("reviewDiffKey(S.swarmId, w.name, turn, S.reviewFlaggedOnly, reviewSnapSig(w), reviewFlagSig(w))", diff_fn)
+        # fetchReviews must guard stale responses and avoid unconditional poll render
+        rev_fn = script.split("async function fetchReviews(fromPoll = false){")[1].split("async function fetchReviewDiffIfNeeded()")[0]
+        self.assertIn("if(seq !== reviewsReqSeq", rev_fn)
+        self.assertIn("if(!fromPoll) render();", rev_fn)
         # XSS escaping on all user/repo-derived review fields & diff lines
         for marker in ("esc(ln", "esc(w.name)", "esc(w.task_summary)", "esc(fl.summary)", "esc(c.subject", "esc(f.path)"):
             self.assertIn(marker, SPA_HTML)
