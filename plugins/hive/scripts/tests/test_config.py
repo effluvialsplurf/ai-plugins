@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from swarmctl import config as C
+from hivectl import config as C
 
 
 def _which(*found):

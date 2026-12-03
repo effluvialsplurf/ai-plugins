@@ -1,4 +1,4 @@
-"""Module entrypoint (`python3 -m swarmctl`)."""
+"""Module entrypoint (`python3 -m hivectl`)."""
 from __future__ import annotations
 
 from .cli import main

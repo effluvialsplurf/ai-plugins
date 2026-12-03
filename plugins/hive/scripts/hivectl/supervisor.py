@@ -119,7 +119,7 @@ def _finish_turn(store: SwarmStore, name: str, t: _ActiveTurn, res: Any, max_tur
             raw_r / 1000.0 if raw_r and raw_r >= 1e11 else raw_r)
         until = _iso(reset)
         store.set_rate_limit(f"worker {name} hit a rate limit", until, worker_name=name)
-        return _alert(store, "rate-limited", f"worker {name} parked until {until or 'unknown'}; run swarmctl resume", tok)
+        return _alert(store, "rate-limited", f"worker {name} parked until {until or 'unknown'}; run hivectl resume", tok)
     if err_out:
         raw_err = res.error_text.strip() or str(result.payload.get("result") or "" if result else "") or f"Runner exited with code {res.exit_code}"
         err = (raw_err.replace(tok, "[REDACTED]") if tok else raw_err)[:500]
@@ -291,7 +291,7 @@ def _is_daemon_pid(pid: int, sdir: Path) -> bool:
         if os.lstat(p).st_uid != os.getuid(): return False
         args = [a.decode("utf-8", "surrogateescape") for a in p.joinpath("cmdline").read_bytes().split(b"\0") if a]
     except OSError: return False
-    has_mod = any(args[i : i + 2] == ["-m", "swarmctl.supervisor"] for i in range(len(args) - 1))
+    has_mod = any(args[i : i + 2] == ["-m", "hivectl.supervisor"] for i in range(len(args) - 1))
     has_dir = f"--swarm-dir={sdir}" in args or any(args[i : i + 2] == ["--swarm-dir", str(sdir)] for i in range(len(args) - 1))
     return has_mod and has_dir
 
@@ -329,7 +329,7 @@ def ensure_supervisor(
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{scripts_root}{os.pathsep}{existing_pp}" if existing_pp else scripts_root
     target_cmd = [
-        sys.executable, "-m", "swarmctl.supervisor", f"--swarm-dir={sdir}",
+        sys.executable, "-m", "hivectl.supervisor", f"--swarm-dir={sdir}",
         "--idle-timeout", str(idle_timeout_sec), "--tick-sec", str(tick_sec),
         "--kill-grace", str(kill_grace_sec),
     ]
@@ -520,7 +520,7 @@ def run_supervisor_loop(
 
 
 def _main() -> int:
-    p = argparse.ArgumentParser(description="swarmctl lazy local supervisor")
+    p = argparse.ArgumentParser(description="hivectl lazy local supervisor")
     for flag, kw in [
         ("--swarm-dir", {"required": True}), ("--idle-timeout", {"type": float, "default": 60.0}),
         ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),

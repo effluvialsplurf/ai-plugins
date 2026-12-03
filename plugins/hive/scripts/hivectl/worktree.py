@@ -44,8 +44,8 @@ def _validate_swarm_branch(branch: str) -> None:
     if not isinstance(branch, str) or branch.startswith("-"):
         raise ValueError(f"Invalid worktree branch name: {branch!r}")
     parts = branch.split("/")
-    if len(parts) != 3 or parts[0] != "swarm":
-        raise ValueError(f"Worktree branch must match 'swarm/<swarm_id>/<worker>': {branch!r}")
+    if len(parts) != 3 or parts[0] != "hive":
+        raise ValueError(f"Worktree branch must match 'hive/<swarm_id>/<worker>': {branch!r}")
     validate_ident(parts[1], "swarm")
     validate_ident(parts[2], "worker")
 
@@ -85,13 +85,13 @@ def _validate_share_wt_path(repo_path: Path, raw_path: Path, worktree_root: Path
         if wt_path != (base / wt_path.parent.name / wt_path.name).resolve():
             raise ValueError(f"Worktree path {wt_path} does not match canonical layout")
         return wt_path
-    swarm_root = (repo_path / ".swarm").resolve()
+    swarm_root = (repo_path / ".hive").resolve()
     if wt_path == repo_path or not _is_within(wt_path, swarm_root) or wt_path.parent.name != "worktrees":
         raise ValueError(f"Worktree path {wt_path} must reside under {swarm_root}/<swarm_id>/worktrees/<worker>")
     validate_ident(wt_path.parent.parent.name, "swarm")
     validate_ident(wt_path.name, "worker")
     if wt_path != (swarm_root / wt_path.parent.parent.name / "worktrees" / wt_path.name).resolve():
-        raise ValueError(f"Worktree path {wt_path} does not match canonical .swarm/<id>/worktrees/<name> layout")
+        raise ValueError(f"Worktree path {wt_path} does not match canonical .hive/<id>/worktrees/<name> layout")
     return wt_path
 
 
@@ -120,7 +120,7 @@ def _registered_swarm_worktrees(repo_path: Path, wt_base: Path) -> set[str]:
 
 class WorkspaceManager:
     def ensure_repo_hygiene(self, repo_root: Path | str, worktree_root: Path | str | None = None) -> None:
-        """Idempotently hide `.swarm/` from git (info/exclude) and Godot (`.gdignore`) (`RISK-4`)."""
+        """Idempotently hide `.hive/` from git (info/exclude) and Godot (`.gdignore`) (`RISK-4`)."""
         repo_path = Path(repo_root).resolve()
         resolved_wt_root = _resolve_worktree_root(repo_path, worktree_root) if worktree_root else None
         res = _run_git(repo_path, ["rev-parse", "--git-path", "info/exclude"], check=True)
@@ -129,13 +129,13 @@ class WorkspaceManager:
             exclude = repo_path / exclude
         exclude.parent.mkdir(parents=True, exist_ok=True)
         existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-        if "/.swarm/" not in {ln.strip() for ln in existing.splitlines()}:
+        if "/.hive/" not in {ln.strip() for ln in existing.splitlines()}:
             sep = "" if not existing or existing.endswith("\n") else "\n"
             with exclude.open("a", encoding="utf-8") as fh:
-                fh.write(f"{sep}/.swarm/\n")
-        swarm_root = repo_path / ".swarm"
+                fh.write(f"{sep}/.hive/\n")
+        swarm_root = repo_path / ".hive"
         if swarm_root.is_symlink():
-            raise ValueError(f"Refusing symlinked .swarm directory: {swarm_root}")
+            raise ValueError(f"Refusing symlinked .hive directory: {swarm_root}")
         swarm_root.mkdir(exist_ok=True)
         (swarm_root / ".gdignore").touch()
         if resolved_wt_root:
@@ -166,7 +166,7 @@ class WorkspaceManager:
         detach: bool = False,
         worktree_root: Path | str | None = None,
     ) -> tuple[Path, str, bool]:
-        """Returns `(path, branch, branch_owned)`; only synthesized `swarm/<sid>/<name>` branches are owned."""
+        """Returns `(path, branch, branch_owned)`; only synthesized `hive/<sid>/<name>` branches are owned."""
         raw_swarm_dir = Path(swarm_dir)
         if ".." in raw_swarm_dir.parts or raw_swarm_dir.is_symlink():
             raise ValueError(f"Invalid swarm_dir (symlink or traversal refused): {swarm_dir!r}")
@@ -185,7 +185,7 @@ class WorkspaceManager:
             return (repo_path, "", False)
 
         swarm_path = raw_swarm_dir.resolve()
-        expected_swarm_path = (repo_path / ".swarm" / sid).resolve()
+        expected_swarm_path = (repo_path / ".hive" / sid).resolve()
         if swarm_path != expected_swarm_path:
             raise ValueError(f"swarm_dir {swarm_path} must resolve to {expected_swarm_path}")
         if branch is not None:
@@ -214,7 +214,7 @@ class WorkspaceManager:
             exists = _run_git(repo_path, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
             add_args = [str(wt_path), branch] if exists.returncode == 0 else ["-b", branch, str(wt_path), "HEAD"]
         else:
-            target, owned = f"swarm/{sid}/{name}", True
+            target, owned = f"hive/{sid}/{name}", True
             if _run_git(repo_path, ["show-ref", "--verify", "--quiet", f"refs/heads/{target}"], check=False).returncode == 0:
                 raise RuntimeError(f"Worktree branch already exists: {target}")
             add_args = ["-b", target, str(wt_path), "HEAD"]
@@ -256,10 +256,10 @@ class WorkspaceManager:
         if not force:
             raise RuntimeError(
                 f"Refusing to remove detached worktree {wt_path}: HEAD {sha[:12]} is not reachable from any ref "
-                "(pass --force to save it under refs/swarm-rescue/)"
+                "(pass --force to save it under refs/hive-rescue/)"
             )
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        _run_git(repo_path, ["update-ref", f"refs/swarm-rescue/{wt_path.name}-{stamp}-{sha[:8]}", sha], check=True)
+        _run_git(repo_path, ["update-ref", f"refs/hive-rescue/{wt_path.name}-{stamp}-{sha[:8]}", sha], check=True)
 
     def remove(
         self,
@@ -308,7 +308,7 @@ class WorkspaceManager:
         validate_ident(swarm_id, "swarm")
         repo_path = Path(repo_root).resolve()
         _run_git(repo_path, ["rev-parse", "--git-dir"], check=True)
-        wt_base = repo_path / ".swarm" / swarm_id / "worktrees"
+        wt_base = repo_path / ".hive" / swarm_id / "worktrees"
         before = _registered_swarm_worktrees(repo_path, wt_base)
         _run_git(repo_path, ["worktree", "prune"], check=True)
         after = _registered_swarm_worktrees(repo_path, wt_base)

@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from swarmctl import (
+from hivectl import (
     ClaudeAdapter,
     SwarmStore,
     TemplateAdapter,
@@ -26,7 +26,7 @@ from swarmctl import (
     get_adapter,
     run_supervisor_loop,
 )
-from swarmctl.supervisor import _is_pgid_alive, _is_pid_alive, _reap_pgid_step
+from hivectl.supervisor import _is_pgid_alive, _is_pid_alive, _reap_pgid_step
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -43,7 +43,7 @@ class TestSupervisor(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
-        self.swarm_dir = self.root / ".swarm" / "default"
+        self.swarm_dir = self.root / ".hive" / "default"
         self.db_path = self.swarm_dir / "board.db"
         self.store = SwarmStore(self.db_path)
 
@@ -412,11 +412,11 @@ class TestSupervisor(unittest.TestCase):
             else:
                 os.environ["SWARMCTL_CUSTOM_CMD"] = old_custom
 
-        # 3) Verify `python3 -m swarmctl.supervisor --help` emits zero runpy RuntimeWarnings on stderr (N10)
+        # 3) Verify `python3 -m hivectl.supervisor --help` emits zero runpy RuntimeWarnings on stderr (N10)
         scripts_root = str(Path(__file__).resolve().parents[1])
         env = {**os.environ, "PYTHONPATH": scripts_root}
         help_res = subprocess.run(
-            [sys.executable, "-m", "swarmctl.supervisor", "--help"],
+            [sys.executable, "-m", "hivectl.supervisor", "--help"],
             env=env,
             capture_output=True,
             text=True,
@@ -694,7 +694,7 @@ class TestSupervisor(unittest.TestCase):
         pid, w = self._hang_run(timeout_sec=2.0)
         self.assertFalse(_is_pid_alive(pid))
         self.assertIn("exceeded timeout (2.0s)", w["last_error"])
-        self.assertNotIn("900.0", (Path(__file__).resolve().parents[1] / "swarmctl" / "supervisor.py").read_text(encoding="utf-8"))
+        self.assertNotIn("900.0", (Path(__file__).resolve().parents[1] / "hivectl" / "supervisor.py").read_text(encoding="utf-8"))
 
     def test_429_parks_without_turn_count(self) -> None:
         self.store.init_swarm("default", str(self.root))
@@ -723,7 +723,7 @@ class TestSupervisor(unittest.TestCase):
         self.store.add_worker("quiet", "task")
         talk = self.store.add_worker("talk", "task")
         fac = self._stream_stub(
-            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\nfrom swarmctl import SwarmStore\n"
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\nfrom hivectl import SwarmStore\n"
             f"if agent == 'talk':\n    SwarmStore({str(self.db_path)!r}).post_message(agent, 'hi', token=os.environ['SWARMCTL_WORKER_TOKEN'])\n"
             f"for o in [{self._EV_INIT!r}, {self._EV_TEXT!r}, {self._EV_RES!r}]:\n    emit(o)\n")
         run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
@@ -740,7 +740,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertNotIn(talk["worker_token"], json.dumps(self._alerts()))
 
     def test_request_fields_and_remove_kwargs(self) -> None:
-        wt = self.root / ".swarm" / "wt"
+        wt = self.root / ".hive" / "wt"
         wt.mkdir(parents=True)
         self.store.init_swarm("default", str(self.root), worktree_root=str(self.root / "wtroot"))
         self.store.add_worker("w", "t", workspace_mode="share", workspace_path=str(wt), branch_name="b", branch_owned=0,
@@ -778,7 +778,7 @@ class TestSupervisor(unittest.TestCase):
         lock = self.swarm_dir / "supervisor.lock"
         v1 = subprocess.Popen(
             [sys.executable, "-c", f"import fcntl, time; f = open({str(lock)!r}, 'a+'); fcntl.flock(f, fcntl.LOCK_EX); print(1, flush=True); time.sleep(60)",
-             "-m", "swarmctl.supervisor", f"--swarm-dir={self.swarm_dir}"], stdout=subprocess.PIPE, text=True)
+             "-m", "hivectl.supervisor", f"--swarm-dir={self.swarm_dir}"], stdout=subprocess.PIPE, text=True)
         try:
             assert v1.stdout is not None and v1.stdout.readline().strip() == "1"
             with self.store._write_tx() as conn:  # busy v1: drain first, never orphan a turn
@@ -799,9 +799,9 @@ class TestSupervisor(unittest.TestCase):
 
     def test_stage5_critic_regressions(self) -> None:
         self.store.init_swarm("default", str(self.root), supervisor_version=1)
-        # H1: lockfile PID 0 or decoy process (swarmctl.supervisor without `-m`) never killed; empty pids returns fast
+        # H1: lockfile PID 0 or decoy process (hivectl.supervisor without `-m`) never killed; empty pids returns fast
         lock = self.swarm_dir / "supervisor.lock"
-        decoy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "swarmctl.supervisor", f"--swarm-dir={self.swarm_dir}"])
+        decoy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "hivectl.supervisor", f"--swarm-dir={self.swarm_dir}"])
         try:
             with open(lock, "w", encoding="utf-8") as lf:
                 lf.write(f"0\n{decoy.pid}\n"); fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

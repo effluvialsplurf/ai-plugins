@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from swarmctl.adapters import (
+from hivectl.adapters import (
     RUNNER_TEMPLATES,
     BaseAdapter,
     ClaudeAdapter,
@@ -87,7 +87,7 @@ class TestAdapters(unittest.TestCase):
                 "--permission-mode",
                 "dontAsk",
                 "--allowedTools",
-                "Read,Grep,Glob,Bash(swarmctl post *),Bash(swarmctl read *)",
+                "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl read *)",
             ],
         )
         self.assertNotIn("--dangerously-skip-permissions", cmd_ro)
@@ -190,7 +190,7 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob,Bash,Write")
         self.assertEqual(
             cmd[cmd.index("--allowedTools") + 1],
-            "Read,Grep,Glob,Bash(swarmctl post *),Bash(swarmctl read *),Write(docs/specs/a.md),Write(x/b.md)",
+            "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl read *),Write(docs/specs/a.md),Write(x/b.md)",
         )
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
         for bad in ("../escape.md", "a/../../b", "/etc/hosts", "", ".", "a/*.md", "a\x00b", "a,b", "a)b", "~/x", "a\\b", "{a,b}"):
@@ -284,17 +284,17 @@ class TestAdapters(unittest.TestCase):
         with self.assertRaises(PermissionError):
             write_empty_mcp_config(root / "sw2")
         self.assertFalse((victim / "target.json").exists())
-        # Fallback dir: symlinked <tmp>/swarmctl-<uid> is refused, real one is forced to 0700.
+        # Fallback dir: symlinked <tmp>/hivectl-<uid> is refused, real one is forced to 0700.
         fake_tmp = root / "faketmp"
         fake_tmp.mkdir()
-        (fake_tmp / f"swarmctl-{os.getuid()}").symlink_to(victim)
+        (fake_tmp / f"hivectl-{os.getuid()}").symlink_to(victim)
         with mock.patch("tempfile.gettempdir", return_value=str(fake_tmp)):
             with self.assertRaises(PermissionError):
                 _adapter().build_command(_make_req())
-            (fake_tmp / f"swarmctl-{os.getuid()}").unlink()
-            (fake_tmp / f"swarmctl-{os.getuid()}").mkdir(mode=0o755)
+            (fake_tmp / f"hivectl-{os.getuid()}").unlink()
+            (fake_tmp / f"hivectl-{os.getuid()}").mkdir(mode=0o755)
             _adapter().build_command(_make_req())
-        self.assertEqual((fake_tmp / f"swarmctl-{os.getuid()}").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((fake_tmp / f"hivectl-{os.getuid()}").stat().st_mode & 0o777, 0o700)
 
     def test_parse_output_m3_trailing_rate_limit_and_init_only_sid(self) -> None:
         a, req = _adapter(), _make_req(session_id="old")
@@ -416,9 +416,9 @@ class TestAdapters(unittest.TestCase):
         self.assertIn("@builder-1", delta)
         self.assertIn("SWARMCTL_WORKER_TOKEN", delta)
         # H2: positional text argument (no --text flag)
-        self.assertIn('swarmctl post --as builder-1 "..."', delta)
+        self.assertIn('hivectl post --as builder-1 "..."', delta)
         self.assertNotIn("--text", delta)
-        self.assertIn("swarmctl read", delta)
+        self.assertIn("hivectl read", delta)
 
         # Exactly 1 real <transcript_seed>\n...\n</transcript_seed> block and 2 real </board_message> closing tags
         self.assertEqual(delta.count("<transcript_seed>\n"), 1)

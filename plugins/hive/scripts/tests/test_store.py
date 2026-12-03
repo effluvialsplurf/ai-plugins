@@ -9,14 +9,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from swarmctl import SwarmStore, parse_mentions, validate_ident
+from hivectl import SwarmStore, parse_mentions, validate_ident
 
 
 class TestSwarmStore(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.db_path = self.root / ".swarm" / "default" / "board.db"
+        self.db_path = self.root / ".hive" / "default" / "board.db"
         self.store = SwarmStore(self.db_path)
 
     def tearDown(self) -> None:
@@ -339,7 +339,7 @@ class TestSwarmStore(unittest.TestCase):
             self.store.mark_killing("child-same")
 
     def test_v1_to_v2_concurrent_migration_and_v2_worker_fields(self) -> None:
-        v1_db = self.root / ".swarm" / "legacy" / "board.db"
+        v1_db = self.root / ".hive" / "legacy" / "board.db"
         v1_db.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(v1_db))
         conn.executescript(

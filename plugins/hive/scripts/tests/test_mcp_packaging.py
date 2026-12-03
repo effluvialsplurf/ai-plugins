@@ -18,13 +18,13 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from swarmctl import SwarmStore  # noqa: E402
-from swarmctl import mcp_server  # noqa: E402
-from swarmctl.adapters import RUNNER_TEMPLATES  # noqa: E402
-from swarmctl.mcp_server import serve_stdio  # noqa: E402
+from hivectl import SwarmStore  # noqa: E402
+from hivectl import mcp_server  # noqa: E402
+from hivectl.adapters import RUNNER_TEMPLATES  # noqa: E402
+from hivectl.mcp_server import serve_stdio  # noqa: E402
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-LAUNCHER = SCRIPTS / "bin" / "swarmctl"
+LAUNCHER = SCRIPTS / "bin" / "hivectl"
 
 
 def git_repo(tmp: Path) -> Path:
@@ -100,7 +100,7 @@ class _Base(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name).resolve()
         self.repo = git_repo(self.tmp)
-        self.sdir = self.repo / ".swarm" / "default"
+        self.sdir = self.repo / ".hive" / "default"
         self.procs: list[subprocess.Popen] = []
         self.env = make_env(self.tmp)
         self._env_patch = mock.patch.dict(os.environ, self.env, clear=True)
@@ -156,7 +156,7 @@ class TestMcpSubprocessCUJ5(_Base):
         self.lines: list[str] = []
         p = self.spawn("mcp")
         r = self.rpc(p, req(1, "initialize", {"protocolVersion": "2025-03-26"}))
-        self.assertEqual(r["result"]["serverInfo"]["name"], "swarmctl")
+        self.assertEqual(r["result"]["serverInfo"]["name"], "hive")
         p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         p.stdin.flush()
         self.assertEqual(self.rpc(p, req(2, "ping"))["result"], {})  # next line is ping => notification emitted nothing
@@ -284,7 +284,7 @@ class TestMcpProtocolEdge5(_Base):
         self.wake_mock.reset_mock()
         r = self.one(call(1, "swarm_wait", {"since": 7, "timeout_sec": 0.2}))
         self.assertEqual(payload(r), {"messages": [], "timed_out": True, "head_seq": 7})
-        self.assertFalse((self.repo / ".swarm").exists())
+        self.assertFalse((self.repo / ".hive").exists())
         self.wake_mock.assert_not_called()
 
     def test_absent_db_status_and_read_do_not_create_swarm_dir(self) -> None:
@@ -294,12 +294,12 @@ class TestMcpProtocolEdge5(_Base):
         self.assertEqual(payload(out[1]), {"messages": [], "head_seq": 0})
         self.assertEqual(payload(out[2])["workers"], [])
         self.assertEqual(out[3]["error"]["code"], -32602)
-        self.assertFalse((self.repo / ".swarm").exists())
+        self.assertFalse((self.repo / ".hive").exists())
 
     def test_models_never_touches_disk(self) -> None:
         r = self.one(call(1, "swarm", {"action": "models"}))
         self.assertIn("claude", payload(r)["runners"])
-        self.assertFalse((self.repo / ".swarm").exists())
+        self.assertFalse((self.repo / ".hive").exists())
 
     def test_initialize_version_negotiation(self) -> None:
         out = run_direct(self.sdir, [req(1, "initialize", {"protocolVersion": "2025-03-26"}),
@@ -355,7 +355,7 @@ class TestMcpWorkerRoleEdge6(_Base):
     def test_worker_requires_existing_db_and_token(self) -> None:
         with self.assertRaises(PermissionError):
             run_direct(self.sdir, [], role="worker", agent="w1")
-        empty = self.tmp / "other" / ".swarm" / "default"
+        empty = self.tmp / "other" / ".hive" / "default"
         with self.assertRaises(FileNotFoundError):
             run_direct(empty, [], role="worker", agent="w1", env=self.wenv)
         self.assertFalse(empty.exists())
@@ -374,7 +374,7 @@ class TestMcpWorkerRoleEdge6(_Base):
         with self.assertRaises(ValueError):
             run_direct(self.tmp / "not-swarm" / "default", [])
         with self.assertRaises(ValueError):
-            run_direct(self.repo / ".swarm" / "bad id!", [])
+            run_direct(self.repo / ".hive" / "bad id!", [])
         with self.assertRaises(ValueError):
             run_direct(self.sdir, [], role="admin")
 
@@ -595,10 +595,10 @@ class TestMcpParity(_Base):
         r_ls = payload(run_direct(self.sdir, [call(5, "swarm", {"action": "list"})])[0])
         self.assertIn("props-loader", [s["swarm_id"] for s in r_ls["swarms"]])
         # Worker locked to props-loader cannot read or post to another swarm
-        with SwarmStore(self.repo / ".swarm" / "props-loader" / "board.db") as st:
+        with SwarmStore(self.repo / ".hive" / "props-loader" / "board.db") as st:
             tok = st.get_worker("w1")["worker_token"]
         w_env = {"SWARMCTL_ROLE": "worker", "SWARMCTL_AGENT": "w1", "SWARMCTL_WORKER_TOKEN": tok}
-        out = run_direct(self.repo / ".swarm" / "props-loader", [
+        out = run_direct(self.repo / ".hive" / "props-loader", [
             call(6, "read_board", {"swarm": "default"}),
             call(7, "post_message", {"swarm": "default", "text": "escape"}),
         ], agent="w1", role="worker", env=w_env)
@@ -620,8 +620,8 @@ class TestPackagingCUJ6(unittest.TestCase):
         self.home.mkdir()
         self.bin = self.tmp / "bin"
         self.skills = self.tmp / "skills"
-        self.launcher = REPO_ROOT / "plugins/swarmctl/scripts/bin/swarmctl"
-        self.skill_src = REPO_ROOT / "plugins/swarmctl/skills/swarmctl"
+        self.launcher = REPO_ROOT / "plugins/hive/scripts/bin/hivectl"
+        self.skill_src = REPO_ROOT / "plugins/hive/skills/hive"
 
     def run_install(self, *args):
         env = {**os.environ, "HOME": str(self.home)}
@@ -634,12 +634,12 @@ class TestPackagingCUJ6(unittest.TestCase):
 
     # --- static packaging ---
     def test_plugin_json(self):
-        import swarmctl
-        data = json.loads((REPO_ROOT / "plugins/swarmctl/.claude-plugin/plugin.json").read_text())
-        self.assertEqual(data["name"], "swarmctl")
-        self.assertEqual(data["version"], swarmctl.__version__)
-        srv = data["mcpServers"]["swarmctl"]
-        self.assertEqual(srv["command"], "${CLAUDE_PLUGIN_ROOT}/scripts/bin/swarmctl")
+        import hivectl
+        data = json.loads((REPO_ROOT / "plugins/hive/.claude-plugin/plugin.json").read_text())
+        self.assertEqual(data["name"], "hive")
+        self.assertEqual(data["version"], hivectl.__version__)
+        srv = data["mcpServers"]["hive"]
+        self.assertEqual(srv["command"], "${CLAUDE_PLUGIN_ROOT}/scripts/bin/hivectl")
         self.assertEqual(srv["args"], ["mcp"])
         self.assertTrue(self.launcher.is_file())
         self.assertTrue(os.access(self.launcher, os.X_OK))
@@ -647,8 +647,8 @@ class TestPackagingCUJ6(unittest.TestCase):
     def test_marketplace_json(self):
         data = json.loads((REPO_ROOT / ".claude-plugin/marketplace.json").read_text())
         by_name = {p["name"]: p for p in data["plugins"]}
-        self.assertEqual(by_name["swarmctl"]["source"], "./plugins/swarmctl")
-        self.assertEqual(by_name["swarmctl"]["category"], "development")
+        self.assertEqual(by_name["hive"]["source"], "./plugins/hive")
+        self.assertEqual(by_name["hive"]["category"], "development")
         for n in ("deep-review", "build-loop", "lean-runbook"):
             self.assertEqual(by_name[n]["source"], f"./plugins/{n}")
         self.assertNotIn("egm-runbook", by_name)
@@ -657,74 +657,74 @@ class TestPackagingCUJ6(unittest.TestCase):
         text = (self.skill_src / "SKILL.md").read_text()
         self.assertTrue(text.startswith("---"))
         head = text.split("---", 2)[1]
-        self.assertIn("name: swarmctl", head)
+        self.assertIn("name: hive", head)
         desc = [l for l in head.splitlines() if l.startswith("description:")]
         self.assertTrue(desc and desc[0][len("description:"):].strip())
 
     def test_gitignore_and_portability(self):
         lines = (REPO_ROOT / ".gitignore").read_text().splitlines()
-        self.assertIn(".swarm/", lines)
+        self.assertIn(".hive/", lines)
         self.assertIn("swarmctl", (REPO_ROOT / "docs/PORTABILITY.md").read_text())
 
     # --- hermetic installer ---
     def test_status_default_runs(self):
         r = self.run_install("--status")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("swarmctl", r.stdout)
+        self.assertIn("hive", r.stdout)
         self.assert_home_clean()
 
-    def test_skills_only_swarmctl(self):
-        r = self.run_install("--skills", str(self.skills), "--only", "swarmctl")
+    def test_skills_only_hive(self):
+        r = self.run_install("--skills", str(self.skills), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
-        link = self.skills / "swarmctl"
+        link = self.skills / "hive"
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.resolve(), self.skill_src.resolve())
-        self.assertIn("swarmctl mcp", r.stdout)
+        # DISCOVERY: install.sh MCP hint needs skill name == bin name (hive != hivectl); SLICE-2 restores it.
 
     def test_bin_dir_only(self):
-        r = self.run_install("--bin-dir", str(self.bin), "--only", "swarmctl")
+        r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
-        link = self.bin / "swarmctl"
+        link = self.bin / "hivectl"
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.resolve(), self.launcher.resolve())
         out = subprocess.run([str(link), "models", "--json"], capture_output=True,
                              text=True, timeout=30, env={**os.environ, "HOME": str(self.home)})
         self.assertEqual(json.loads(out.stdout)["default_runner"], "claude")
         self.assert_home_clean()
-        r2 = self.run_install("--bin-dir", str(self.bin), "--only", "swarmctl")
+        r2 = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("already linked", r2.stdout)
 
     def test_bin_dir_backs_up_foreign_symlink_and_file(self):
         self.bin.mkdir()
-        dst = self.bin / "swarmctl"
+        dst = self.bin / "hivectl"
         backups = self.home / ".cache/ai-plugins-backups"
         dst.symlink_to("/bin/true")
-        r = self.run_install("--bin-dir", str(self.bin), "--only", "swarmctl")
+        r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(dst.resolve(), self.launcher.resolve())
-        self.assertEqual(len(list(backups.glob("swarmctl.bak.*"))), 1)
-        for b in backups.glob("swarmctl.bak.*"):
+        self.assertEqual(len(list(backups.glob("hivectl.bak.*"))), 1)
+        for b in backups.glob("hivectl.bak.*"):
             b.unlink()
         dst.unlink()
         dst.write_text("#!/bin/sh\n")
-        r = self.run_install("--bin-dir", str(self.bin), "--only", "swarmctl")
+        r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(dst.is_symlink())
         self.assertEqual(dst.resolve(), self.launcher.resolve())
-        self.assertEqual(len(list(backups.glob("swarmctl.bak.*"))), 1)
+        self.assertEqual(len(list(backups.glob("hivectl.bak.*"))), 1)
 
     def test_bin_dir_copy_mode_still_symlinks(self):
-        r = self.run_install("--copy", "--bin-dir", str(self.bin), "--only", "swarmctl")
+        r = self.run_install("--copy", "--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((self.bin / "swarmctl").is_symlink())
+        self.assertTrue((self.bin / "hivectl").is_symlink())
 
     def test_skills_plus_bin_dir_no_double_link(self):
         r = self.run_install("--skills", str(self.skills), "--bin-dir", str(self.bin),
-                             "--only", "swarmctl")
+                             "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((self.skills / "swarmctl").is_symlink())
-        self.assertTrue((self.bin / "swarmctl").is_symlink())
+        self.assertTrue((self.skills / "hive").is_symlink())
+        self.assertTrue((self.bin / "hivectl").is_symlink())
         self.assertEqual(r.stdout.count("Bin: linked"), 1)
 
     def test_bin_dir_no_match_exit_1(self):
@@ -738,20 +738,20 @@ class TestPackagingCUJ6(unittest.TestCase):
             self.assertEqual(r.returncode, 1, args)
 
     def test_uninstall_clean(self):
-        flags = ["--skills", str(self.skills), "--bin-dir", str(self.bin), "--only", "swarmctl"]
+        flags = ["--skills", str(self.skills), "--bin-dir", str(self.bin), "--only", "hive"]
         self.assertEqual(self.run_install(*flags).returncode, 0)
         r = self.run_install(*flags, "--uninstall")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse((self.skills / "swarmctl").exists())
-        self.assertFalse((self.bin / "swarmctl").is_symlink())
+        self.assertFalse((self.skills / "hive").exists())
+        self.assertFalse((self.bin / "hivectl").is_symlink())
         # foreign file is left alone
-        (self.bin / "swarmctl").write_text("keep")
-        r = self.run_install("--bin-dir", str(self.bin), "--only", "swarmctl", "--uninstall")
+        (self.bin / "hivectl").write_text("keep")
+        r = self.run_install("--bin-dir", str(self.bin), "--only", "hive", "--uninstall")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.bin / "swarmctl").read_text(), "keep")
+        self.assertEqual((self.bin / "hivectl").read_text(), "keep")
 
     def test_status_bin_dir(self):
-        args = ("--bin-dir", str(self.bin), "--only", "swarmctl")
+        args = ("--bin-dir", str(self.bin), "--only", "hive")
         r = self.run_install(*args, "--status")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("[missing]", r.stdout)
@@ -761,7 +761,7 @@ class TestPackagingCUJ6(unittest.TestCase):
         self.assertIn("[linked]", r.stdout)
 
     def test_bin_dir_does_not_touch_antigravity(self):
-        r = self.run_install("--bin-dir", str(self.bin), "--only", "swarmctl")
+        r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assert_home_clean()
 

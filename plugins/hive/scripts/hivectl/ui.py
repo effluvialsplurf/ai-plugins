@@ -21,7 +21,7 @@ _SPA_HTML = SPA_HTML
 class SchemaVersionError(RuntimeError):
     def __init__(self, user_version: int, message: str = "") -> None:
         self.user_version = int(user_version)
-        super().__init__(message or f"Unmigrated v1 database (user_version={self.user_version} < 2); run a write-capable swarmctl command to migrate.")
+        super().__init__(message or f"Unmigrated v1 database (user_version={self.user_version} < 2); run a write-capable hivectl command to migrate.")
 
 
 class SwarmBusyError(RuntimeError):
@@ -46,7 +46,7 @@ def _resolve_swarm_child(swarm_root: Path | str, swarm_id: str) -> Path:
     validate_ident(swarm_id, "swarm")
     raw_root = Path(swarm_root)
     if raw_root.is_symlink():
-        raise ValueError("Refusing to follow symlinked .swarm root")
+        raise ValueError("Refusing to follow symlinked .hive root")
     root = raw_root.resolve()
     raw_target = root / swarm_id
     if raw_target.is_symlink():
@@ -258,7 +258,7 @@ def _is_git_excluded(repo_root: Path) -> bool:
                 ex = repo_root / ex
             if ex.is_file():
                 lines = {ln.strip() for ln in ex.read_text(encoding="utf-8", errors="replace").splitlines()}
-                if lines & {"/.swarm/", ".swarm/", ".swarm", "/.swarm"}:
+                if lines & {"/.hive/", ".hive/", ".hive", "/.hive"}:
                     return True
     except (OSError, subprocess.SubprocessError):
         pass
@@ -266,7 +266,7 @@ def _is_git_excluded(repo_root: Path) -> bool:
     if gi.is_file():
         try:
             lines = {ln.strip() for ln in gi.read_text(encoding="utf-8", errors="replace").splitlines()}
-            if lines & {"/.swarm/", ".swarm/", ".swarm", "/.swarm"}:
+            if lines & {"/.hive/", ".hive/", ".hive", "/.hive"}:
                 return True
         except OSError:
             pass
@@ -328,7 +328,7 @@ def _has_uncleaned_worktrees(swarm_dir: Path, workers: list[dict[str, Any]] | No
         try:
             entries = [e.name for e in wt_dir.iterdir() if e.name != ".gdignore"]
             if entries:
-                return (True, f"Uncleaned worktree(s) present under .swarm/{swarm_dir.name}/worktrees/ ({', '.join(sorted(entries)[:3])}); kill/clean workers first.")
+                return (True, f"Uncleaned worktree(s) present under .hive/{swarm_dir.name}/worktrees/ ({', '.join(sorted(entries)[:3])}); kill/clean workers first.")
         except OSError:
             pass
     for w in (workers or ()):
@@ -420,7 +420,7 @@ def _summarize_swarm(swarm_dir: Path) -> dict[str, Any]:
 def list_swarms(swarm_root: Path | str, *, default_swarm_id: str = "") -> dict[str, Any]:
     raw_root = Path(swarm_root)
     if raw_root.is_symlink():
-        raise ValueError("Refusing to follow symlinked .swarm root")
+        raise ValueError("Refusing to follow symlinked .hive root")
     root = raw_root.resolve()
     swarms: list[dict[str, Any]] = []
     if root.is_dir():
@@ -439,7 +439,7 @@ def list_swarms(swarm_root: Path | str, *, default_swarm_id: str = "") -> dict[s
     # Within same status bucket, sort newest activity first
     swarms.sort(key=lambda s: s["last_activity_at"] or "", reverse=True)
     swarms.sort(key=lambda s: rank.get(s["status"], 9))
-    repo_root = root.parent if root.name == ".swarm" else root
+    repo_root = root.parent if root.name == ".hive" else root
     return {
         "version": __version__,
         "repo_name": repo_root.name,

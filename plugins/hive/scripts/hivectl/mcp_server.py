@@ -93,8 +93,8 @@ def _check_keys(args: dict, allowed: set[str], required: set[str]) -> None:
 # ------------------------------------------------------------- identity/paths
 def _resolve_swarm_dir(swarm_dir: Any) -> tuple[Path, str, Path]:
     raw = Path(swarm_dir)
-    if raw.parent.name != ".swarm":
-        raise ValueError(f"swarm_dir must be <repo>/.swarm/<id>, got {str(raw)!r}")
+    if raw.parent.name != ".hive":
+        raise ValueError(f"swarm_dir must be <repo>/.hive/<id>, got {str(raw)!r}")
     validate_ident(raw.name, "swarm")
     return raw, raw.name, raw.parent.parent.resolve()
 
@@ -216,7 +216,7 @@ def _with_swarm(ctx: _Ctx, a: dict[str, Any]) -> _Ctx:
         raise PermissionError(f"Worker {ctx.agent!r} cannot target another swarm {sid!r}")
     if sid == ctx.swarm_id:
         return ctx
-    return _Ctx(ctx.repo_root / ".swarm" / sid, sid, ctx.repo_root, ctx.role, ctx.agent, ctx.token, ctx.client_host)
+    return _Ctx(ctx.repo_root / ".hive" / sid, sid, ctx.repo_root, ctx.role, ctx.agent, ctx.token, ctx.client_host)
 
 
 # ------------------------------------------------------------------ store use
@@ -337,9 +337,9 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
 
 # ---------------------------------------------------------------- tool bodies
 def _list_repo_swarms(repo_root: Path, default_swarm_id: str) -> dict[str, Any]:
-    sroot = (repo_root / ".swarm").resolve()
+    sroot = (repo_root / ".hive").resolve()
     swarms: list[dict[str, Any]] = []
-    if sroot.is_dir() and not (repo_root / ".swarm").is_symlink():
+    if sroot.is_dir() and not (repo_root / ".hive").is_symlink():
         for entry in sorted(sroot.iterdir(), key=lambda p: p.name):
             if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
                 continue
@@ -672,7 +672,7 @@ def _handle(ctx: _Ctx, msg: Any) -> dict[str, Any] | None:
             if c_name:
                 ctx.client_host = "codex" if "codex" in c_name else ("claude" if "claude" in c_name else c_name)
             result: Any = {"protocolVersion": req if req in _PROTOCOLS else "2024-11-05", "capabilities": {"tools": {}},
-                           "serverInfo": {"name": "swarmctl", "version": __version__}}
+                           "serverInfo": {"name": "hive", "version": __version__}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":

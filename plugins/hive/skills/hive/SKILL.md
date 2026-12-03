@@ -1,5 +1,5 @@
 ---
-name: swarmctl
+name: hive
 description: Use when delegating parallel side-work to background workers through the swarmctl MCP tools or CLI, coordinating them over a shared message board, or inspecting/configuring local swarm runners.
 ---
 

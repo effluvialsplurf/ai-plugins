@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from swarmctl import WorkspaceManager
+from hivectl import WorkspaceManager
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -31,7 +31,7 @@ class TestWorkspaceManager(unittest.TestCase):
         (self.repo / "README.md").write_text("# test repo\n", encoding="utf-8")
         _git(self.repo, "add", "README.md")
         _git(self.repo, "commit", "-m", "initial commit")
-        self.swarm_dir = self.repo / ".swarm" / "default"
+        self.swarm_dir = self.repo / ".hive" / "default"
         self.mgr = WorkspaceManager()
 
     def tearDown(self) -> None:
@@ -47,7 +47,7 @@ class TestWorkspaceManager(unittest.TestCase):
     def test_share_create_branch_and_clean_remove(self) -> None:
         wt_path, branch = self.mgr.create(self.repo, self.swarm_dir, "w2", "share")
         self.assertEqual(wt_path, (self.swarm_dir / "worktrees" / "w2").resolve())
-        self.assertEqual(branch, "swarm/default/w2")
+        self.assertEqual(branch, "hive/default/w2")
         self.assertTrue((wt_path / "README.md").exists())
 
         clean, status = self.mgr.verify_clean(wt_path)
@@ -123,30 +123,30 @@ class TestWorkspaceManager(unittest.TestCase):
     def test_security_guards_verify_clean_and_prune_all(self) -> None:
         # 1. B1: remove(force=True) refuses repo_root, outside paths, symlinks, and non-swarm branches
         with self.assertRaises(ValueError):
-            self.mgr.remove(self.repo, self.repo, "swarm/default/w1", "share", force=True)
+            self.mgr.remove(self.repo, self.repo, "hive/default/w1", "share", force=True)
         self.assertTrue((self.repo / "README.md").exists())
 
         outside = Path(self.tmp.name) / "outside"
         outside.mkdir()
         with self.assertRaises(ValueError):
-            self.mgr.remove(self.repo, outside, "swarm/default/w1", "share", force=True)
+            self.mgr.remove(self.repo, outside, "hive/default/w1", "share", force=True)
         self.assertTrue(outside.exists())
 
         valid_wt_slot = self.swarm_dir / "worktrees" / "w-sym"
         valid_wt_slot.parent.mkdir(parents=True, exist_ok=True)
         valid_wt_slot.symlink_to(outside)
         with self.assertRaises(ValueError):
-            self.mgr.remove(self.repo, valid_wt_slot, "swarm/default/w-sym", "share", force=True)
+            self.mgr.remove(self.repo, valid_wt_slot, "hive/default/w-sym", "share", force=True)
         valid_wt_slot.unlink()
 
         valid_wt_path = self.swarm_dir / "worktrees" / "w1"
-        for bad_branch in ["main", "master", "-D", "swarm/../evil/w1", "swarm/default/coordinator"]:
+        for bad_branch in ["main", "master", "-D", "hive/../evil/w1", "hive/default/coordinator"]:
             with self.assertRaises(ValueError, msg=f"expected failure for branch {bad_branch!r}"):
                 self.mgr.remove(self.repo, valid_wt_path, bad_branch, "share", force=True)
 
         # 2. H2: create refuses ../ traversal even when swarm_id=None, outside swarm_dir, and dangling symlinks
         with self.assertRaises(ValueError):
-            self.mgr.create(self.repo, self.repo / ".swarm" / "../evil", "w1", "share")
+            self.mgr.create(self.repo, self.repo / ".hive" / "../evil", "w1", "share")
         with self.assertRaises(ValueError):
             self.mgr.create(self.repo, outside / "default", "w1", "share")
 
@@ -159,7 +159,7 @@ class TestWorkspaceManager(unittest.TestCase):
         # 3. H3: verify_clean rejects file paths and gitignored non-worktree directories inside repo_root
         with self.assertRaises(RuntimeError):
             self.mgr.verify_clean(self.repo / "README.md")
-        (self.repo / ".gitignore").write_text(".swarm/\n", encoding="utf-8")
+        (self.repo / ".gitignore").write_text(".hive/\n", encoding="utf-8")
         fake_wt = self.swarm_dir / "worktrees" / "fake"
         fake_wt.mkdir(parents=True, exist_ok=True)
         (fake_wt / "uncommitted.txt").write_text("secret\n", encoding="utf-8")
@@ -192,7 +192,7 @@ class TestWorkspaceManager(unittest.TestCase):
         unborn.mkdir()
         _git(unborn, "init")
         with self.assertRaises(RuntimeError):
-            self.mgr.create(unborn, unborn / ".swarm" / "default", "w1", "share")
+            self.mgr.create(unborn, unborn / ".hive" / "default", "w1", "share")
 
         # 6. Invalid identifiers fail closed
         with self.assertRaises(ValueError):
@@ -223,13 +223,13 @@ class TestWorktreeHygieneBranches(unittest.TestCase):
     def test_hygiene_exclude_idempotent_gdignore_and_linked_worktree(self) -> None:
         self.mgr.ensure_repo_hygiene(self.repo)
         self.mgr.ensure_repo_hygiene(self.repo)
-        self.assertEqual(self._exclude_lines(self.repo).count("/.swarm/"), 1)
-        self.assertTrue((self.repo / ".swarm" / ".gdignore").is_file())
+        self.assertEqual(self._exclude_lines(self.repo).count("/.hive/"), 1)
+        self.assertTrue((self.repo / ".hive" / ".gdignore").is_file())
         self.assertEqual(_git(self.repo, "status", "--porcelain").stdout.strip(), "")
         wt, _b, _o = self._create("w1")
-        self.assertEqual(self._exclude_lines(wt).count("/.swarm/"), 1)
+        self.assertEqual(self._exclude_lines(wt).count("/.hive/"), 1)
         self.mgr.ensure_repo_hygiene(wt)
-        self.assertEqual(self._exclude_lines(wt).count("/.swarm/"), 1)
+        self.assertEqual(self._exclude_lines(wt).count("/.hive/"), 1)
 
     def test_external_worktree_root_create_and_remove(self) -> None:
         root = Path(self.tmp.name) / "ext"
@@ -241,7 +241,7 @@ class TestWorktreeHygieneBranches(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self._create("w2", worktree_root=bad)
         with self.assertRaises(ValueError):
-            self.mgr.remove(self.repo, wt, branch, "share", force=True)  # not under .swarm without root
+            self.mgr.remove(self.repo, wt, branch, "share", force=True)  # not under .hive without root
         self.mgr.remove(self.repo, wt, branch, "share", worktree_root=root)
         self.assertFalse(wt.exists())
 
@@ -272,7 +272,7 @@ class TestWorktreeHygieneBranches(unittest.TestCase):
         self.assertNotEqual(_git(wt, "rev-parse", "HEAD").stdout.strip(), "")
         two = self.mgr.create(self.repo, self.swarm_dir, "w2", "share")
         self.assertEqual(len(two), 2)
-        self.assertEqual(two[1], "swarm/default/w2")
+        self.assertEqual(two[1], "hive/default/w2")
 
     def test_name_48_chars_valid_49_invalid(self) -> None:
         wt, _b, _o = self._create("a" * 48)
@@ -306,16 +306,16 @@ class TestWorktreeHygieneBranches(unittest.TestCase):
         self.assertTrue(wt.exists())
         self.mgr.remove(self.repo, wt, "", "share", force=True, branch_owned=False)
         self.assertFalse(wt.exists())
-        refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/swarm-rescue/").stdout.split()
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/hive-rescue/").stdout.split()
         self.assertEqual(len(refs), 2)
-        self.assertTrue(refs[0].startswith("refs/swarm-rescue/w1-"))
+        self.assertTrue(refs[0].startswith("refs/hive-rescue/w1-"))
         self.assertEqual(refs[1], sha)
 
     def test_detach_reachable_head_removed_without_rescue(self) -> None:
         wt, _b, _o = self._create("w1", detach=True)
         self.mgr.remove(self.repo, wt, "", "share", force=False, branch_owned=False)
         self.assertFalse(wt.exists())
-        self.assertEqual(_git(self.repo, "for-each-ref", "refs/swarm-rescue/").stdout.strip(), "")
+        self.assertEqual(_git(self.repo, "for-each-ref", "refs/hive-rescue/").stdout.strip(), "")
 
 
     def test_branch_validation_rejects_at_and_shorthands(self) -> None:
@@ -359,23 +359,23 @@ class TestWorktreeHygieneBranches(unittest.TestCase):
         
         # Create wt without calling hygiene first
         wt_path = self.swarm_dir / "worktrees" / "w-fresh"
-        _git(self.repo, "worktree", "add", "-b", "swarm/default/w-fresh", str(wt_path), "HEAD")
+        _git(self.repo, "worktree", "add", "-b", "hive/default/w-fresh", str(wt_path), "HEAD")
         
         # Call ensure_repo_hygiene from wt_path
         self.mgr.ensure_repo_hygiene(wt_path)
         lines = exclude_path.read_text(encoding="utf-8").splitlines()
-        self.assertIn("/.swarm/", lines)
+        self.assertIn("/.hive/", lines)
         self.assertIn("bar", lines)
-        self.assertEqual(lines.count("/.swarm/"), 1)
+        self.assertEqual(lines.count("/.hive/"), 1)
         self.assertEqual(_git(wt_path, "status", "--porcelain").stdout.strip(), "")
-        self.mgr.remove(self.repo, wt_path, "swarm/default/w-fresh", "share", force=True)
+        self.mgr.remove(self.repo, wt_path, "hive/default/w-fresh", "share", force=True)
 
     def test_same_second_rescue_ref_uniqueness(self) -> None:
         wt, sha = self._unreachable_detached("w1")
         self.mgr.remove(self.repo, wt, "", "share", force=True, branch_owned=False)
         wt2, sha2 = self._unreachable_detached("w1")
         self.mgr.remove(self.repo, wt2, "", "share", force=True, branch_owned=False)
-        refs = _git(self.repo, "for-each-ref", "--format=%(refname)", "refs/swarm-rescue/").stdout.splitlines()
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname)", "refs/hive-rescue/").stdout.splitlines()
         self.assertEqual(len(refs), 2)
         self.assertNotEqual(refs[0], refs[1])
 
@@ -391,7 +391,7 @@ class TestWorktreeHygieneBranches(unittest.TestCase):
             self.mgr.remove(self.repo, wt, branch, "share", force=False, branch_owned=owned)
         self.mgr.remove(self.repo, wt, branch, "share", force=True, branch_owned=owned)
         self.assertFalse(wt.exists())
-        rescued = _git(self.repo, "for-each-ref", "--contains", sha, "refs/swarm-rescue/").stdout.strip()
+        rescued = _git(self.repo, "for-each-ref", "--contains", sha, "refs/hive-rescue/").stdout.strip()
         self.assertTrue(rescued)
 
 if __name__ == "__main__":

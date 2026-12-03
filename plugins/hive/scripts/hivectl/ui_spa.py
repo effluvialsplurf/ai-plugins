@@ -1,4 +1,4 @@
-"""Zero-dependency single-file HTML/CSS/JS SPA for `swarmctl ui` (v3 hybrid layout)."""
+"""Zero-dependency single-file HTML/CSS/JS SPA for `hivectl ui` (v3 hybrid layout)."""
 from __future__ import annotations
 
 SPA_HTML = r"""<!doctype html>
@@ -6,7 +6,7 @@ SPA_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>swarmctl ui</title>
+<title>hivectl ui</title>
 <style>
 :root{
   --bg:#0d1117;--surface:#161b22;--surface2:#1c2128;--border:#30363d;--border-soft:#21262d;
@@ -117,7 +117,7 @@ tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
   <div class="bar">
     <div class="row">
       <span id="live-dot" class="dot dot-live"></span>
-      <span class="brand">swarmctl</span>
+      <span class="brand">hivectl</span>
       <span id="hdr-ver" class="pill mono"></span>
       <span id="hdr-title" class="muted truncate" style="max-width:260px"></span>
       <span id="hdr-hygiene" class="pill"></span>
@@ -639,7 +639,7 @@ function renderBoard(filterOverride, maxH){
 
 function renderSwarmsTable(compact){
   const list = S.swarmsInfo.swarms || [];
-  if(!list.length) return `<div class="empty">No swarms found in ${esc(S.swarmsInfo.swarm_root||".swarm/")}.</div>`;
+  if(!list.length) return `<div class="empty">No swarms found in ${esc(S.swarmsInfo.swarm_root||".hive/")}.</div>`;
   return `<div class="tbl-wrap" data-scroll-id="tbl:swarms:${compact?1:0}"><table>
     <thead><tr>
       <th>Swarm</th><th>Status</th><th class="r">Workers</th>
@@ -922,7 +922,7 @@ function renderStorageTab(){
     <div class="card">
       <div class="card-hdr">
         <div class="row">
-          <h3 class="card-title">Repo-Wide Swarms &amp; Local Storage (.swarm/)</h3>
+          <h3 class="card-title">Repo-Wide Swarms &amp; Local Storage (.hive/)</h3>
           <span class="pill ${S.swarmsInfo.git_excluded?"pill-success":"pill-warning"}">${S.swarmsInfo.git_excluded?"Local-only (.git/info/exclude)":"Check .git/info/exclude"}</span>
         </div>
         <span class="muted" style="font-size:11px">Turn logs auto-cap at 20 turns/agent · Delete removes inactive, worktree-free swarms</span>
@@ -940,7 +940,7 @@ function renderModal(){
     <div class="modal space-y">
       <div style="font-size:15px;font-weight:700">Delete old swarm <span class="mono">${esc(sw.swarm_id)}</span>?</div>
       <div class="muted" style="font-size:12px;line-height:1.5">
-        This permanently removes <span class="mono">.swarm/${esc(sw.swarm_id)}/</span> from your local disk
+        This permanently removes <span class="mono">.hive/${esc(sw.swarm_id)}/</span> from your local disk
         (${fmtBytes(sw.db_size_bytes)} DB, ${sw.log_files_count} turn logs / ${fmtBytes(sw.log_size_bytes)}).
         Active swarms and uncleaned git worktrees are blocked by the server.
       </div>
@@ -1014,13 +1014,13 @@ function render(){
   document.getElementById("chk-killed").checked = S.showKilled;
   document.getElementById("btn-poll").textContent = S.polling ? "Pause" : "Resume";
   document.getElementById("live-dot").className = "dot " + (S.polling ? "dot-live" : "dot-muted");
-  document.getElementById("tab-meta").textContent = S.swarmId ? `${repoPrefix}.swarm/${S.swarmId} · head_seq=${S.snap?S.snap.head_seq:0}` : "No swarm selected";
+  document.getElementById("tab-meta").textContent = S.swarmId ? `${repoPrefix}.hive/${S.swarmId} · head_seq=${S.snap?S.snap.head_seq:0}` : "No swarm selected";
 
   document.querySelectorAll("#main-tabs .tab").forEach(b => b.classList.toggle("active", b.dataset.tab === S.tab));
 
   const root = document.getElementById("root");
   if(!S.swarmId){
-    root.innerHTML = `<div class="card"><div class="empty">No swarms found in this repository. Run <span class="mono">swarmctl --swarm &lt;project-slug&gt; init --title "..."</span> to start one.</div></div>`;
+    root.innerHTML = `<div class="card"><div class="empty">No swarms found in this repository. Run <span class="mono">hivectl --swarm &lt;project-slug&gt; init --title "..."</span> to start one.</div></div>`;
   } else if(S.snapError && S.tab !== "storage"){
     root.innerHTML = `<div class="space-y">
       <div class="banner pill-error"><span>Cannot read swarm <span class="mono">${esc(S.swarmId)}</span>: ${esc(S.snapError)}</span>
@@ -1028,7 +1028,7 @@ function render(){
       ${renderStorageTab()}
     </div>`;
   } else {
-    const rl = meta.rate_limited_at ? `<div class="banner pill-warning"><span><strong>Rate-Limited:</strong> ${esc(meta.rate_limit_reason||"paused")}</span><span class="mono">swarmctl --swarm ${esc(S.swarmId)} resume</span></div>` : "";
+    const rl = meta.rate_limited_at ? `<div class="banner pill-warning"><span><strong>Rate-Limited:</strong> ${esc(meta.rate_limit_reason||"paused")}</span><span class="mono">hivectl --swarm ${esc(S.swarmId)} resume</span></div>` : "";
     let view = "";
     if(S.tab === "overview") view = renderOverviewTab();
     else if(S.tab === "agents") view = renderAgentsTab();

@@ -47,7 +47,7 @@ def resolve_repo_root(repo: str | None = None, cwd: Path | None = None) -> Path:
         return p
     parts = base_cwd.parts
     for i in range(len(parts) - 3, 0, -1):
-        if parts[i] == ".swarm" and parts[i + 2] == "worktrees":
+        if parts[i] == ".hive" and parts[i + 2] == "worktrees":
             return Path(*parts[:i]).resolve()
     if base_cwd.is_dir():
         try:
@@ -68,13 +68,13 @@ def resolve_repo_root(repo: str | None = None, cwd: Path | None = None) -> Path:
 
 def resolve_swarm_dir(repo_root: Path, swarm_id: str) -> Path:
     validate_ident(swarm_id, "swarm")
-    return repo_root.resolve() / ".swarm" / swarm_id
+    return repo_root.resolve() / ".hive" / swarm_id
 
 
 def _open_existing_store(swarm_dir: Path) -> SwarmStore:
     db_path = swarm_dir / "board.db"
     if not db_path.is_file():
-        raise FileNotFoundError(f"Swarm store not initialized at {db_path} (run `swarmctl init` first)")
+        raise FileNotFoundError(f"Swarm store not initialized at {db_path} (run `hivectl init` first)")
     return SwarmStore(db_path)
 
 
@@ -145,7 +145,7 @@ def _add_sub(sub: Any, name: str, *specs: tuple[Any, ...], **kwargs: Any) -> arg
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="swarmctl", description="Minimalist local multi-agent swarm CLI", allow_abbrev=False)
+    p = argparse.ArgumentParser(prog="hivectl", description="Minimalist local multi-agent swarm CLI", allow_abbrev=False)
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     for fl, kw in (("--swarm", {"default": None}), ("--repo", {"default": None}),
                    ("--json", {"action": "store_true", "default": False, "dest": "json_global"})):
@@ -358,7 +358,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
     if worker_mode and cmd in ("init", "list", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume", "ui", "watch"):
-        raise PermissionError(f"Worker role cannot execute `swarmctl {cmd}`")
+        raise PermissionError(f"Worker role cannot execute `hivectl {cmd}`")
 
     if cmd == "config":
         return _handle_config(args, as_json)
@@ -397,13 +397,13 @@ def _dispatch(args: argparse.Namespace) -> int:
         try:
             from .mcp_server import serve_stdio  # type: ignore[import-not-found]
         except ModuleNotFoundError as exc:
-            if exc.name in ("swarmctl.mcp_server", "mcp_server"):
+            if exc.name in ("hivectl.mcp_server", "mcp_server"):
                 raise RuntimeError("MCP server is not available yet") from exc
             raise
         return int(serve_stdio(swarm_dir, agent_name=agent, role=role) or 0)
 
     if cmd == "list":
-        data = list_swarms(repo_root.resolve() / ".swarm", default_swarm_id=swarm_id)
+        data = list_swarms(repo_root.resolve() / ".hive", default_swarm_id=swarm_id)
         _emit(data, as_json, lambda d: print(
             f"Swarms in {d['swarm_root']} (repo={d['repo_name']}):\n" + (
                 "\n".join(
@@ -437,7 +437,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if cmd == "ui":
         target_ui_dir = swarm_dir
         if args.swarm is None and not os.environ.get("SWARMCTL_SWARM") and not (swarm_dir / "board.db").is_file():
-            swarm_root = repo_root.resolve() / ".swarm"
+            swarm_root = repo_root.resolve() / ".hive"
             if swarm_root.is_dir() and not swarm_root.is_symlink():
                 found = [s for s in list_swarms(swarm_root)["swarms"] if s["status"] != "v1_unmigrated"]
                 if found:
