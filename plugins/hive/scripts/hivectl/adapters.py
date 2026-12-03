@@ -267,7 +267,10 @@ class BaseAdapter:
 
     def build_env(self, req: TurnRequest) -> dict[str, str]:
         return {
-            **os.environ, "SWARMCTL_SWARM": req.swarm_id, "SWARMCTL_AGENT": req.worker_name,
+            **os.environ,
+            "HIVE_SWARM": req.swarm_id, "HIVE_AGENT": req.worker_name,
+            "HIVE_WORKER_TOKEN": req.worker_token, "HIVE_ROLE": "worker",
+            "SWARMCTL_SWARM": req.swarm_id, "SWARMCTL_AGENT": req.worker_name,
             "SWARMCTL_WORKER_TOKEN": req.worker_token, "SWARMCTL_ROLE": "worker",
         }
 
@@ -389,7 +392,8 @@ class ClaudeAdapter(BaseAdapter):
         return False
 
     def build_command(self, req: TurnRequest) -> list[str]:
-        stream = os.environ.get("SWARMCTL_OUTPUT_FORMAT", "").strip().lower() != "json"
+        fmt = os.environ.get("HIVE_OUTPUT_FORMAT") or os.environ.get("SWARMCTL_OUTPUT_FORMAT") or ""
+        stream = fmt.strip().lower() != "json"
         cmd = [self.binary, "-p", "--output-format", "stream-json" if stream else "json"]
         if stream:
             cmd.append("--verbose")
@@ -443,10 +447,10 @@ class TemplateAdapter(BaseAdapter):
     def build_command(self, req: TurnRequest) -> list[str]:
         tmpl = RUNNER_TEMPLATES[self.runner]
         if self.runner == "custom":
-            raw_cmd = os.environ.get("SWARMCTL_CUSTOM_CMD", "").strip()
+            raw_cmd = (os.environ.get("HIVE_CUSTOM_CMD") or os.environ.get("SWARMCTL_CUSTOM_CMD") or "").strip()
             argv = shlex.split(raw_cmd) if raw_cmd else []
             if not argv:
-                raise ValueError("SWARMCTL_CUSTOM_CMD must be set for custom runner")
+                raise ValueError("HIVE_CUSTOM_CMD must be set for custom runner")
         else:
             argv = list(tmpl["argv_base"])
         perm_map = tmpl["permission_flags"]

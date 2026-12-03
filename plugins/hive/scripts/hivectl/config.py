@@ -17,8 +17,8 @@ from typing import Any, Callable, Mapping, Optional, TextIO
 
 KNOWN_RUNNERS = ("claude", "codex", "gemini", "opencode", "custom")
 REVIEW_POLICIES = ("cross-vendor-if-available", "same-family-ok", "strict-cross-vendor")
-ROLES = ("orchestrator", "planner", "builder", "reviewer", "explorer")
-CONFIG_HINT = "run `swarmctl config` to enable and configure runners"
+ROLES = ("orchestrator", "manager", "planner", "builder", "reviewer", "explorer")
+CONFIG_HINT = "run `hivectl config` to enable and configure runners"
 PREFLIGHT_BUDGET_SEC = 2.0
 _RUNNER_BINARY = {"claude": "claude", "codex": "codex", "gemini": "gemini", "opencode": "opencode"}
 _RUNNER_AUTH = {"codex": (".codex", "auth.json")}
@@ -42,11 +42,11 @@ def default_config() -> dict[str, Any]:
         "version": 1, "default_runner": "claude", "review_policy": "cross-vendor-if-available",
         "runners": {"claude": {"enabled": True, "default_model": "sonnet"}},
         "roles": {
-            "orchestrator": role("opus", 1800), "planner": role("sonnet", 1800),
-            "builder": role("sonnet", 2400), "reviewer": role("sonnet", 1800),
-            "explorer": role("haiku", 600),
+            "orchestrator": role("opus", 1800), "manager": role("sonnet", 1800),
+            "planner": role("sonnet", 1800), "builder": role("sonnet", 2400),
+            "reviewer": role("sonnet", 1800), "explorer": role("haiku", 600),
         },
-        "swarmctl": {
+        "hive": {
             "default_timeout_sec": 1800, "stall_timeout_sec": 180,
             "wait_timeout_sec": {"claude": 300, "codex": 45, "default": 300}, "worktree_root": "",
         },
@@ -84,7 +84,7 @@ def validate_config(cfg: Any) -> dict[str, Any]:
         raise ConfigError(f"review_policy must be one of {', '.join(REVIEW_POLICIES)}")
     if cfg.get("default_runner") not in KNOWN_RUNNERS:
         raise ConfigError(f"default_runner must be one of {', '.join(KNOWN_RUNNERS)}")
-    for key in ("runners", "roles", "swarmctl"):
+    for key in ("runners", "roles", "hive"):
         if not isinstance(cfg.get(key), dict):
             raise ConfigError(f"{key} must be an object")
     for name, spec in cfg["runners"].items():
@@ -99,14 +99,41 @@ def validate_config(cfg: Any) -> dict[str, Any]:
             raise ConfigError(f"roles.{name}.runner must be one of {', '.join(KNOWN_RUNNERS)}")
         if "timeout_sec" in spec and not _pos_number(spec["timeout_sec"]):
             raise ConfigError(f"roles.{name}.timeout_sec must be a positive number")
-    sw = cfg["swarmctl"]
+    sw = cfg["hive"]
     for key in ("default_timeout_sec", "stall_timeout_sec"):
         if key in sw and not _pos_number(sw[key]):
-            raise ConfigError(f"swarmctl.{key} must be a positive number")
+            raise ConfigError(f"hive.{key} must be a positive number")
     waits = sw.get("wait_timeout_sec", {})
     if not isinstance(waits, dict) or not all(_pos_number(v) for v in waits.values()):
-        raise ConfigError("swarmctl.wait_timeout_sec must map names to positive numbers")
+        raise ConfigError("hive.wait_timeout_sec must map names to positive numbers")
     return cfg
+
+
+def _normalize_layer(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize legacy `"swarmctl"` section to `"hive"` per layer before merging."""
+    out = copy.deepcopy(dict(data))
+    if "swarmctl" not in out:
+        return out
+    legacy = out.pop("swarmctl")
+    if not isinstance(legacy, Mapping):
+        raise ConfigError("swarmctl must be an object")
+    if "hive" in out:
+        if not isinstance(out["hive"], Mapping):
+            raise ConfigError("hive must be an object")
+        merged = copy.deepcopy(dict(legacy))
+        _deep_merge(merged, out["hive"])
+        out["hive"] = merged
+    else:
+        out["hive"] = dict(legacy)
+    return out
+
+
+def _env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.environ.get(name)
+        if val:
+            return val
+    return default
 
 
 def _read_layer(path: Path) -> dict[str, Any]:
@@ -131,9 +158,10 @@ def load_config(repo: Any, cli: Optional[Mapping[str, Any]] = None, *, home: Opt
               (str(Path(repo) / ".ai-plugins.json"), _read_layer(Path(repo) / ".ai-plugins.json"))]
     if cli:
         layers.append(("<cli>", dict(cli)))
-    for label, data in layers:
-        _deep_merge(cfg, data)
+    for label, raw_data in layers:
         try:
+            data = _normalize_layer(raw_data)
+            _deep_merge(cfg, data)
             validate_config(cfg)
         except ConfigError as exc:
             raise ConfigError(f"{label}: {exc}") from exc
@@ -161,7 +189,7 @@ def save_user_config(cfg: Mapping[str, Any], *, home: Optional[Any] = None) -> P
 
 def _binary(runner: str) -> str:
     if runner == "custom":
-        parts = shlex.split(os.environ.get("SWARMCTL_CUSTOM_CMD", ""))
+        parts = shlex.split(_env_first("HIVE_CUSTOM_CMD", "SWARMCTL_CUSTOM_CMD"))
         return parts[0] if parts else ""
     return _RUNNER_BINARY[runner]
 
@@ -170,7 +198,7 @@ def preflight_runner(
     runner: str, cfg: Mapping[str, Any], *, which: Callable[[str], Optional[str]] = shutil.which,
     home: Optional[Any] = None, clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Local-only check (no subprocess, no network); raises PreflightError with a `swarmctl config` hint."""
+    """Local-only check (no subprocess, no network); raises PreflightError with a `hivectl config` hint."""
     start = clock()
     if runner not in KNOWN_RUNNERS:
         raise PreflightError(runner, f"unknown runner (known: {', '.join(KNOWN_RUNNERS)})")
@@ -245,11 +273,11 @@ def run_interactive_setup(
     existing = user_config_path(home)
     if existing.exists():
         try:
-            cfg = validate_config(_deep_merge(cfg, _read_layer(existing)))
+            cfg = validate_config(_deep_merge(cfg, _normalize_layer(_read_layer(existing))))
         except ConfigError as exc:
             cfg = default_config()
             stdout.write(f"warning: ignoring invalid existing config ({exc})\n")
-    stdout.write("swarmctl config: Claude is always enabled.\n")
+    stdout.write("hivectl config: Claude is always enabled.\n")
     for runner in KNOWN_RUNNERS[1:]:
         was = bool((cfg["runners"].get(runner) or {}).get("enabled"))
         answer = _ask(stdin, stdout, f"Enable {runner}? (y/n)", "y" if was else "n").lower()

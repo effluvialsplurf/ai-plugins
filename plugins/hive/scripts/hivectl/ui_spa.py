@@ -153,8 +153,8 @@ tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
 
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
-const LAYOUT_KEY = "swarmctl_ui_layout_v3";
-const THEME_KEY = "swarmctl_ui_theme_v3";
+const LAYOUT_KEY = "hive_ui_layout_v3";
+const THEME_KEY = "hive_ui_theme_v3";
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtTok = n => { n = Number(n||0); return n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"k" : String(n); };
 const fmtUsd = n => "$" + Number(n||0).toFixed(4);
@@ -197,7 +197,7 @@ const PRESETS = {
 
 function loadWidgets(){
   try{
-    const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "null");
+    const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) || localStorage.getItem("swarmctl_ui_layout_v3") || "null");
     if(Array.isArray(saved) && saved.length){
       const validIds = new Set(PRESETS.default.map(x => x.id));
       const clean = saved.filter(x => x && validIds.has(x.id)).map(x => ({
@@ -253,7 +253,7 @@ function applyTheme(t){
   try{ localStorage.setItem(THEME_KEY, t); }catch(_){}
 }
 try{
-  const savedTheme = localStorage.getItem(THEME_KEY);
+  const savedTheme = localStorage.getItem(THEME_KEY) || localStorage.getItem("swarmctl_ui_theme_v3");
   if(savedTheme) applyTheme(savedTheme);
   else if(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) applyTheme("light");
 }catch(_){}

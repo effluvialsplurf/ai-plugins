@@ -8,7 +8,7 @@ from typing import Any, Mapping, Sequence
 from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
 from .config import (
-    ROLES, _deep_merge, _read_layer, default_config, load_config, preflight_runner,
+    ROLES, _deep_merge, _env_first, _normalize_layer, _read_layer, default_config, load_config, preflight_runner,
     resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
 from .store import SwarmStore, _public_worker, default_swarm_title, validate_ident
@@ -20,7 +20,10 @@ from .worktree import WorkspaceManager
 CLAUDE_MODELS: tuple[str, ...] = ("sonnet", "opus", "haiku")
 CLAUDE_MODELS_ALL: tuple[str, ...] = ("sonnet", "opus", "haiku", "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5")
 _BATCH_LIMIT, _KILL_POLL_SEC, _KILL_GRACE_SEC, _WAIT_PROBE_SEC = 200, 0.05, 3.0, 1.0
-_WORKER_ENV_KEYS = ("SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT")
+_WORKER_ENV_KEYS = (
+    "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT",
+    "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT",
+)
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 
@@ -66,9 +69,23 @@ def resolve_repo_root(repo: str | None = None, cwd: Path | None = None) -> Path:
     return base_cwd
 
 
-def resolve_swarm_dir(repo_root: Path, swarm_id: str) -> Path:
+def _env(suffix: str, default: str = "", env: Mapping[str, str] | None = None) -> str:
+    e = os.environ if env is None else env
+    return e.get(f"HIVE_{suffix}") or e.get(f"SWARMCTL_{suffix}") or default
+
+
+def resolve_hive_dir(repo_root: Path, swarm_id: str) -> Path:
     validate_ident(swarm_id, "swarm")
-    return repo_root.resolve() / ".hive" / swarm_id
+    root = repo_root.resolve()
+    hive_dir = root / ".hive" / swarm_id
+    if not hive_dir.exists() and (root / ".swarm").exists():
+        raise FileNotFoundError(
+            f"Unmigrated .swarm/ directory found at {root / '.swarm'}; run `mv .swarm .hive` to migrate"
+        )
+    return hive_dir
+
+
+resolve_swarm_dir = resolve_hive_dir
 
 
 def _open_existing_store(swarm_dir: Path) -> SwarmStore:
@@ -79,8 +96,7 @@ def _open_existing_store(swarm_dir: Path) -> SwarmStore:
 
 
 def _is_worker_mode(env: Mapping[str, str] | None = None) -> bool:
-    e = os.environ if env is None else env
-    return e.get("SWARMCTL_ROLE") == "worker" or bool(e.get("SWARMCTL_WORKER_TOKEN"))
+    return _env("ROLE", env=env) == "worker" or bool(_env("WORKER_TOKEN", env=env))
 
 
 def _safe_ensure_supervisor(swarm_dir: Path, **kwargs: Any) -> int | None:
@@ -100,11 +116,11 @@ def _wake_supervisor_best_effort(swarm_dir: Path) -> None:
 
 def _resolve_wait_timeout(repo_root: Path, default_runner: str = "") -> float:
     cfg = load_config(repo_root)
-    waits = (cfg.get("swarmctl") or {}).get("wait_timeout_sec") or {}
+    waits = (cfg.get("hive") or {}).get("wait_timeout_sec") or {}
     orch_runner = str(((cfg.get("roles") or {}).get("orchestrator") or {}).get("runner") or "")
     cfg_runner = str(cfg.get("default_runner") or "")
     host = (
-        os.environ.get("SWARMCTL_HOST")
+        _env("HOST")
         or (cfg_runner if cfg_runner and cfg_runner != "claude" else "")
         or (orch_runner if orch_runner and orch_runner != "claude" else "")
         or (default_runner if default_runner and default_runner != "claude" else "")
@@ -127,7 +143,11 @@ def _drain_since(store: SwarmStore, since: int, limit: int = _BATCH_LIMIT) -> tu
 
 def _verify_pid_worker_token(pid: int, expected_token: str) -> bool:
     try:
-        return f"SWARMCTL_WORKER_TOKEN={expected_token}".encode("utf-8") in Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")
+        return (
+            f"HIVE_WORKER_TOKEN={expected_token}".encode("utf-8") in environ
+            or f"SWARMCTL_WORKER_TOKEN={expected_token}".encode("utf-8") in environ
+        )
     except OSError:
         return False
 
@@ -303,7 +323,7 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
     repo_root = resolve_repo_root(args.repo)
     if args.set_kv:
         u_path = user_config_path()
-        cfg = validate_config(_deep_merge(default_config(), _read_layer(u_path))) if u_path.exists() else default_config()
+        cfg = validate_config(_deep_merge(default_config(), _normalize_layer(_read_layer(u_path)))) if u_path.exists() else default_config()
         for item in args.set_kv:
             if "=" not in str(item):
                 raise ValueError(f"--set requires KEY=VALUE, got {item!r}")
@@ -325,6 +345,7 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
                     cur[k] = {}
                 cur = cur[k]
             cur[keys[-1]] = val
+        cfg = _normalize_layer(cfg)
         saved = save_user_config(cfg)
         if not args.show and not args.resolve_seat:
             _emit(load_config(repo_root), as_json, lambda _: print(f"saved {saved}", flush=True))
@@ -342,7 +363,7 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
         _emit(load_config(repo_root), as_json, lambda c: print(json.dumps(c, indent=2, sort_keys=True), flush=True))
         return 0
     if args.non_interactive and (u_path := user_config_path()).exists():
-        validate_config(_deep_merge(default_config(), _read_layer(u_path)))
+        validate_config(_deep_merge(default_config(), _normalize_layer(_read_layer(u_path))))
     in_s = io.StringIO("") if args.non_interactive else sys.stdin
     out_s = io.StringIO() if as_json else sys.stdout
     cfg = run_interactive_setup(in_s, out_s)
@@ -354,7 +375,7 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
 def _dispatch(args: argparse.Namespace) -> int:
     cmd = str(args.subcommand)
     as_json = bool(args.json_global or getattr(args, "json_sub", False))
-    swarm_id = args.swarm if args.swarm is not None else (os.environ.get("SWARMCTL_SWARM") or "default")
+    swarm_id = args.swarm if args.swarm is not None else (_env("SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
     if worker_mode and cmd in ("init", "list", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume", "ui", "watch"):
@@ -375,25 +396,25 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     repo_root = resolve_repo_root(args.repo)
-    swarm_dir = resolve_swarm_dir(repo_root, swarm_id)
+    swarm_dir = resolve_hive_dir(repo_root, swarm_id)
 
     if cmd == "mcp":
         role, agent = args.role, args.agent
         if worker_mode:
             if role == "coordinator":
                 raise PermissionError("Worker role cannot start MCP server with --role coordinator")
-            token = os.environ.get("SWARMCTL_WORKER_TOKEN") or ""
+            token = _env("WORKER_TOKEN")
             if not token:
-                raise PermissionError("Worker mode requires SWARMCTL_WORKER_TOKEN for MCP server")
+                raise PermissionError("Worker mode requires HIVE_WORKER_TOKEN for MCP server")
             with _open_existing_store(swarm_dir) as st:
                 owner = st.verify_worker_token(token)
-            env_agent = os.environ.get("SWARMCTL_AGENT") or owner
+            env_agent = _env("AGENT") or owner
             if (agent is not None and agent != owner) or env_agent != owner:
                 raise PermissionError(f"Worker token belongs to {owner!r}, cannot start MCP as {agent or env_agent!r}")
             role, agent = "worker", owner
         else:
             role = role or "coordinator"
-            agent = agent or ("coordinator" if role == "coordinator" else (os.environ.get("SWARMCTL_AGENT") or ""))
+            agent = agent or ("coordinator" if role == "coordinator" else _env("AGENT"))
         try:
             from .mcp_server import serve_stdio  # type: ignore[import-not-found]
         except ModuleNotFoundError as exc:
@@ -421,7 +442,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         if args.model:
             _validate_cli_arg(args.model, "model")
         cfg = load_config(repo_root)
-        wt_root = str(args.worktree_root if args.worktree_root is not None else (cfg.get("swarmctl", {}).get("worktree_root") or ""))
+        wt_root = str(args.worktree_root if args.worktree_root is not None else (cfg.get("hive", {}).get("worktree_root") or ""))
         WorkspaceManager().ensure_repo_hygiene(repo_root, worktree_root=wt_root or None)
         init_title = args.title if args.title else default_swarm_title(repo_root, swarm_id)
         with SwarmStore(swarm_dir / "board.db") as store:
@@ -436,12 +457,12 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if cmd == "ui":
         target_ui_dir = swarm_dir
-        if args.swarm is None and not os.environ.get("SWARMCTL_SWARM") and not (swarm_dir / "board.db").is_file():
+        if args.swarm is None and not _env("SWARM") and not (swarm_dir / "board.db").is_file():
             swarm_root = repo_root.resolve() / ".hive"
             if swarm_root.is_dir() and not swarm_root.is_symlink():
                 found = [s for s in list_swarms(swarm_root)["swarms"] if s["status"] != "v1_unmigrated"]
                 if found:
-                    target_ui_dir = resolve_swarm_dir(repo_root, found[0]["swarm_id"])
+                    target_ui_dir = resolve_hive_dir(repo_root, found[0]["swarm_id"])
         open_readonly_db(target_ui_dir).close()
         serve_ui(target_ui_dir, host=args.host, port=args.port, open_browser=bool(args.open_browser))
         return 0
@@ -494,7 +515,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                                   else str(role_spec.get("model") or meta["default_model"]))
             if resolved_model:
                 _validate_cli_arg(resolved_model, "model")
-            sw_cfg = cfg.get("swarmctl") or {}
+            sw_cfg = cfg.get("hive") or {}
             t_sec = (_finite_float(args.timeout, "--timeout", min_val=0.0, strict_gt=True) if args.timeout is not None
                      else float(role_spec.get("timeout_sec") or sw_cfg.get("default_timeout_sec") or 1800.0))
             s_sec = (_finite_float(args.stall_timeout, "--stall-timeout", min_val=0.0, strict_gt=True) if args.stall_timeout is not None
@@ -535,12 +556,12 @@ def _dispatch(args: argparse.Namespace) -> int:
                   as_json, lambda w: print(f"Killed worker {w['name']}", flush=True))
             return 0
         if cmd == "post":
-            token = (args.token or os.environ.get("SWARMCTL_WORKER_TOKEN") or "") if worker_mode else (args.token or "")
+            token = (args.token or _env("WORKER_TOKEN")) if worker_mode else (args.token or "")
             if worker_mode and not token:
-                raise PermissionError("Worker mode requires SWARMCTL_WORKER_TOKEN or --token")
+                raise PermissionError("Worker mode requires HIVE_WORKER_TOKEN or --token")
             if token:
                 owner = store.verify_worker_token(token)
-                env_agent = (os.environ.get("SWARMCTL_AGENT") or owner) if worker_mode else owner
+                env_agent = (_env("AGENT") or owner) if worker_mode else owner
                 sender = args.sender or env_agent
                 if sender != owner or env_agent != owner:
                     raise PermissionError(f"Worker token belongs to {owner!r}, cannot post as {sender!r}")

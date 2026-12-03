@@ -26,7 +26,14 @@ CLAUDE_MODELS = ("sonnet", "opus", "haiku")
 CLAUDE_MODELS_ALL = ("sonnet", "opus", "haiku", "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5")
 _PROTOCOLS = ("2025-03-26", "2024-11-05")
 _BATCH_LIMIT, _POLL_SEC, _KILL_POLL_SEC, _KILL_GRACE_SEC, _WAIT_PROBE_SEC = 200, 0.1, 0.05, 3.0, 1.0
-_WORKER_ENV_KEYS = ("SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT")
+_WORKER_ENV_KEYS = (
+    "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT",
+    "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT",
+)
+
+
+def _env(suffix: str, default: str = "") -> str:
+    return os.environ.get(f"HIVE_{suffix}") or os.environ.get(f"SWARMCTL_{suffix}") or default
 _E_PARSE, _E_REQ, _E_METHOD, _E_PARAMS, _E_INTERNAL = -32700, -32600, -32601, -32602, -32603
 _ACTIONS = ("status", "list", "models", "add", "model", "kill", "title", "inspect", "resume")
 _WORKER_TOOLS = ("post_message", "read_board")
@@ -102,19 +109,19 @@ def _resolve_swarm_dir(swarm_dir: Any) -> tuple[Path, str, Path]:
 def _resolve_identity(raw_dir: Path, agent_name: str | None, role: str) -> tuple[str, str, str | None]:
     if role not in ("coordinator", "worker"):
         raise ValueError(f"Invalid role: {role!r}")
-    worker_env = os.environ.get("SWARMCTL_ROLE") == "worker" or bool(os.environ.get("SWARMCTL_WORKER_TOKEN"))
+    worker_env = _env("ROLE") == "worker" or bool(_env("WORKER_TOKEN"))
     if worker_env and role == "coordinator":
         raise PermissionError("Worker role cannot start MCP server with role coordinator")
     db = raw_dir / "board.db"
     if role == "worker" or worker_env:
-        token = os.environ.get("SWARMCTL_WORKER_TOKEN") or ""
+        token = _env("WORKER_TOKEN")
         if not token:
-            raise PermissionError("Worker mode requires SWARMCTL_WORKER_TOKEN for MCP server")
+            raise PermissionError("Worker mode requires HIVE_WORKER_TOKEN for MCP server")
         if not db.is_file():
             raise FileNotFoundError(f"Swarm store not initialized at {db}")
         with SwarmStore(db) as st:
             owner = st.verify_worker_token(token)
-        env_agent = os.environ.get("SWARMCTL_AGENT")
+        env_agent = _env("AGENT")
         if (agent_name and agent_name != owner) or (env_agent and env_agent != owner):
             raise PermissionError(f"Worker token belongs to {owner!r}, cannot start MCP as {agent_name or env_agent!r}")
         return "worker", owner, token
@@ -151,7 +158,11 @@ def _drain_since(store: SwarmStore, since: int, limit: int = _BATCH_LIMIT) -> tu
 
 def _verify_pid_worker_token(pid: int, token: str) -> bool:
     try:
-        return f"SWARMCTL_WORKER_TOKEN={token}".encode("utf-8") in Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\x00")
+        return (
+            f"HIVE_WORKER_TOKEN={token}".encode("utf-8") in environ
+            or f"SWARMCTL_WORKER_TOKEN={token}".encode("utf-8") in environ
+        )
     except OSError:
         return False
 
@@ -226,7 +237,7 @@ def _open(ctx: _Ctx, create: bool = False, title: str | None = None) -> SwarmSto
         wt_root = ""
         is_new = not db.is_file()
         if is_new:
-            wt_root = str((load_config(ctx.repo_root).get("swarmctl") or {}).get("worktree_root") or "")
+            wt_root = str((load_config(ctx.repo_root).get("hive") or {}).get("worktree_root") or "")
             WorkspaceManager().ensure_repo_hygiene(ctx.repo_root, worktree_root=wt_root or None)
         init_title = title if title is not None else (default_swarm_title(ctx.repo_root, ctx.swarm_id) if is_new else "")
         with SwarmStore(db) as st:
@@ -446,8 +457,8 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
         raise ValueError("allow_write must be an array of strings")
     allow_w = tuple(_validate_write_path(_str_arg(p, "allow_write[]")) for p in (raw_aw or ()))
     add_title = _str_arg(a["title"], "title", allow_empty=True) if a.get("title") is not None else None
-    if unsafe and os.environ.get("SWARMCTL_DENY_UNSAFE") == "1":
-        raise PermissionError("unsafe workers are denied by SWARMCTL_DENY_UNSAFE=1")
+    if unsafe and _env("DENY_UNSAFE") == "1":
+        raise PermissionError("unsafe workers are denied by HIVE_DENY_UNSAFE=1")
     st = _open(ctx, create=True, title=add_title)
     with st:  # type: ignore[union-attr]
         existing = st.get_worker(name)
@@ -467,7 +478,7 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
                 _validate_cli_arg(_str_arg(a["model"], "model", allow_empty=True), "model") if a["model"] != "" else "")
         if model:
             _validate_cli_arg(model, "model")
-        sw_cfg = cfg.get("swarmctl") or {}
+        sw_cfg = cfg.get("hive") or {}
         t_sec = (_finite_float(a["timeout_sec"], "timeout_sec", lo=0.0) if a.get("timeout_sec") is not None
                  else float(role_spec.get("timeout_sec") or sw_cfg.get("default_timeout_sec") or 1800.0))
         s_sec = (_finite_float(a["stall_timeout_sec"], "stall_timeout_sec", lo=0.0) if a.get("stall_timeout_sec") is not None
@@ -547,7 +558,7 @@ def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
 
 def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
     cfg = load_config(ctx.repo_root)
-    waits = (cfg.get("swarmctl") or {}).get("wait_timeout_sec") or {}
+    waits = (cfg.get("hive") or {}).get("wait_timeout_sec") or {}
     orch_runner = str(((cfg.get("roles") or {}).get("orchestrator") or {}).get("runner") or "")
     cfg_runner = str(cfg.get("default_runner") or "")
     meta_runner = ""
@@ -558,7 +569,7 @@ def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
         except (sqlite3.OperationalError, RuntimeError):
             pass
     host = (
-        os.environ.get("SWARMCTL_HOST")
+        _env("HOST")
         or ctx.client_host
         or (cfg_runner if cfg_runner and cfg_runner != "claude" else "")
         or (orch_runner if orch_runner and orch_runner != "claude" else "")
