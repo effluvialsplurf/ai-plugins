@@ -6,7 +6,7 @@ SPA_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hivectl ui</title>
+<title>Hive UI</title>
 <style>
 :root{
   --bg:#0d1117;--surface:#161b22;--surface2:#1c2128;--border:#30363d;--border-soft:#21262d;
@@ -110,6 +110,15 @@ tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
 .modal{background:var(--surface);border:1px solid var(--border);border-radius:10px;max-width:460px;width:100%;padding:18px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
 .empty{padding:28px 16px;text-align:center;color:var(--muted);font-size:12px}
 .space-y{display:flex;flex-direction:column;gap:12px}
+.diff-box{background:var(--bg);border:1px solid var(--border);border-radius:7px;overflow:auto;max-height:560px;font-family:var(--mono);font-size:12px;line-height:1.45}
+.diff-line{padding:0 10px;white-space:pre;min-width:max-content}
+.diff-add{background:color-mix(in srgb,var(--success) 15%,transparent);color:var(--success)}
+.diff-del{background:color-mix(in srgb,var(--error) 15%,transparent);color:var(--error)}
+.diff-hunk{background:color-mix(in srgb,var(--primary) 12%,transparent);color:var(--primary);font-weight:600}
+.diff-hdr{background:var(--surface2);color:var(--fg);font-weight:700}
+.sev-blocker{color:var(--error);border-color:color-mix(in srgb,var(--error) 45%,transparent);background:color-mix(in srgb,var(--error) 14%,transparent)}
+.sev-warn{color:var(--warning);border-color:color-mix(in srgb,var(--warning) 45%,transparent);background:color-mix(in srgb,var(--warning) 14%,transparent)}
+.sev-note{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 45%,transparent);background:color-mix(in srgb,var(--primary) 14%,transparent)}
 </style>
 </head>
 <body>
@@ -117,7 +126,7 @@ tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
   <div class="bar">
     <div class="row">
       <span id="live-dot" class="dot dot-live"></span>
-      <span class="brand">hivectl</span>
+      <span class="brand">Hive</span>
       <span id="hdr-ver" class="pill mono"></span>
       <span id="hdr-title" class="muted truncate" style="max-width:260px"></span>
       <span id="hdr-hygiene" class="pill"></span>
@@ -143,6 +152,7 @@ tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
       <button class="tab" data-tab="agents">Agents &amp; Output</button>
       <button class="tab" data-tab="board">Board &amp; Comms</button>
       <button class="tab" data-tab="storage">Costs &amp; Storage</button>
+      <button class="tab" data-tab="review">Review</button>
     </div>
     <div id="tab-meta" class="row muted mono" style="font-size:11px"></div>
   </div>
@@ -245,7 +255,16 @@ const S = {
   deleteBusy: false,
   deleteErr: "",
   pollTicks: 0,
-  pendingRender: false
+  pendingRender: false,
+  reviewData: null,
+  reviewError: "",
+  reviewFlaggedOnly: false,
+  reviewSelectedWorker: "",
+  reviewSelectedTurn: {},
+  reviewDiffCache: {},
+  reviewDiffLoading: "",
+  reviewDiffError: "",
+  reviewSearch: ""
 };
 
 function applyTheme(t){
@@ -372,6 +391,71 @@ function resetSwarmCursors(){
   since = 0; logOffset = 0; logOffsets = {}; lastRenderSig = "";
   S.snap = null; S.snapError = ""; S.messages = []; S.workerLogs = {};
   S.selectedTurn = {}; S.boardFilter = "all";
+  S.reviewData = null; S.reviewError = ""; S.reviewSelectedWorker = "";
+  S.reviewSelectedTurn = {}; S.reviewDiffCache = {}; S.reviewDiffLoading = "";
+  S.reviewDiffError = "";
+}
+
+function reviewSnapSig(w){
+  const sn = w && w.snapshot;
+  return sn ? `${sn.turn_no}:${sn.head_sha||""}:${sn.captured_at||""}` : "none";
+}
+
+function reviewDiffKey(swarmId, worker, turn, flaggedOnly, snapSig){
+  return `${swarmId}|${worker}|${turn ?? "latest"}|${flaggedOnly?1:0}|${snapSig}`;
+}
+
+async function fetchReviews(){
+  if(!S.swarmId) return;
+  const f = S.reviewFlaggedOnly ? "1" : "0";
+  try{
+    const r = await fetch(`/api/reviews?swarm=${encodeURIComponent(S.swarmId)}&flagged_only=${f}&token=${encodeURIComponent(token)}`);
+    const d = await r.json().catch(() => ({}));
+    if(!r.ok){
+      S.reviewError = d.detail || d.error || ("HTTP " + r.status);
+      render();
+      return;
+    }
+    S.reviewError = "";
+    S.reviewData = d;
+    const ws = d.workers || [];
+    if(!ws.some(x => x.name === S.reviewSelectedWorker)){
+      S.reviewSelectedWorker = ws.length ? ws[0].name : "";
+    }
+    render();
+    if(S.tab === "review") fetchReviewDiffIfNeeded();
+  }catch(err){
+    S.reviewError = String(err || "Failed to fetch reviews");
+    render();
+  }
+}
+
+async function fetchReviewDiffIfNeeded(){
+  if(!S.swarmId || !S.reviewSelectedWorker || !S.reviewData) return;
+  const w = (S.reviewData.workers || []).find(x => x.name === S.reviewSelectedWorker);
+  if(!w || !w.snapshot) return;
+  const turn = S.reviewSelectedTurn[w.name] ?? w.snapshot.turn_no;
+  const key = reviewDiffKey(S.swarmId, w.name, turn, S.reviewFlaggedOnly, reviewSnapSig(w));
+  if(S.reviewDiffCache[key] || S.reviewDiffLoading === key) return;
+  S.reviewDiffLoading = key;
+  S.reviewDiffError = "";
+  render();
+  try{
+    const f = S.reviewFlaggedOnly ? "1" : "0";
+    const r = await fetch(`/api/reviews/${encodeURIComponent(w.name)}/diff?swarm=${encodeURIComponent(S.swarmId)}&turn=${encodeURIComponent(turn)}&flagged_only=${f}&token=${encodeURIComponent(token)}`);
+    const d = await r.json().catch(() => ({}));
+    if(!r.ok){
+      S.reviewDiffError = d.detail || d.error || ("HTTP " + r.status);
+    } else {
+      S.reviewDiffCache[key] = d;
+      S.reviewDiffError = "";
+    }
+  }catch(err){
+    S.reviewDiffError = String(err || "Failed to fetch diff");
+  }finally{
+    if(S.reviewDiffLoading === key) S.reviewDiffLoading = "";
+    render();
+  }
 }
 
 function computeDataSig(){
@@ -382,7 +466,8 @@ function computeDataSig(){
   const aSig = JSON.stringify((S.snap && S.snap.available_turns) || {});
   const rl = (S.snap && S.snap.meta && S.snap.meta.rate_limited_at) || "";
   const title = (S.snap && S.snap.meta && S.snap.meta.title) || "";
-  return `${S.swarmId}#${S.snap?S.snap.head_seq:0}#${S.messages.length}#${S.snapError}#${rl}#${title}#${swSig}#${wSig}#${uSig}#${lSig}#${aSig}`;
+  const revSig = S.reviewData ? (S.reviewData.workers || []).map(w => `${w.name}:${reviewSnapSig(w)}:${(w.flag_counts||{}).total||0}`).join(",") : "null";
+  return `${S.swarmId}#${S.snap?S.snap.head_seq:0}#${S.messages.length}#${S.snapError}#${rl}#${title}#${swSig}#${wSig}#${uSig}#${lSig}#${aSig}#${S.reviewFlaggedOnly}#${S.reviewSelectedWorker}#${revSig}#${S.reviewError}`;
 }
 
 function userInteractingInRoot(){
@@ -439,6 +524,7 @@ async function poll(){
     if(typeof t.next_offset === "number"){ logOffsets[w] = {turn: t.turn || 0, offset: t.next_offset}; }
   }
   ensureAgents();
+  if(S.tab === "review" && (S.reviewData === null || S.pollTicks % 4 === 0)) await fetchReviews();
   const sig = computeDataSig();
   if(sig === lastRenderSig && !S.pendingRender){
     updateElapsedInPlace();
@@ -932,6 +1018,178 @@ function renderStorageTab(){
   </div>`;
 }
 
+function sevBadge(sev, count){
+  const cls = sev === "blocker" ? "sev-blocker" : sev === "warn" ? "sev-warn" : "sev-note";
+  const lbl = count === undefined ? sev : `${count} ${sev}`;
+  return `<span class="pill ${cls}">${esc(lbl)}</span>`;
+}
+
+function renderDiffLines(diffText){
+  if(!diffText) return `<div class="empty">No diff hunks to display.</div>`;
+  const lines = String(diffText).split("\n");
+  return `<div class="diff-box" data-scroll-id="diff:review">${lines.map(ln => {
+    let cls = "diff-line";
+    if(ln.startsWith("diff --git ") || ln.startsWith("--- ") || ln.startsWith("+++ ") || ln.startsWith("index ")) cls += " diff-hdr";
+    else if(ln.startsWith("@@")) cls += " diff-hunk";
+    else if(ln.startsWith("+")) cls += " diff-add";
+    else if(ln.startsWith("-")) cls += " diff-del";
+    return `<div class="${cls}">${esc(ln || " ")}</div>`;
+  }).join("")}</div>`;
+}
+
+function renderReviewTab(){
+  const d = S.reviewData;
+  const allWorkers = (d && d.workers) || [];
+  const q = S.reviewSearch.trim().toLowerCase();
+  const vis = allWorkers.filter(w => {
+    if(!q) return true;
+    return [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q));
+  });
+  const sel = vis.find(w => w.name === S.reviewSelectedWorker) || vis[0] || null;
+  const hdr = `<div class="card"><div class="card-hdr">
+    <div class="row">
+      <h3 class="card-title">Code Review (Read-Only)</h3>
+      ${d ? `<span class="pill mono">v${Number(d.user_version||0)} · ${allWorkers.length} worker${allWorkers.length===1?"":"s"}</span>` : ""}
+    </div>
+    <div class="row">
+      <button class="btn btn-sm ${S.reviewFlaggedOnly?"btn-primary":""}" data-review-flagged-toggle>
+        ${S.reviewFlaggedOnly ? "Flagged Only: ON" : "Flagged Only: OFF"}
+      </button>
+    </div>
+  </div></div>`;
+  if(S.reviewError){
+    return `<div class="space-y">${hdr}<div class="banner pill-error"><span>Failed to load reviews: ${esc(S.reviewError)}</span></div></div>`;
+  }
+  if(!d){
+    return `<div class="space-y">${hdr}<div class="card"><div class="empty">Loading review snapshots...</div></div></div>`;
+  }
+  if(Number(d.user_version||0) < 3){
+    return `<div class="space-y">${hdr}<div class="card"><div class="empty">Review snapshots require a v3 swarm database (current: v${Number(d.user_version||0)}).</div></div></div>`;
+  }
+  if(!allWorkers.length){
+    const msg = S.reviewFlaggedOnly
+      ? "No flagged items found. Toggle Flagged Only off to view all workers."
+      : "No workers or review snapshots recorded in this swarm yet.";
+    return `<div class="space-y">${hdr}<div class="card"><div class="empty">${esc(msg)}</div></div></div>`;
+  }
+  const railHtml = `<aside class="card">
+    <div class="card-hdr"><h3 class="card-title">Workers (${vis.length})</h3></div>
+    <div class="card-body space-y" style="gap:8px">
+      <input type="text" data-review-search value="${esc(S.reviewSearch)}" placeholder="Filter worker, role, task..." style="width:100%">
+      <div class="space-y" data-scroll-id="rail:review" style="gap:6px;max-height:580px;overflow:auto">
+        ${vis.length ? vis.map(w => {
+          const sn = w.snapshot;
+          const fc = w.flag_counts || {};
+          const fCount = sn ? (sn.files || []).length : 0;
+          const cCount = sn ? Number(sn.commit_count || 0) : 0;
+          return `<button class="agent-btn ${sel&&w.name===sel.name?"sel":""}" data-review-worker="${esc(w.name)}">
+            <div class="row" style="justify-content:space-between;width:100%">
+              <span class="mono truncate" style="font-weight:700">${esc(w.name)}</span>
+              ${statePill(w.state)}
+            </div>
+            <div class="row" style="gap:4px">
+              <span class="pill">${esc(w.role||"builder")}</span>
+              ${w.parent_worker ? `<span class="pill pill-primary mono">mgr: ${esc(w.parent_worker)}</span>` : ""}
+            </div>
+            ${w.task_summary ? `<div class="muted clamp3" style="font-size:11px;width:100%">${esc(w.task_summary)}</div>` : ""}
+            <div class="row muted mono" style="justify-content:space-between;width:100%;font-size:11px">
+              <span class="truncate" style="max-width:130px">${esc(w.branch_name || w.workspace_mode || "-")}</span>
+              <span>${sn ? `${cCount}c · ${fCount}f` : "no snap"}</span>
+            </div>
+            ${(fc.blocker||fc.warn||fc.note) ? `<div class="row" style="gap:4px">
+              ${fc.blocker ? sevBadge("blocker", fc.blocker) : ""}
+              ${fc.warn ? sevBadge("warn", fc.warn) : ""}
+              ${fc.note ? sevBadge("note", fc.note) : ""}
+            </div>` : ""}
+          </button>`;
+        }).join("") : `<div class="empty">No matching workers.</div>`}
+      </div>
+    </div>
+  </aside>`;
+
+  let detailHtml = `<div class="card"><div class="empty">Select a worker to inspect review details.</div></div>`;
+  if(sel){
+    const sn = sel.snapshot;
+    const turns = sel.available_turns || [];
+    const activeTurn = sn ? (S.reviewSelectedTurn[sel.name] ?? sn.turn_no) : null;
+    const key = sn ? reviewDiffKey(S.swarmId, sel.name, activeTurn, S.reviewFlaggedOnly, reviewSnapSig(sel)) : "";
+    const diffRes = key ? S.reviewDiffCache[key] : null;
+    const flags = (diffRes && diffRes.flags) || sel.flags || [];
+    const files = (diffRes && diffRes.files) || (sn && sn.files) || [];
+    const commits = (sn && sn.commits) || [];
+    const isLoading = Boolean(key && S.reviewDiffLoading === key);
+
+    detailHtml = `<div class="space-y">
+      <div class="card"><div class="card-hdr">
+        <div class="row">
+          <span class="mono" style="font-weight:700;font-size:14px">${esc(sel.name)}</span>
+          <span class="pill">${esc(sel.role||"builder")}</span>
+          ${sel.parent_worker ? `<span class="pill pill-primary mono">mgr: ${esc(sel.parent_worker)}</span>` : ""}
+          ${sel.branch_name ? `<span class="pill mono">${esc(sel.branch_name)}</span>` : ""}
+        </div>
+        <div class="row">
+          ${turns.length ? `<select data-review-turn="${esc(sel.name)}">${turns.slice().reverse().map(t =>
+            `<option value="${t}" ${t===activeTurn?"selected":""}>Turn #${t}</option>`
+          ).join("")}</select>` : ""}
+        </div>
+      </div>
+      ${sel.task_summary ? `<div class="card-body" style="padding:8px 14px;border-bottom:1px solid var(--border-soft)"><span class="muted">Task:</span> ${esc(sel.task_summary)}</div>` : ""}
+      <div class="card-body space-y">
+        ${!sn ? `<div class="empty">No review snapshot captured for this worker (${esc(sel.workspace_mode||"inherit")} mode or no completed turns yet).</div>` : `
+          ${diffRes && diffRes.truncated ? `<div class="banner pill-warning" style="margin:0"><span>Snapshot diff was truncated to stay within review capture bounds.</span></div>` : ""}
+          ${flags.length ? `<div class="space-y" style="gap:6px">
+            <div class="card-title">Reviewer Flags (${flags.length})</div>
+            ${flags.map(fl => {
+              const loc = fl.file_path ? `${fl.file_path}${fl.line_start?":"+fl.line_start+(fl.line_end&&fl.line_end!==fl.line_start?"-"+fl.line_end:""):""}` : "worker-wide";
+              return `<div class="ev">
+                <div class="ev-hdr">
+                  <div class="row">${sevBadge(fl.severity)}<span class="mono">${esc(loc)}</span></div>
+                  <span class="mono muted" style="font-size:11px">by ${esc(fl.reviewer_name||"reviewer")} · T${Number(fl.turn_no||0)}</span>
+                </div>
+                <div class="ev-body">${esc(fl.summary)}</div>
+              </div>`;
+            }).join("")}
+          </div>` : `<div class="muted" style="font-size:12px">No reviewer flags for this snapshot.</div>`}
+
+          <div class="space-y" style="gap:6px">
+            <div class="card-title">Commits (${commits.length})</div>
+            ${commits.length ? `<div class="tbl-wrap"><table>
+              <thead><tr><th>SHA</th><th>Subject</th><th>Author Time</th></tr></thead>
+              <tbody>${commits.map(c => `<tr>
+                <td class="mono">${esc(String(c.sha||"").slice(0,7))}</td>
+                <td>${esc(c.subject||"")}</td>
+                <td class="mono muted">${esc(c.author_time||"")}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>` : `<div class="muted" style="font-size:12px">No commits recorded (uncommitted/empty).</div>`}
+          </div>
+
+          <div class="space-y" style="gap:6px">
+            <div class="card-title">Changed Files (${files.length})</div>
+            ${files.length ? `<div class="tbl-wrap"><table>
+              <thead><tr><th>Path</th><th class="r">+ / -</th><th>Flags</th></tr></thead>
+              <tbody>${files.map(f => `<tr>
+                <td class="mono">${esc(f.path)}</td>
+                <td class="r mono num">${f.binary ? "binary" : `+${Number(f.added||0)} / -${Number(f.deleted||0)}`}</td>
+                <td>${[f.binary?"binary":"", f.untracked?"untracked":"", f.truncated?"truncated":""].filter(Boolean).map(t => `<span class="pill">${esc(t)}</span>`).join(" ") || "-"}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>` : `<div class="muted" style="font-size:12px">No changed files.</div>`}
+          </div>
+
+          <div class="space-y" style="gap:6px">
+            <div class="row" style="justify-content:space-between">
+              <div class="card-title">Unified Diff ${diffRes ? `(${fmtBytes(diffRes.diff_bytes)})` : ""}</div>
+              ${isLoading ? `<span class="muted" style="font-size:11px">Loading diff...</span>` : ""}
+            </div>
+            ${S.reviewDiffError ? `<div class="banner pill-error" style="margin:0">${esc(S.reviewDiffError)}</div>` :
+              diffRes ? renderDiffLines(diffRes.diff) : `<div class="empty">${isLoading ? "Loading diff..." : "Diff not loaded yet."}</div>`}
+          </div>
+        `}
+      </div></div>
+    </div>`;
+  }
+  return `<div class="space-y">${hdr}<div class="split">${railHtml}${detailHtml}</div></div>`;
+}
+
 function renderModal(){
   const root = document.getElementById("modal-root");
   if(!S.deleteModal){ root.innerHTML = ""; return; }
@@ -1033,6 +1291,7 @@ function render(){
     if(S.tab === "overview") view = renderOverviewTab();
     else if(S.tab === "agents") view = renderAgentsTab();
     else if(S.tab === "board") view = renderBoardTab();
+    else if(S.tab === "review") view = renderReviewTab();
     else view = renderStorageTab();
     root.innerHTML = rl + view;
   }
@@ -1070,6 +1329,18 @@ function bindEvents(){
     el.onclick = () => { const sw = (S.swarmsInfo.swarms||[]).find(x => x.swarm_id === el.dataset.delSwarm); if(sw && sw.can_delete){ S.deleteModal = sw; S.deleteErr = ""; renderModal(); } };
   });
   document.querySelectorAll("[data-goto-storage]").forEach(el => { el.onclick = () => { S.tab = "storage"; render(); }; });
+  document.querySelectorAll("[data-review-flagged-toggle]").forEach(el => {
+    el.onclick = () => { S.reviewFlaggedOnly = !S.reviewFlaggedOnly; fetchReviews(); };
+  });
+  document.querySelectorAll("[data-review-worker]").forEach(el => {
+    el.onclick = () => { S.reviewSelectedWorker = el.dataset.reviewWorker; render(); fetchReviewDiffIfNeeded(); };
+  });
+  document.querySelectorAll("[data-review-turn]").forEach(el => {
+    el.onchange = () => { S.reviewSelectedTurn[el.dataset.reviewTurn] = Number(el.value); render(); fetchReviewDiffIfNeeded(); };
+  });
+  document.querySelectorAll("[data-review-search]").forEach(el => {
+    el.oninput = e => { const p = e.target.selectionStart; S.reviewSearch = e.target.value; render(); const n = document.querySelector("[data-review-search]"); if(n){ n.focus(); n.setSelectionRange(p,p); } };
+  });
 
   const cmp = document.getElementById("chk-compare");
   if(cmp) cmp.onchange = () => { S.compareMode = cmp.checked; render(); };
@@ -1112,7 +1383,7 @@ function bindEvents(){
   }
 }
 
-document.querySelectorAll("#main-tabs .tab").forEach(b => { b.onclick = () => { S.tab = b.dataset.tab; render(); }; });
+document.querySelectorAll("#main-tabs .tab").forEach(b => { b.onclick = () => { S.tab = b.dataset.tab; render(); if(S.tab === "review") fetchReviews(); }; });
 document.getElementById("swarm-sel").onchange = e => { S.swarmId = e.target.value; resetSwarmCursors(); poll(); };
 document.getElementById("chk-killed").onchange = e => { S.showKilled = e.target.checked; render(); };
 document.getElementById("btn-poll").onclick = () => { S.polling = !S.polling; render(); };
