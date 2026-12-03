@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "deep-review",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "description": "Three-axis code review of a branch or PR (correctness, structure, testing), plus a skill for acting on the review's findings.",
       "source": "./plugins/deep-review",
       "category": "development",
@@ -17,7 +17,7 @@
     },
     {
       "name": "build-loop",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "description": "Run a planned feature end to end with agents (plan, plan check, build, review, PR) with Claude, Kiro, Codex, and custom/agnostic harness adapters, plus the context and cache cost lessons as their own skill.",
       "source": "./plugins/build-loop",
       "category": "development",

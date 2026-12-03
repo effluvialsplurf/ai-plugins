@@ -144,8 +144,9 @@ class AgnosticSkillTests(unittest.TestCase):
 
     def test_v2_config_routing_and_coordinator_done_documented(self):
         swarm_skill = (ROOT / "plugins/hive/skills/hive/SKILL.md").read_text()
-        for token in ("swarmctl config", "swarmctl ui", "swarmctl watch", "swarmctl inspect", "swarmctl resume",
-                      "--role", "--review-for", "--branch", "--detach", "--timeout", "--allow-write",
+        for subcmd in ("config", "ui", "watch", "inspect", "resume"):
+            self.assertTrue(any(f"{cmd} {subcmd}" in swarm_skill for cmd in ("hivectl", "swarmctl")), subcmd)
+        for token in ("--role", "--review-for", "--branch", "--detach", "--timeout", "--allow-write",
                       "--allow-subagents", "~/.config/ai-plugins/config.json", ".ai-plugins.json"):
             self.assertIn(token, swarm_skill, token)
         claude_ref = (LR / "skills/lean-runbook/references/harness-claude.md").read_text()
@@ -197,28 +198,28 @@ class AgnosticSkillTests(unittest.TestCase):
             res, elapsed = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertLessEqual(elapsed, 2.0)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (b) Explicit runners.codex.enabled = false -> exit 2
             user_cfg.write_text(json.dumps({"version": 1, "runners": {"claude": {"enabled": True}, "codex": {"enabled": False}}}))
             res, elapsed = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertLessEqual(elapsed, 2.0)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (c) Non-bool runners.codex.enabled = "false" -> fails closed with exit 2
             user_cfg.write_text(json.dumps({"version": 1, "runners": {"codex": {"enabled": "false"}}}))
             res, _ = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertIn("runners.codex.enabled must be true or false", res.stderr)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (d) Malformed JSON -> fails closed with exit 2
             user_cfg.write_text("{bad json")
             res, _ = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertIn("invalid config JSON", res.stderr)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (e) Deep-merged layers: user enables codex, repo .ai-plugins.json customizes claude -> passes guard
             user_cfg.write_text(json.dumps({"version": 1, "runners": {"codex": {"enabled": True}}}))
