@@ -1,15 +1,18 @@
 """Single-instance flock-locked lazy local supervisor (`ADR-3`, `INV-2..6`, `D5..D8`)."""
 from __future__ import annotations
 
-import argparse, fcntl, json, os, re, signal, stat, subprocess, sys, time
+import argparse, fcntl, json, logging, os, re, signal, stat, subprocess, sys, time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 from .adapters import _PIPE_RESET_RE, _RATE_LIMIT_RE, BaseAdapter, StreamEvent, StreamParser, TurnRequest, format_prompt_delta, get_adapter
+from .review_capture import capture_worker_review
 from .store import SwarmStore, _now_iso
 from .worktree import WorkspaceManager
+
+logger = logging.getLogger(__name__)
 
 
 SUPERVISOR_VERSION = 2
@@ -107,7 +110,45 @@ def _iso(epoch: float | None) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="seconds") if epoch and epoch > 0 else ""
 
 
-def _finish_turn(store: SwarmStore, name: str, t: _ActiveTurn, res: Any, max_turns: int, model: str) -> None:
+def _capture_base_sha_if_missing(store: SwarmStore, w: dict[str, Any]) -> None:
+    if w.get("workspace_mode") != "share" or str(w.get("base_sha") or "").strip():
+        return
+    wt = str(w.get("workspace_path") or "")
+    if not wt:
+        return
+    try:
+        res = subprocess.run(
+            ["git", "-C", wt, "rev-parse", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5.0, check=False,
+        )
+        sha = (res.stdout or "").strip() if res.returncode == 0 else ""
+        if sha:
+            store.set_worker_base_sha(str(w["name"]), sha)
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        logger.warning("base_sha capture failed for %s: %s", w.get("name"), exc)
+
+
+def _kill_turn_no(store: SwarmStore, name: str, turn_count: int) -> int:
+    try:
+        existing = {int(s["turn_no"]) for s in store.list_review_snapshots(name)}
+    except Exception:
+        existing = set()
+    return turn_count + 1 if turn_count in existing else max(turn_count, 0)
+
+
+def _capture_review_best_effort(
+    store: SwarmStore, repo_root: Path | str, hive_dir: Path | str, name: str, turn_no: int
+) -> None:
+    try:
+        capture_worker_review(store, repo_root, hive_dir, name, turn_no)
+    except Exception as exc:
+        logger.warning("review capture failed for %s turn %s: %s", name, turn_no, exc)
+
+
+def _finish_turn(
+    store: SwarmStore, name: str, t: _ActiveTurn, res: Any, max_turns: int, model: str,
+    *, repo_root: Path | str = "", hive_dir: Path | str = "",
+) -> None:
     """Terminal-path classifier: 429 park > worker error > max_turns > clean exit (+ silent-turn summary)."""
     result, dmax, n, tok = t.result_ev, t.req.delivered_max_seq, t.turn_no, t.req.worker_token
     err_out = res.exit_code != 0 or (result is not None and result.is_error)
@@ -131,8 +172,12 @@ def _finish_turn(store: SwarmStore, name: str, t: _ActiveTurn, res: Any, max_tur
         except ValueError: pass
     if n >= max_turns:
         store.mark_stopped(name, dmax, error=f"Reached max_turns ({max_turns})")
+        if hive_dir:
+            _capture_review_best_effort(store, repo_root, hive_dir, name, n)
         return _alert(store, "circuit-breaker", f"worker {name} halted: reached max_turns ({max_turns})", tok)
     store.complete_turn(name, dmax, session_id=res.session_id or t.sid)
+    if hive_dir:
+        _capture_review_best_effort(store, repo_root, hive_dir, name, n)
     with store._read_tx() as conn:
         posted = conn.execute("SELECT COUNT(*) FROM messages WHERE sender = ? AND seq > ?", (name, t.turn_start_seq)).fetchone()[0]
     if not posted:
@@ -397,6 +442,9 @@ def run_supervisor_loop(
                         turn.adapter.cleanup_turn(turn.proc)
                     orphan_killing_term_at.pop(name, None)
                     if w["workspace_mode"] == "share":
+                        _capture_review_best_effort(
+                            store, meta["repo_root"], sdir, name, _kill_turn_no(store, name, int(w["turn_count"]))
+                        )
                         try:
                             wm.remove(meta["repo_root"], w["workspace_path"], w["branch_name"], "share", force=False,
                                       branch_owned=bool(w["branch_owned"]), worktree_root=meta["worktree_root"] or None)
@@ -429,7 +477,10 @@ def run_supervisor_loop(
                         res = turn.adapter.collect_turn(turn.proc, turn.req, timed_out=False)
                         _signal_pgid(turn.proc.pid, None, signal.SIGKILL)
                         _reap_zombie_pid(turn.proc.pid)
-                        _finish_turn(store, name, turn, res, int(store.get_meta()["max_turns"]), str(w_curr["model"]))
+                        _finish_turn(
+                            store, name, turn, res, int(store.get_meta()["max_turns"]), str(w_curr["model"]),
+                            repo_root=meta["repo_root"], hive_dir=sdir,
+                        )
                         continue
                     if not turn.reason:
                         if now - turn.started_at >= float(w_curr["timeout_sec"]):
@@ -449,6 +500,7 @@ def run_supervisor_loop(
 
                 for w in store.claim_runnable_workers():
                     w_name, dmax, tok = w["name"], int(w["delivered_max_seq"]), str(w["worker_token"])
+                    _capture_base_sha_if_missing(store, w)
                     proc: subprocess.Popen[bytes] | None = None
                     adapter: BaseAdapter | None = None
                     try:
