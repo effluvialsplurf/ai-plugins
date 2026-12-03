@@ -39,8 +39,8 @@ Canonical files, types, schemas, and entrypoints (`(planned)` until merged into 
 | 7 | `auto-review-capture` | 3 | `slice-review-capture` | Merged | 3c / ~520L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/auto-review-capture` |
 | 8 | `review-ui-api` | 3 | `slice-review-api` | Merged | 3c / ~490L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/review-ui-api` |
 | 9 | `review-ui-spa` | 4 | `slice-review-spa` | Merged | 3c / ~527L | #8 | `gemini-4-hydrogen-medium` / `gemini-4-neon-medium` | `slice/review-ui-spa` |
-| 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Spec | 2c / ~280L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/prekill-capture-e2e` |
-| 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Spec | 2c / ~260L | #3, #5 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/lean-runbook-manager-epic` |
+| 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Merged | 3c / ~481L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/prekill-capture-e2e` |
+| 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Merged | 3c / ~191L | #3, #5 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/lean-runbook-manager-epic` |
 
 ## 4. Unforeseen Work / Discovery Inbox
 Logged by Slice Workers instead of scope-creeping their active slice. Triage with the user.
@@ -50,7 +50,8 @@ Logged by Slice Workers instead of scope-creeping their active slice. Triage wit
 | D1 | `hive-rename-core` | `tools/test_{gate,layout,bump_version,agnostic_skills,install}.py` fail `tools/gate.sh` after `git mv plugins/swarmctl plugins/hive` unless minimal path/plugin-name updates land in `SLICE-1` | Fold minimal path fixes into `#1` (keeps `tools/gate.sh` green; ~310L total) |
 | D2 | `hive-rename-core` | `tools/check_agnostic.py` `ALLOWED_COMMAND_V` must allow both `swarmctl` and `hivectl` until `#3`/`#11` migrate sibling skills | Fold dual-allowlist into `#1`; tighten to `hivectl`-only in `#11` |
 | D3 | `hive-rename-core` | `install.sh:675` MCP hint checks `name == skill` (`hivectl != hive`), so `test_mcp_packaging.py` assertion temporarily deferred | Restore MCP hint in `install.sh` + re-enable assertion in `#2` (`hive-rename-compat`) — **Done** |
-| D4 | `manager-authz-cli` | `supervisor.py:459` constructs `TurnRequest(...)` without `role` (defaults to `"builder"` in `SLICE-5`) | Wire `role=str(w.get("role", "builder"))` in `supervisor.py` during `#10` (`prekill-capture-e2e`) |
+| D4 | `manager-authz-cli` | `supervisor.py:459` constructs `TurnRequest(...)` without `role` (defaults to `"builder"` in `SLICE-5`) | Wire `role=str(w.get("role", "builder"))` in `supervisor.py` during `#10` (`prekill-capture-e2e`) — **Done** |
+| D5 | `prekill-capture-e2e` | Global `diff.mnemonicPrefix=true` caused `git diff` to emit `c/`/`w/` headers, breaking `flagged_only=1` filtering | Prepended `-c diff.mnemonicPrefix=false -c diff.noprefix=false -c diff.relative=false` in `review_capture.py::_run_git` (`#10` `ab39b4d`) — **Done** |
 
 ## 5. Merge & Verification Log
 - `2026-12-03` initialized `epic/swarmctl-v3` from `main` (seeded from `docs/designs/swarmctl-v3/spec.md`)
@@ -63,3 +64,5 @@ Logged by Slice Workers instead of scope-creeping their active slice. Triage wit
 - `2026-12-03` #5 `manager-authz-cli` (`dc1598d`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (298 tests)
 - `2026-12-03` #9 `review-ui-spa` (`5b243fd`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-medium` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (309 tests)
 - `2026-12-03` #6 `manager-authz-mcp` (`8d71f0d`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-medium` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (308 tests)
+- `2026-12-03` #11 `lean-runbook-manager-epic` (`25b6689`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `claude-sub/claude-opus-5-5` (high, **true cross-vendor**, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (315 tests)
+- `2026-12-03` #10 `prekill-capture-e2e` (`0b5006c`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `claude-sub/claude-opus-5-5` (high, **true cross-vendor**, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (323 tests)
