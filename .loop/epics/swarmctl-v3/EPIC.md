@@ -23,8 +23,8 @@ Canonical files, types, schemas, and entrypoints (`(planned)` until merged into 
 - `plugins/hive/scripts/bin/hivectl`, `tools/bump_version.py` — v0.4.0 layout & rename-safe gate *(merged: `SLICE-1` `ca56876`)*
 - `config.py::load_config`, `cli.py::resolve_hive_dir` — per-layer `"swarmctl"`→`"hive"` merge, `ROLES += manager`, `HIVE_*`/`SWARMCTL_*` env resolver, fail-closed `.swarm/` *(merged: `SLICE-2` `947651e`)*
 - `store.py::SwarmStore` — v3 schema (`workers.{parent_worker,role,task_summary,base_sha}`, `meta.rr_cursor`, `review_snapshots`, `review_flags`), RR claim, no killed-name reuse *(merged: `SLICE-4` `0f8bccd`)*
-- `review_capture.py::capture_worker_review` — bounded `share`-only capture (`INV-5`) & locked JSON schemas *(planned: `SLICE-7`)*
-- `ui.py` — `GET /api/reviews`, `GET /api/reviews/<worker>/diff` *(planned: `SLICE-8`)*
+- `review_capture.py::capture_worker_review` — bounded `share`-only capture (`INV-5`) & locked JSON schemas *(merged: `SLICE-7` `03b0f8e`)*
+- `ui.py` — `GET /api/reviews`, `GET /api/reviews/<worker>/diff` (`build_reviews`, `read_worker_review_diff`, `filter_diff_by_flags`) *(merged: `SLICE-8` `0400090`)*
 
 ## 3. Slice Board (≤3 commits / ≤600 LOC per slice; cap ≤3 concurrent)
 
@@ -34,13 +34,13 @@ Canonical files, types, schemas, and entrypoints (`(planned)` until merged into 
 | 2 | `hive-rename-compat` | 2 | `slice-rename-compat` | Merged | 3c / ~400L | #1 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/hive-rename-compat` |
 | 3 | `hive-repo-tools-docs` | 2 | `slice-repo-tools-docs` | Merged | 2c / ~250L | #1 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/hive-repo-tools-docs` |
 | 4 | `hive-schema-v3` | 2 | `slice-schema-v3` | Merged | 2c / ~430L | #1 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/hive-schema-v3` |
-| 5 | `manager-authz-cli` | 3 | `slice-mgr-cli` | Spec | 3c / ~460L | #2, #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/manager-authz-cli` |
-| 6 | `manager-authz-mcp` | 3 | `slice-mgr-mcp` | Queued | 2c / ~340L | #2, #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/manager-authz-mcp` |
-| 7 | `auto-review-capture` | 3 | `slice-review-capture` | Building | 2c / ~450L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/auto-review-capture` |
-| 8 | `review-ui-api` | 3 | `slice-review-api` | Building | 2c / ~320L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/review-ui-api` |
-| 9 | `review-ui-spa` | 4 | `slice-review-spa` | Queued | 2c / ~360L | #8 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/review-ui-spa` |
-| 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Queued | 2c / ~280L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/prekill-capture-e2e` |
-| 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Queued | 2c / ~260L | #3, #5 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/lean-runbook-manager-epic` |
+| 5 | `manager-authz-cli` | 3 | `slice-mgr-cli` | Building | 3c / ~460L | #2, #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/manager-authz-cli` |
+| 6 | `manager-authz-mcp` | 3 | `slice-mgr-mcp` | Spec | 2c / ~340L | #2, #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/manager-authz-mcp` |
+| 7 | `auto-review-capture` | 3 | `slice-review-capture` | Merged | 3c / ~520L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/auto-review-capture` |
+| 8 | `review-ui-api` | 3 | `slice-review-api` | Merged | 3c / ~490L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/review-ui-api` |
+| 9 | `review-ui-spa` | 4 | `slice-review-spa` | Spec | 2c / ~360L | #8 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/review-ui-spa` |
+| 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Queued | 2c / ~280L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/prekill-capture-e2e` |
+| 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Queued | 2c / ~260L | #3, #5 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/lean-runbook-manager-epic` |
 
 ## 4. Unforeseen Work / Discovery Inbox
 Logged by Slice Workers instead of scope-creeping their active slice. Triage with the user.
@@ -49,7 +49,8 @@ Logged by Slice Workers instead of scope-creeping their active slice. Triage wit
 |---|---|---|---|
 | D1 | `hive-rename-core` | `tools/test_{gate,layout,bump_version,agnostic_skills,install}.py` fail `tools/gate.sh` after `git mv plugins/swarmctl plugins/hive` unless minimal path/plugin-name updates land in `SLICE-1` | Fold minimal path fixes into `#1` (keeps `tools/gate.sh` green; ~310L total) |
 | D2 | `hive-rename-core` | `tools/check_agnostic.py` `ALLOWED_COMMAND_V` must allow both `swarmctl` and `hivectl` until `#3`/`#11` migrate sibling skills | Fold dual-allowlist into `#1`; tighten to `hivectl`-only in `#11` |
-| D3 | `hive-rename-core` | `install.sh:675` MCP hint checks `name == skill` (`hivectl != hive`), so `test_mcp_packaging.py` assertion temporarily deferred | Restore MCP hint in `install.sh` + re-enable assertion in `#2` (`hive-rename-compat`) |
+| D3 | `hive-rename-core` | `install.sh:675` MCP hint checks `name == skill` (`hivectl != hive`), so `test_mcp_packaging.py` assertion temporarily deferred | Restore MCP hint in `install.sh` + re-enable assertion in `#2` (`hive-rename-compat`) — **Done** |
+| D4 | `manager-authz-cli` | `supervisor.py:459` constructs `TurnRequest(...)` without `role` (defaults to `"builder"` in `SLICE-5`) | Wire `role=str(w.get("role", "builder"))` in `supervisor.py` during `#10` (`prekill-capture-e2e`) |
 
 ## 5. Merge & Verification Log
 - `2026-12-03` initialized `epic/swarmctl-v3` from `main` (seeded from `docs/designs/swarmctl-v3/spec.md`)
@@ -57,3 +58,5 @@ Logged by Slice Workers instead of scope-creeping their active slice. Triage wit
 - `2026-12-03` #3 `hive-repo-tools-docs` (`0a70a6b`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE) | Gate: `tools/gate.sh` PASS (279 tests)
 - `2026-12-03` #4 `hive-schema-v3` (`0f8bccd`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE) | Gate: `tools/gate.sh` PASS (283 tests)
 - `2026-12-03` #2 `hive-rename-compat` (`947651e`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (288 tests)
+- `2026-12-03` #8 `review-ui-api` (`0400090`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (286 tests)
+- `2026-12-03` #7 `auto-review-capture` (`03b0f8e`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (292 tests)
