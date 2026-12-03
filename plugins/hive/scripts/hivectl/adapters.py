@@ -9,10 +9,23 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 _CLOSING_TAG_RE = re.compile(r"(?i)</(\s*(?:board_message|transcript_seed))")
-_CLAUDE_READONLY_TOOLS = "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl read *)"
+_ROLE_READONLY_SUBCMDS: dict[str, tuple[str, ...]] = {
+    "manager": ("add", "kill", "status", "inspect", "post", "read", "flag"),
+    "reviewer": ("post", "read", "flag"),
+}
+_DEFAULT_READONLY_SUBCMDS: tuple[str, ...] = ("post", "read")
 _CLAUDE_EDIT_TOOLS = "Read,Edit,Write,Grep,Glob,Bash"
 _BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
 _BAD_PATH_CHARS = set("*?[]{}(),\\")
+
+
+def _claude_readonly_tools(role: str) -> str:
+    subcmds = _ROLE_READONLY_SUBCMDS.get(role, _DEFAULT_READONLY_SUBCMDS)
+    rules = ["Read", "Grep", "Glob"]
+    for sub in subcmds:
+        rules.append(f"Bash(hivectl {sub} *)")
+        rules.append(f"Bash(hivectl --* {sub} *)")
+    return ",".join(rules)
 
 RUNNER_TEMPLATES: dict[str, dict[str, Any]] = {
     "codex": {
@@ -55,6 +68,7 @@ class TurnRequest:
     allow_write: tuple[str, ...] = ()
     allow_subagents: bool = False
     swarm_dir: str = ""
+    role: str = "builder"
 
 
 @dataclass(frozen=True)
@@ -269,9 +283,9 @@ class BaseAdapter:
         return {
             **os.environ,
             "HIVE_SWARM": req.swarm_id, "HIVE_AGENT": req.worker_name,
-            "HIVE_WORKER_TOKEN": req.worker_token, "HIVE_ROLE": "worker",
+            "HIVE_WORKER_TOKEN": req.worker_token, "HIVE_ROLE": req.role,
             "SWARMCTL_SWARM": req.swarm_id, "SWARMCTL_AGENT": req.worker_name,
-            "SWARMCTL_WORKER_TOKEN": req.worker_token, "SWARMCTL_ROLE": "worker",
+            "SWARMCTL_WORKER_TOKEN": req.worker_token, "SWARMCTL_ROLE": req.role,
         }
 
     def start_turn(self, req: TurnRequest) -> subprocess.Popen[bytes]:
@@ -352,7 +366,7 @@ def _validate_write_path(raw: str) -> str:
     ):
         raise ValueError(f"Invalid allow_write path: {raw!r}")
     parts = [x for x in PurePosixPath(raw).parts if x != "."]
-    if not parts or ".." in parts or parts[0].startswith(("~", "-")):
+    if not parts or ".." in parts or parts[0].startswith(("~", "-")) or parts[0] in (".hive", ".git"):
         raise ValueError(f"Invalid allow_write path: {raw!r}")
     return "/".join(parts)
 
@@ -415,7 +429,7 @@ class ClaudeAdapter(BaseAdapter):
             cmd.extend(["--setting-sources", ""])  # zero sources: no user/project/local settings are loaded
         if mode == "readonly":
             tools = "Read,Grep,Glob,Bash" + (",Write" if writes else "")
-            rules = _CLAUDE_READONLY_TOOLS + "".join(f",Write({w})" for w in writes)
+            rules = _claude_readonly_tools(req.role) + "".join(f",Write({w})" for w in writes)
             cmd.extend(["--tools", tools, "--permission-mode", "dontAsk", "--allowedTools", rules])
         elif mode == "edit":
             tools = _CLAUDE_EDIT_TOOLS + (",Agent" if req.allow_subagents else "")

@@ -58,9 +58,10 @@ class TestAdapters(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.swarm_dir = str(Path(self._tmp.name) / "swarm")
         self.mcp = str(Path(self.swarm_dir) / "mcp" / "empty.json")
-        old = os.environ.pop("SWARMCTL_OUTPUT_FORMAT", None)
-        if old is not None:
-            self.addCleanup(os.environ.__setitem__, "SWARMCTL_OUTPUT_FORMAT", old)
+        for k in ("HIVE_OUTPUT_FORMAT", "SWARMCTL_OUTPUT_FORMAT", "HIVE_CUSTOM_CMD", "SWARMCTL_CUSTOM_CMD"):
+            old = os.environ.pop(k, None)
+            if old is not None:
+                self.addCleanup(os.environ.__setitem__, k, old)
 
     def _iso(self) -> list[str]:
         return ["--strict-mcp-config", "--mcp-config", self.mcp, "--setting-sources", ""]
@@ -87,7 +88,7 @@ class TestAdapters(unittest.TestCase):
                 "--permission-mode",
                 "dontAsk",
                 "--allowedTools",
-                "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl read *)",
+                "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl --* post *),Bash(hivectl read *),Bash(hivectl --* read *)",
             ],
         )
         self.assertNotIn("--dangerously-skip-permissions", cmd_ro)
@@ -169,7 +170,8 @@ class TestAdapters(unittest.TestCase):
             os.environ["CLAUDECODE"] = "1"
             env = adapter.build_env(req_ro)
             self.assertNotIn("CLAUDECODE", env)
-            self.assertEqual(env["SWARMCTL_ROLE"], "worker")
+            self.assertEqual(env["SWARMCTL_ROLE"], "builder")
+            self.assertEqual(env["HIVE_ROLE"], "builder")
         finally:
             if old_cc is None:
                 os.environ.pop("CLAUDECODE", None)
@@ -190,10 +192,10 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob,Bash,Write")
         self.assertEqual(
             cmd[cmd.index("--allowedTools") + 1],
-            "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl read *),Write(docs/specs/a.md),Write(x/b.md)",
+            "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl --* post *),Bash(hivectl read *),Bash(hivectl --* read *),Write(docs/specs/a.md),Write(x/b.md)",
         )
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
-        for bad in ("../escape.md", "a/../../b", "/etc/hosts", "", ".", "a/*.md", "a\x00b", "a,b", "a)b", "~/x", "a\\b", "{a,b}"):
+        for bad in ("../escape.md", "a/../../b", "/etc/hosts", "", ".", "a/*.md", "a\x00b", "a,b", "a)b", "~/x", "a\\b", "{a,b}", ".hive", ".hive/x", "./.hive/x", ".git", ".git/config"):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 a.build_command(_make_req(allow_write=(bad,), swarm_dir=self.swarm_dir))
 
@@ -485,7 +487,7 @@ class TestAdapters(unittest.TestCase):
             self.assertEqual(res.session_id, "sid-99")
             self.assertEqual(
                 res.output_text,
-                "len=160000 swarm=default agent=worker-1 role=worker tok=tok-secret-123",
+                "len=160000 swarm=default agent=worker-1 role=builder tok=tok-secret-123",
             )
             self.assertIn("warn-line", res.error_text)
             self.assertEqual(getattr(proc, "_swarm_temp_files", ()), ())
@@ -653,6 +655,43 @@ class TestEmptyMcpConfig(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(write_empty_mcp_config(str(Path(td) / "swarm")), path)
             self.assertEqual(sorted(x.name for x in path.parent.iterdir()), ["empty.json"])
+
+
+class TestRoleAdapterAuthZ(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.swarm_dir = str(Path(self._tmp.name) / "swarm")
+        for k in ("HIVE_OUTPUT_FORMAT", "SWARMCTL_OUTPUT_FORMAT"):
+            old = os.environ.pop(k, None)
+            if old is not None:
+                self.addCleanup(os.environ.__setitem__, k, old)
+
+    def test_manager_and_reviewer_allowlists_and_env(self) -> None:
+        a = _adapter()
+        mgr_req = _make_req(role="manager", swarm_dir=self.swarm_dir)
+        mgr_cmd = a.build_command(mgr_req)
+        self.assertIn("--strict-mcp-config", mgr_cmd)
+        self.assertEqual(mgr_cmd[mgr_cmd.index("--mcp-config") + 1], str(Path(self.swarm_dir) / "mcp" / "empty.json"))
+        mgr_tools = mgr_cmd[mgr_cmd.index("--allowedTools") + 1]
+        for sub in ("add", "kill", "status", "inspect", "post", "read", "flag"):
+            self.assertIn(f"Bash(hivectl {sub} *)", mgr_tools)
+            self.assertIn(f"Bash(hivectl --* {sub} *)", mgr_tools)
+        for denied in ("wait", "resume", "model", "title", "init", "config"):
+            self.assertNotIn(f"hivectl {denied}", mgr_tools)
+            self.assertNotIn(f"hivectl --* {denied}", mgr_tools)
+        mgr_env = a.build_env(mgr_req)
+        self.assertEqual(mgr_env["HIVE_ROLE"], "manager")
+        self.assertEqual(mgr_env["SWARMCTL_ROLE"], "manager")
+
+        rev_req = _make_req(role="reviewer", swarm_dir=self.swarm_dir)
+        rev_tools = a.build_command(rev_req)[a.build_command(rev_req).index("--allowedTools") + 1]
+        for sub in ("post", "read", "flag"):
+            self.assertIn(f"Bash(hivectl {sub} *)", rev_tools)
+            self.assertIn(f"Bash(hivectl --* {sub} *)", rev_tools)
+        for denied in ("add", "kill", "status", "inspect", "wait"):
+            self.assertNotIn(f"hivectl {denied}", rev_tools)
+        self.assertEqual(a.build_env(rev_req)["HIVE_ROLE"], "reviewer")
 
 
 if __name__ == "__main__":
