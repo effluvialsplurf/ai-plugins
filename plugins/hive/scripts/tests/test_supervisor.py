@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -841,6 +843,104 @@ class TestSupervisor(unittest.TestCase):
         run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac)
         self.assertEqual((victim.read_text(encoding="utf-8"), self.store.get_worker("w-sym")["state"]), ("safe", "stopped"))  # type: ignore[index]
         self.assertIn("allow_write_json", self.store.get_worker("w-badjson")["last_error"])  # type: ignore[index]
+
+    def test_auto_review_capture_turn_exit_and_inherit_exclusion(self) -> None:
+        _git(self.root, "init", "-b", "main")
+        (self.root / "base.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.root, "add", "base.txt")
+        _git(self.root, "commit", "-m", "init")
+        base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(self.root), capture_output=True, text=True, check=True).stdout.strip()
+
+        self.store.init_swarm("default", str(self.root), max_concurrent=2, max_turns=10)
+        wm = WorkspaceManager()
+        wt, branch, owned = wm.create_v2(self.root, self.swarm_dir, "bld-share", "share", swarm_id="default")
+        self.store.add_worker(
+            "bld-share", "edit base", workspace_mode="share", workspace_path=str(wt),
+            branch_name=branch, branch_owned=int(owned),
+        )
+        self.store.add_worker("inh-read", "read only", workspace_mode="inherit", workspace_path=str(self.root))
+
+        fac = self._stream_stub(
+            "import subprocess\n"
+            "if agent == 'bld-share':\n"
+            "    wt = os.getcwd()\n"
+            "    open(os.path.join(wt, 'base.txt'), 'w').write('v2\\n')\n"
+            "    subprocess.run(['git', '-c', 'user.name=T', '-c', 'user.email=t@e.c', '-c', 'commit.gpgsign=false', 'commit', '-am', 'feat'], cwd=wt, check=True, stdout=subprocess.DEVNULL)\n"
+            "emit({'type':'system','subtype':'init','session_id':f's-{agent}'})\n"
+            "emit({'type':'result','result':'done'})\n"
+        )
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01, adapter_factory=fac)
+
+        w_share = self.store.get_worker("bld-share")
+        assert w_share is not None
+        self.assertEqual(w_share["base_sha"], base_sha)
+        snaps = self.store.list_review_snapshots("bld-share")
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0]["turn_no"], 1)
+        self.assertEqual(snaps[0]["commit_count"], 1)
+        diff_path = self.swarm_dir / snaps[0]["diff_relpath"]
+        self.assertTrue(diff_path.is_file())
+        self.assertEqual(stat.S_IMODE(diff_path.stat().st_mode), 0o600)
+        self.assertIn("v2", diff_path.read_text(encoding="utf-8"))
+        self.assertEqual(self.store.list_review_snapshots("inh-read"), [])
+
+    def test_auto_review_capture_post_reap_pre_remove_kill_and_resilience(self) -> None:
+        _git(self.root, "init", "-b", "main")
+        (self.root / "f.txt").write_text("0\n", encoding="utf-8")
+        _git(self.root, "add", "f.txt")
+        _git(self.root, "commit", "-m", "init")
+        base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(self.root), capture_output=True, text=True, check=True).stdout.strip()
+
+        self.store.init_swarm("default", str(self.root), max_concurrent=2, max_turns=10)
+        wm = WorkspaceManager()
+        wt1, br1, own1 = wm.create_v2(self.root, self.swarm_dir, "w-kill1", "share", swarm_id="default")
+        self.store.add_worker(
+            "w-kill1", "task", workspace_mode="share", workspace_path=str(wt1),
+            branch_name=br1, branch_owned=int(own1), base_sha=base_sha,
+        )
+        # Simulate turn 1 already captured, then worker edits again before kill
+        (wt1 / "f.txt").write_text("1\n", encoding="utf-8")
+        _git(wt1, "commit", "-am", "c1")
+        self.store.record_review_snapshot("w-kill1", 1, base_sha=base_sha, head_sha=base_sha, branch_name=br1)
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE workers SET turn_count = 1 WHERE name = 'w-kill1'")
+        (wt1 / "f.txt").write_text("2\n", encoding="utf-8")
+        _git(wt1, "commit", "-am", "c2")
+        self.store.mark_killing("w-kill1")
+
+        # Worker killed at turn_count=0 with no prior snapshot -> turn_no=0
+        wt0, br0, own0 = wm.create_v2(self.root, self.swarm_dir, "w-kill0", "share", swarm_id="default")
+        self.store.add_worker(
+            "w-kill0", "task0", workspace_mode="share", workspace_path=str(wt0),
+            branch_name=br0, branch_owned=int(own0), base_sha=base_sha,
+        )
+        (wt0 / "f.txt").write_text("zero\n", encoding="utf-8")
+        _git(wt0, "commit", "-am", "c0")
+        self.store.mark_killing("w-kill0")
+
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01, workspace_manager=wm)
+
+        self.assertEqual(self.store.get_worker("w-kill1")["state"], "killed")  # type: ignore[index]
+        self.assertFalse(wt1.exists())
+        snaps1 = self.store.list_review_snapshots("w-kill1")
+        self.assertEqual([s["turn_no"] for s in snaps1], [1, 2])
+        self.assertIn("+2", (self.swarm_dir / snaps1[1]["diff_relpath"]).read_text(encoding="utf-8"))
+
+        self.assertEqual(self.store.get_worker("w-kill0")["state"], "killed")  # type: ignore[index]
+        snaps0 = self.store.list_review_snapshots("w-kill0")
+        self.assertEqual([s["turn_no"] for s in snaps0], [0])
+
+        # Non-blocking resilience: capture failure never blocks _finish_turn or kill cleanup
+        wt_err, br_err, own_err = wm.create_v2(self.root, self.swarm_dir, "w-giterr", "share", swarm_id="default")
+        self.store.add_worker(
+            "w-giterr", "err", workspace_mode="share", workspace_path=str(wt_err),
+            branch_name=br_err, branch_owned=int(own_err), base_sha=base_sha,
+        )
+        self.store.mark_killing("w-giterr")
+        with mock.patch("hivectl.supervisor.capture_worker_review", side_effect=RuntimeError("boom")):
+            run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01, workspace_manager=wm)
+        self.assertEqual(self.store.get_worker("w-giterr")["state"], "killed")  # type: ignore[index]
+        self.assertFalse(wt_err.exists())
 
 
 if __name__ == "__main__":

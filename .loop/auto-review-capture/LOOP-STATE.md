@@ -18,3 +18,4 @@ Read this file first after a compaction or fresh session. Keep entries to 1 line
 ## Progress Log
 - `2026-12-03` initialized `auto-review-capture` on `slice/auto-review-capture` (`epic/swarmctl-v3`); Stage 1-2 spec & Goldfish alignment complete.
 - `2026-12-03` Spec Gate OPEN; Stage 3 `plan.md` written; starting Stage 4 TDD build.
+- `2026-12-03` C1 `review_capture.py` + `test_review_capture.py` (5/5 pass); C2 `supervisor.py` hooks + `test_supervisor.py` (19/19 pass); running `tools/gate.sh`.
