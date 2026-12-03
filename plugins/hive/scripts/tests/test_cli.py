@@ -68,7 +68,10 @@ class TestCli(unittest.TestCase):
         self._saved_env = dict(os.environ)
         os.environ["HOME"] = str(self.home)
         os.environ["PATH"] = f"{self.fakebin}{os.pathsep}{os.environ.get('PATH', '')}"
-        for k in ("SWARMCTL_SWARM", "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT"):
+        for k in (
+            "HIVE_SWARM", "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT", "HIVE_HOST",
+            "SWARMCTL_SWARM", "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT", "SWARMCTL_HOST",
+        ):
             os.environ.pop(k, None)
 
     def tearDown(self) -> None:
@@ -634,19 +637,25 @@ class TestCli(unittest.TestCase):
         observed_env: dict[str, str | None] = {}
 
         def _capture_env(*_a: object, **_kw: object) -> int:
-            for k in ("SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT"):
+            for k in (
+                "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT",
+                "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT",
+            ):
                 observed_env[k] = os.environ.get(k)
             return 9999
 
         with patch("hivectl.cli.ensure_supervisor", side_effect=_capture_env):
             code, _, err = self._run_cli(
                 ["--repo", str(self.repo), "supervise", "--daemon", "--json"],
-                env={"SWARMCTL_AGENT": "leaked_agent"},
+                env={"HIVE_AGENT": "leaked_hive", "SWARMCTL_AGENT": "leaked_agent"},
             )
             self.assertEqual(code, 0, err)
             self.assertEqual(
                 observed_env,
-                {"SWARMCTL_WORKER_TOKEN": None, "SWARMCTL_ROLE": None, "SWARMCTL_AGENT": None},
+                {
+                    "HIVE_WORKER_TOKEN": None, "HIVE_ROLE": None, "HIVE_AGENT": None,
+                    "SWARMCTL_WORKER_TOKEN": None, "SWARMCTL_ROLE": None, "SWARMCTL_AGENT": None,
+                },
             )
 
         # Human output sanitizes embedded newlines and ANSI escapes to prevent spoofing
@@ -1314,6 +1323,213 @@ class TestCli(unittest.TestCase):
         with patch("hivectl.cli._wake_supervisor_best_effort") as mock_idle:
             self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "2", "--timeout", "0.1", "--poll-sec", "0.02", "--json"])
             mock_idle.assert_not_called()
+
+    def test_manager_authz_team_scoping_and_base_sha(self) -> None:
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "init"])[0], 0)
+        head_sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "mgr-a", "--role", "manager", "--brief", "Manage team A", "--no-wake"])[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "mgr-b", "--role", "manager", "--brief", "Manage team B", "--no-wake"])[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "coord-leaf", "--workspace", "share", "--brief", "Coord leaf", "--no-wake"])[0], 0)
+        with SwarmStore(self.db_path) as st:
+            mgr_a_tok = str(st.get_worker_internal("mgr-a")["worker_token"])
+            coord_leaf = st.get_worker("coord-leaf")
+            self.assertEqual(coord_leaf["base_sha"], head_sha)
+
+        # Even with forged HIVE_ROLE=coordinator, DB-backed AuthZ enforces manager scope
+        mgr_env = {"HIVE_WORKER_TOKEN": mgr_a_tok, "HIVE_ROLE": "coordinator", "HIVE_AGENT": "mgr-a"}
+        code, out, err = self._run_cli(
+            ["--repo", str(self.repo), "add", "bld-a1", "--workspace", "share", "--brief", "Build A1\nMore details", "--no-wake", "--json"],
+            env=mgr_env,
+        )
+        self.assertEqual(code, 0, err)
+        added = json.loads(out)
+        self.assertEqual(added["parent_worker"], "mgr-a")
+        self.assertEqual(added["role"], "builder")
+        self.assertEqual(added["base_sha"], head_sha)
+
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "add", "rev-a1", "--role", "reviewer", "--brief", "Review A", "--no-wake"], env=mgr_env)[0],
+            0,
+        )
+
+        # Manager denied: --role manager, --fork, --unsafe, --allow-subagents, wait, resume, model, title
+        for bad_args in (
+            ["add", "sub-mgr", "--role", "manager", "--brief", "x", "--no-wake"],
+            ["add", "forked", "--fork", "coord-leaf", "--brief", "x", "--no-wake"],
+            ["add", "uns", "--unsafe", "--brief", "x", "--no-wake"],
+            ["add", "subag", "--allow-subagents", "--brief", "x", "--no-wake"],
+            ["wait", "--for", "mgr-a", "--since", "0"],
+            ["resume"],
+            ["model", "bld-a1", "opus"],
+            ["title", "hijack"],
+        ):
+            c, _, _ = self._run_cli(["--repo", str(self.repo), *bad_args], env=mgr_env)
+            self.assertEqual(c, 1, f"expected denial for {bad_args!r}")
+
+        # Status scoped to own team + self only
+        c, out_st, err_st = self._run_cli(["--repo", str(self.repo), "status", "--json"], env=mgr_env)
+        self.assertEqual(c, 0, err_st)
+        names = {w["name"] for w in json.loads(out_st)["workers"]}
+        self.assertEqual(names, {"mgr-a", "bld-a1", "rev-a1"})
+
+        # Inspect/kill allowed for own team, denied for coord-leaf and mgr-b
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "inspect", "bld-a1", "--json"], env=mgr_env)[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "inspect", "coord-leaf"], env=mgr_env)[0], 1)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "kill", "coord-leaf", "--force"], env=mgr_env)[0], 1)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "kill", "mgr-b", "--force"], env=mgr_env)[0], 1)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "kill", "bld-a1", "--force"], env=mgr_env)[0], 0)
+
+    def test_kill_cascade_order_and_guard(self) -> None:
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "init"])[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "mgr-a", "--role", "manager", "--brief", "M", "--no-wake"])[0], 0)
+        with SwarmStore(self.db_path) as st:
+            mgr_tok = str(st.get_worker_internal("mgr-a")["worker_token"])
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "add", "bld-1", "--workspace", "share", "--brief", "B", "--no-wake"], env={"HIVE_WORKER_TOKEN": mgr_tok})[0],
+            0,
+        )
+
+        # Without --cascade, kill fails closed
+        code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "mgr-a"])
+        self.assertEqual(code, 1)
+        self.assertIn("--cascade", err)
+
+        # With --cascade, mgr-a is marked killing before bld-1 is killed
+        events: list[tuple[str, str]] = []
+        orig_mark_killing = SwarmStore.mark_killing
+        orig_mark_killed = SwarmStore.mark_killed
+
+        def _spy_killing(st_self: SwarmStore, name: str) -> dict[str, object]:
+            events.append(("killing", name))
+            return orig_mark_killing(st_self, name)
+
+        def _spy_killed(st_self: SwarmStore, name: str) -> dict[str, object]:
+            events.append(("killed", name))
+            return orig_mark_killed(st_self, name)
+
+        with patch.object(SwarmStore, "mark_killing", _spy_killing), patch.object(SwarmStore, "mark_killed", _spy_killed):
+            code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "mgr-a", "--cascade", "--force"])
+        self.assertEqual(code, 0, err)
+        self.assertLess(events.index(("killing", "mgr-a")), events.index(("killed", "bld-1")))
+        self.assertLess(events.index(("killed", "bld-1")), events.index(("killed", "mgr-a")))
+
+    def test_flag_cli_role_and_team_scoping(self) -> None:
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "init"])[0], 0)
+        for name in ("mgr-a", "mgr-b"):
+            self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", name, "--role", "manager", "--brief", name, "--no-wake"])[0], 0)
+        with SwarmStore(self.db_path) as st:
+            tok_a = str(st.get_worker_internal("mgr-a")["worker_token"])
+            tok_b = str(st.get_worker_internal("mgr-b")["worker_token"])
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "bld-a1", "--brief", "B1", "--no-wake"], env={"HIVE_WORKER_TOKEN": tok_a})[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "rev-a1", "--role", "reviewer", "--brief", "R1", "--no-wake"], env={"HIVE_WORKER_TOKEN": tok_a})[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "bld-b1", "--brief", "B2", "--no-wake"], env={"HIVE_WORKER_TOKEN": tok_b})[0], 0)
+        with SwarmStore(self.db_path) as st:
+            rev_tok = str(st.get_worker_internal("rev-a1")["worker_token"])
+            bld_tok = str(st.get_worker_internal("bld-a1")["worker_token"])
+
+        # Reviewer flags own-team sibling
+        c, out, err = self._run_cli(
+            [
+                "--repo", str(self.repo), "flag", "bld-a1",
+                "--severity", "blocker", "--file", "a.py", "--line-start", "5", "--line-end", "9",
+                "--turn", "1", "--summary", "Missing guard", "--json",
+            ],
+            env={"HIVE_WORKER_TOKEN": rev_tok},
+        )
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out)["severity"], "blocker")
+
+        # Manager flags own child; denied on other team
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "bld-a1", "--severity", "warn", "--summary", "Check"], env={"HIVE_WORKER_TOKEN": tok_a})[0],
+            0,
+        )
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "bld-b1", "--severity", "warn", "--summary", "Cross"], env={"HIVE_WORKER_TOKEN": tok_a})[0],
+            1,
+        )
+
+        # Reviewer denied on self and cross-team; builder denied even with forged HIVE_ROLE=reviewer (EDGE-4)
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "rev-a1", "--severity", "note", "--summary", "Self"], env={"HIVE_WORKER_TOKEN": rev_tok})[0],
+            1,
+        )
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "bld-b1", "--severity", "note", "--summary", "Cross"], env={"HIVE_WORKER_TOKEN": rev_tok})[0],
+            1,
+        )
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "rev-a1", "--severity", "note", "--summary", "Leaf"], env={"HIVE_WORKER_TOKEN": bld_tok, "HIVE_ROLE": "reviewer"})[0],
+            1,
+        )
+
+        # Coordinator can flag any worker
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "bld-b1", "--severity", "note", "--summary", "Coord note"])[0],
+            0,
+        )
+
+        # Coordinator-spawned reviewer (parent_worker=='') can flag coord-builder, NOT manager-owned builder
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "coord-bld", "--brief", "CB", "--no-wake"])[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "coord-rev", "--role", "reviewer", "--brief", "CR", "--no-wake"])[0], 0)
+        with SwarmStore(self.db_path) as st:
+            crev_tok = str(st.get_worker_internal("coord-rev")["worker_token"])
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "coord-bld", "--severity", "warn", "--summary", "Coord ok"], env={"HIVE_WORKER_TOKEN": crev_tok})[0],
+            0,
+        )
+        self.assertEqual(
+            self._run_cli(["--repo", str(self.repo), "flag", "bld-a1", "--severity", "warn", "--summary", "Mgr denied"], env={"HIVE_WORKER_TOKEN": crev_tok})[0],
+            1,
+        )
+
+    def test_read_status_authz_and_live_supervisor_cascade_and_add_guards(self) -> None:
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "init"])[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "mgr-a", "--role", "manager", "--brief", "M", "--no-wake"])[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "other-w", "--brief", "O", "--no-wake"])[0], 0)
+        with SwarmStore(self.db_path) as st:
+            mgr_tok = str(st.get_worker_internal("mgr-a")["worker_token"])
+            other_tok = str(st.get_worker_internal("other-w")["worker_token"])
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "bld-a", "--brief", "B", "--no-wake"], env={"HIVE_WORKER_TOKEN": mgr_tok})[0], 0)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "add", "rev-a", "--role", "reviewer", "--brief", "R", "--no-wake"], env={"HIVE_WORKER_TOKEN": mgr_tok})[0], 0)
+        with SwarmStore(self.db_path) as st:
+            rev_tok = str(st.get_worker_internal("rev-a")["worker_token"])
+
+        # read --status denied for leaf builder and reviewer; scoped for manager
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "read", "--status"], env={"HIVE_WORKER_TOKEN": other_tok})[0], 1)
+        self.assertEqual(self._run_cli(["--repo", str(self.repo), "read", "--status"], env={"HIVE_WORKER_TOKEN": rev_tok})[0], 1)
+        c, out, err = self._run_cli(["--repo", str(self.repo), "read", "--status", "--json"], env={"HIVE_WORKER_TOKEN": mgr_tok})
+        self.assertEqual(c, 0, err)
+        self.assertEqual({w["name"] for w in json.loads(out)["workers"]}, {"mgr-a", "bld-a", "rev-a"})
+
+        # Symlink --allow-write into .hive fails closed before create_v2; killed-name reuse fails before create_v2
+        (self.repo / "bad_link").symlink_to(self.repo / ".hive")
+        with patch("hivectl.worktree.WorkspaceManager.create_v2") as mock_create:
+            self.assertEqual(
+                self._run_cli(["--repo", str(self.repo), "add", "sym-w", "--allow-write", "bad_link/x", "--brief", "S", "--no-wake"])[0],
+                1,
+            )
+            mock_create.assert_not_called()
+            self.assertEqual(self._run_cli(["--repo", str(self.repo), "kill", "other-w", "--force"])[0], 0)
+            self.assertEqual(
+                self._run_cli(["--repo", str(self.repo), "add", "other-w", "--workspace", "share", "--brief", "Reuse", "--no-wake"])[0],
+                1,
+            )
+            mock_create.assert_not_called()
+
+        # Live-supervisor --cascade: if mgr-a transitions to killed while children are killed, return cleanly
+        orig_mark_killing = SwarmStore.mark_killing
+
+        def _reap_mgr_during_cascade(st_self: SwarmStore, name: str) -> dict[str, object]:
+            res = orig_mark_killing(st_self, name)
+            if name == "mgr-a":
+                st_self.mark_killed("mgr-a")
+            return res
+
+        with patch.object(SwarmStore, "mark_killing", _reap_mgr_during_cascade):
+            c, out, err = self._run_cli(["--repo", str(self.repo), "kill", "mgr-a", "--cascade", "--force", "--json"])
+            self.assertEqual(c, 0, err)
+            self.assertEqual(json.loads(out)["state"], "killed")
 
 
 if __name__ == "__main__":

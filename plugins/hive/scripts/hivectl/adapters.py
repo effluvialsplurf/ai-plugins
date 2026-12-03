@@ -9,10 +9,29 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 _CLOSING_TAG_RE = re.compile(r"(?i)</(\s*(?:board_message|transcript_seed))")
-_CLAUDE_READONLY_TOOLS = "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl read *)"
+_ROLE_READONLY_SUBCMDS: dict[str, tuple[str, ...]] = {
+    "manager": ("add", "kill", "status", "inspect", "post", "read", "flag"),
+    "reviewer": ("post", "read", "flag"),
+}
+_DEFAULT_READONLY_SUBCMDS: tuple[str, ...] = ("post", "read")
 _CLAUDE_EDIT_TOOLS = "Read,Edit,Write,Grep,Glob,Bash"
 _BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
 _BAD_PATH_CHARS = set("*?[]{}(),\\")
+
+
+_ZERO_ARG_SUBCMDS = frozenset({"status", "read"})
+
+
+def _claude_readonly_tools(role: str) -> str:
+    subcmds = _ROLE_READONLY_SUBCMDS.get(role, _DEFAULT_READONLY_SUBCMDS)
+    rules = ["Read", "Grep", "Glob"]
+    for sub in subcmds:
+        if sub in _ZERO_ARG_SUBCMDS:
+            rules.append(f"Bash(hivectl {sub})")
+            rules.append(f"Bash(hivectl --* {sub})")
+        rules.append(f"Bash(hivectl {sub} *)")
+        rules.append(f"Bash(hivectl --* {sub} *)")
+    return ",".join(rules)
 
 RUNNER_TEMPLATES: dict[str, dict[str, Any]] = {
     "codex": {
@@ -55,6 +74,7 @@ class TurnRequest:
     allow_write: tuple[str, ...] = ()
     allow_subagents: bool = False
     swarm_dir: str = ""
+    role: str = "builder"
 
 
 @dataclass(frozen=True)
@@ -269,9 +289,9 @@ class BaseAdapter:
         return {
             **os.environ,
             "HIVE_SWARM": req.swarm_id, "HIVE_AGENT": req.worker_name,
-            "HIVE_WORKER_TOKEN": req.worker_token, "HIVE_ROLE": "worker",
+            "HIVE_WORKER_TOKEN": req.worker_token, "HIVE_ROLE": req.role,
             "SWARMCTL_SWARM": req.swarm_id, "SWARMCTL_AGENT": req.worker_name,
-            "SWARMCTL_WORKER_TOKEN": req.worker_token, "SWARMCTL_ROLE": "worker",
+            "SWARMCTL_WORKER_TOKEN": req.worker_token, "SWARMCTL_ROLE": req.role,
         }
 
     def start_turn(self, req: TurnRequest) -> subprocess.Popen[bytes]:
@@ -345,16 +365,26 @@ class BaseAdapter:
             self.cleanup_turn(proc)
 
 
-def _validate_write_path(raw: str) -> str:
-    """Return normalized relative path or raise ValueError (`EDGE-2`): no empty/absolute/`..`/glob/rule-injection chars."""
+def _validate_write_path(raw: str, workspace_root: Path | str | None = None) -> str:
+    """Return normalized relative path or raise ValueError (`EDGE-2`): no empty/absolute/`..`/glob/rule-injection/symlink escapes."""
     if not isinstance(raw, str) or not raw or raw != raw.strip() or raw.startswith("/") or any(
         c in _BAD_PATH_CHARS or ord(c) < 32 or ord(c) == 127 for c in raw
     ):
         raise ValueError(f"Invalid allow_write path: {raw!r}")
     parts = [x for x in PurePosixPath(raw).parts if x != "."]
-    if not parts or ".." in parts or parts[0].startswith(("~", "-")):
+    if not parts or ".." in parts or parts[0].startswith(("~", "-")) or any(p in (".hive", ".git") for p in parts):
         raise ValueError(f"Invalid allow_write path: {raw!r}")
-    return "/".join(parts)
+    rel = "/".join(parts)
+    if workspace_root is not None and str(workspace_root).strip():
+        ws_root = Path(workspace_root).resolve()
+        target = (ws_root / rel).resolve()
+        try:
+            rel_resolved = target.relative_to(ws_root)
+        except ValueError as exc:
+            raise ValueError(f"Invalid allow_write path (escapes workspace): {raw!r}") from exc
+        if any(p in (".hive", ".git") for p in rel_resolved.parts):
+            raise ValueError(f"Invalid allow_write path (protected directory): {raw!r}")
+    return rel
 
 
 def _default_help_probe(binary: str) -> str:
@@ -408,14 +438,14 @@ class ClaudeAdapter(BaseAdapter):
             raise ValueError(f"Unsupported permission_mode: {mode!r}")
         if not isinstance(req.allow_write, (tuple, list)):
             raise ValueError(f"allow_write must be a tuple/list of paths, not {type(req.allow_write).__name__}")
-        writes = [_validate_write_path(p) for p in req.allow_write] if mode == "readonly" else []
+        writes = [_validate_write_path(p, req.workspace_path) for p in req.allow_write] if mode == "readonly" else []
         base = Path(req.swarm_dir) if req.swarm_dir else _private_dir(Path(tempfile.gettempdir()) / f"hivectl-{os.getuid()}")
         cmd.extend(["--strict-mcp-config", "--mcp-config", str(write_empty_mcp_config(base))])
         if self._supports_setting_sources():
             cmd.extend(["--setting-sources", ""])  # zero sources: no user/project/local settings are loaded
         if mode == "readonly":
             tools = "Read,Grep,Glob,Bash" + (",Write" if writes else "")
-            rules = _CLAUDE_READONLY_TOOLS + "".join(f",Write({w})" for w in writes)
+            rules = _claude_readonly_tools(req.role) + "".join(f",Write({w})" for w in writes)
             cmd.extend(["--tools", tools, "--permission-mode", "dontAsk", "--allowedTools", rules])
         elif mode == "edit":
             tools = _CLAUDE_EDIT_TOOLS + (",Agent" if req.allow_subagents else "")

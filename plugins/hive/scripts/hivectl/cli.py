@@ -11,7 +11,7 @@ from .config import (
     ROLES, _deep_merge, _normalize_layer, _read_layer, default_config, load_config, preflight_runner,
     resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
-from .store import SwarmStore, _public_worker, default_swarm_title, validate_ident
+from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
 from .ui import list_swarms, open_readonly_db, serve_ui
 from .watch import run_watch
@@ -107,7 +107,20 @@ def _open_existing_store(swarm_dir: Path) -> SwarmStore:
 
 
 def _is_worker_mode(env: Mapping[str, str] | None = None) -> bool:
-    return _env("ROLE", env=env) == "worker" or bool(_env("WORKER_TOKEN", env=env))
+    return bool(_env("WORKER_TOKEN", env=env)) or _env("ROLE", env=env) in ("worker", *ROLES)
+
+
+def _resolve_caller(store: SwarmStore, env: Mapping[str, str] | None = None, *, token_override: str = "") -> tuple[str | None, dict[str, Any] | None]:
+    if not _is_worker_mode(env):
+        return None, None
+    token = token_override or _env("WORKER_TOKEN", env=env)
+    if not token:
+        raise PermissionError("Worker mode requires HIVE_WORKER_TOKEN")
+    owner = store.verify_worker_token(token)
+    row = store.get_worker_internal(owner)
+    if row is None:
+        raise PermissionError(f"Unknown worker: {owner!r}")
+    return owner, row
 
 
 def _safe_ensure_supervisor(swarm_dir: Path, **kwargs: Any) -> int | None:
@@ -204,7 +217,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sub(sub, "list")
     _add_sub(sub, "models", ("--all", {"action": "store_true", "default": False, "dest": "all_models"}))
     _add_sub(sub, "model", ("name", {}), ("model", {}))
-    _add_sub(sub, "kill", ("name", {}), ("--force", {"action": "store_true", "default": False}), ("--timeout", {"type": float, "default": 10.0}))
+    _add_sub(sub, "kill", ("name", {}), ("--force", {"action": "store_true", "default": False}),
+             ("--cascade", {"action": "store_true", "default": False}), ("--timeout", {"type": float, "default": 10.0}))
+    _add_sub(sub, "flag", ("worker", {}),
+             ("--severity", {"required": True, "choices": sorted(VALID_FLAG_SEVERITIES)}),
+             ("--summary", {"required": True}), ("--file", {"default": ""}),
+             ("--line-start", {"type": int, "default": 0, "dest": "line_start"}),
+             ("--line-end", {"type": int, "default": 0, "dest": "line_end"}),
+             ("--turn", {"type": int, "default": 0}))
     _add_sub(sub, "title", ("title", {}))
     _add_sub(sub, "post", ("--as", {"default": None, "dest": "sender"}), ("--token", {"default": None}),
              ("--no-wake", {"action": "store_true", "default": False}), ("text", {}))
@@ -228,13 +248,33 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, timeout: float) -> dict[str, Any]:
+def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, timeout: float, *, cascade: bool = False) -> dict[str, Any]:
     _finite_float(timeout, "--timeout", min_val=0.0)
     meta, wm = store.get_meta(), WorkspaceManager()
     repo_root, wt_root = Path(meta["repo_root"]).resolve(), (str(meta.get("worktree_root") or "") or None)
     w = store.get_worker(name)
     if w is None:
         raise ValueError(f"Unknown worker: {name!r}")
+    if cascade:
+        if w["state"] != "killed":
+            store.mark_killing(name)
+        while True:
+            live_children = store.list_live_children(name)
+            if not live_children:
+                break
+            for child in live_children:
+                _handle_kill(store, swarm_dir, str(child["name"]), force, timeout, cascade=False)
+        w = store.get_worker(name) or w
+        if w["state"] == "killed":
+            if force and w["workspace_mode"] == "share":
+                wm.remove(repo_root, Path(w["workspace_path"]), w["branch_name"], "share", force=True,
+                          branch_owned=bool(w.get("branch_owned", 1)), worktree_root=wt_root)
+            return _public_worker(w)
+    else:
+        live_children = store.list_live_children(name)
+        if live_children:
+            names = ", ".join(c["name"] for c in live_children)
+            raise RuntimeError(f"Refusing to kill {name!r} with live children ({names}); pass --cascade")
     wt_path = Path(w["workspace_path"])
     if w["state"] == "killed" and not (force and w["workspace_mode"] == "share"):
         raise ValueError(f"Worker {name!r} is already killed")
@@ -282,6 +322,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=True,
                           branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
                 should_wake = True
+                return _public_worker(w_curr)
+            if cascade:
                 return _public_worker(w_curr)
             raise ValueError(f"Worker {name!r} is already killed")
         if w_curr["workspace_mode"] == "share" and not force and (curr_wt.exists() or curr_wt.is_symlink()):
@@ -390,7 +432,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     swarm_id = args.swarm if args.swarm is not None else (_env("SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
-    if worker_mode and cmd in ("init", "list", "add", "model", "kill", "title", "supervise", "config", "inspect", "resume", "ui", "watch"):
+    if worker_mode and cmd in ("init", "list", "model", "title", "supervise", "config", "resume", "ui", "watch", "wait"):
         raise PermissionError(f"Worker role cannot execute `hivectl {cmd}`")
 
     if cmd == "config":
@@ -480,8 +522,20 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     with _open_existing_store(swarm_dir) as store:
+        caller, caller_row = _resolve_caller(store, token_override=(getattr(args, "token", None) or "") if cmd == "post" else "")
+        caller_role = str(caller_row.get("role") or "builder") if caller_row is not None else "coordinator"
+        if caller_row is not None:
+            allowed_cmds = (
+                {"add", "kill", "status", "inspect", "flag", "post", "read", "tail"} if caller_role == "manager"
+                else ({"flag", "post", "read", "tail"} if caller_role == "reviewer" else {"post", "read", "tail"})
+            )
+            if cmd not in allowed_cmds:
+                raise PermissionError(f"Worker role cannot execute `hivectl {cmd}` (role={caller_role!r})")
         if cmd == "inspect":
-            _emit(store.inspect_worker(args.name), as_json, lambda w: print(
+            target = store.inspect_worker(args.name)
+            if caller_row is not None and target.get("parent_worker") != caller:
+                raise PermissionError(f"Manager {caller!r} cannot inspect worker {args.name!r} outside its team")
+            _emit(target, as_json, lambda w: print(
                 f"Worker: {w['name']} ({w['state']}, {w['runner']} {_sanitize_human(w['model'])})\n"
                 f"  turns: {w['turn_count']} (logged={w['usage_totals']['turns']} cost=${w['usage_totals']['cost_usd']:.4f})\n"
                 f"  timeout: {w['timeout_sec']}s (stall={w['stall_timeout_sec']}s)", flush=True))
@@ -496,7 +550,16 @@ def _dispatch(args: argparse.Namespace) -> int:
             _emit(store.set_title(args.title), as_json, lambda m: print(f"Swarm {m['swarm_id']}: {_sanitize_human(m['title'])}", flush=True))
             return 0
         if cmd == "status":
-            _emit(store.read_board(status=True), as_json, lambda d: print(
+            board_status = store.read_board(status=True)
+            if caller_row is not None:
+                assert caller is not None
+                board_status = {
+                    "swarm_id": board_status["swarm_id"],
+                    "title": board_status["title"],
+                    "head_seq": board_status["head_seq"],
+                    "workers": [_public_worker(caller_row), *store.list_team_workers(caller)],
+                }
+            _emit(board_status, as_json, lambda d: print(
                 f"Swarm: {d['swarm_id']} (head_seq={d['head_seq']}) {_sanitize_human(d['title'])}\n"
                 + "\n".join(f"  {w['name']}: {w['state']} ({w['runner']} {_sanitize_human(w['model'])})"
                             + (f" error={_sanitize_human(w['last_error'])}" if w.get("last_error") else "") for w in d["workers"]), flush=True))
@@ -511,11 +574,25 @@ def _dispatch(args: argparse.Namespace) -> int:
                 raise ValueError("Worker brief must be non-empty")
             if args.review_for is not None and args.runner is not None:
                 raise ValueError("--review-for and --runner are mutually exclusive")
+            eff_role = args.role or ("reviewer" if args.review_for is not None else "builder")
+            if eff_role not in VALID_ROLES:
+                raise ValueError(f"Invalid worker role: {eff_role!r}")
+            parent_worker = ""
+            if caller_row is not None:
+                assert caller is not None
+                if eff_role not in (VALID_ROLES - {"manager"}):
+                    raise PermissionError(f"Manager workers cannot add role {eff_role!r} (leaf roles only)")
+                if args.fork is not None:
+                    raise PermissionError("Manager workers cannot use --fork")
+                if args.unsafe:
+                    raise PermissionError("Manager workers cannot use --unsafe")
+                if args.allow_subagents:
+                    raise PermissionError("Manager workers cannot use --allow-subagents")
+                parent_worker = caller
             existing = store.get_worker(args.name)
-            if existing is not None and existing["state"] != "killed":
+            if existing is not None:
                 raise ValueError(f"Worker {args.name!r} already exists in state {existing['state']!r}")
             meta, cfg = store.get_meta(), load_config(repo_root)
-            eff_role = args.role or ("reviewer" if args.review_for is not None else None)
             role_spec = (cfg.get("roles") or {}).get(eff_role) or {} if eff_role else {}
             if args.review_for is not None:
                 seat = resolve_review_seat(cfg, eff_role or "reviewer", args.review_for)
@@ -532,25 +609,35 @@ def _dispatch(args: argparse.Namespace) -> int:
                      else float(role_spec.get("timeout_sec") or sw_cfg.get("default_timeout_sec") or 1800.0))
             s_sec = (_finite_float(args.stall_timeout, "--stall-timeout", min_val=0.0, strict_gt=True) if args.stall_timeout is not None
                      else float(sw_cfg.get("stall_timeout_sec") or 180.0))
-            allow_w = tuple(_validate_write_path(p) for p in (args.allow_write or ()))
+            allow_w = tuple(_validate_write_path(p, repo_root) for p in (args.allow_write or ()))
             preflight_runner(resolved_runner, cfg)
             perm_mode = "unsafe" if args.unsafe else ("readonly" if args.workspace == "inherit" else "edit")
             get_adapter(resolved_runner).build_command(TurnRequest(
                 swarm_id=swarm_id, worker_name=args.name, worker_token="dry-run-token", runner=resolved_runner,
                 model=resolved_model, workspace_path=str(repo_root), permission_mode=perm_mode, session_id="",
                 fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0,
-                timeout_sec=t_sec, allow_write=allow_w, allow_subagents=bool(args.allow_subagents), swarm_dir=str(swarm_dir)))
+                timeout_sec=t_sec, allow_write=allow_w, allow_subagents=bool(args.allow_subagents),
+                swarm_dir=str(swarm_dir), role=eff_role))
             wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or "") or None)
             wt_path, branch, b_owned = wm.create_v2(
                 repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id,
                 branch=args.branch, detach=bool(args.detach), worktree_root=wt_root)
             created_wt = args.workspace == "share"
             try:
+                base_sha = ""
+                if created_wt:
+                    res_sha = subprocess.run(
+                        ["git", "-C", str(wt_path), "rev-parse", "HEAD"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+                    )
+                    if res_sha.returncode == 0:
+                        base_sha = res_sha.stdout.strip()
                 raw_w = store.add_worker(
                     args.name, args.brief, runner=resolved_runner, model=resolved_model,
                     workspace_mode=args.workspace, workspace_path=str(wt_path), branch_name=branch,
                     permission_mode=perm_mode, fork_from=args.fork, timeout_sec=t_sec, stall_timeout_sec=s_sec,
-                    branch_owned=int(b_owned), allow_write=allow_w, allow_subagents=int(bool(args.allow_subagents)))
+                    branch_owned=int(b_owned), allow_write=allow_w, allow_subagents=int(bool(args.allow_subagents)),
+                    parent_worker=parent_worker, role=eff_role, base_sha=base_sha)
             except Exception:
                 if created_wt:
                     try:
@@ -564,8 +651,33 @@ def _dispatch(args: argparse.Namespace) -> int:
                 _wake_supervisor_best_effort(swarm_dir)
             return 0
         if cmd == "kill":
-            _emit(_handle_kill(store, swarm_dir, args.name, bool(args.force), float(args.timeout)),
+            if caller_row is not None:
+                target = store.get_worker(args.name)
+                if target is None:
+                    raise ValueError(f"Unknown worker: {args.name!r}")
+                if target.get("parent_worker") != caller:
+                    raise PermissionError(f"Manager {caller!r} cannot kill worker {args.name!r} outside its team")
+            _emit(_handle_kill(store, swarm_dir, args.name, bool(args.force), float(args.timeout), cascade=bool(args.cascade)),
                   as_json, lambda w: print(f"Killed worker {w['name']}", flush=True))
+            return 0
+        if cmd == "flag":
+            target = store.get_worker(args.worker)
+            if target is None:
+                raise ValueError(f"Unknown worker: {args.worker!r}")
+            reviewer_name = "coordinator"
+            if caller_row is not None:
+                assert caller is not None
+                reviewer_name = caller
+                if caller_role == "manager" and target.get("parent_worker") != caller:
+                    raise PermissionError(f"Manager {caller!r} cannot flag worker {args.worker!r} outside its team")
+                if caller_role == "reviewer" and (target.get("parent_worker") != caller_row.get("parent_worker") or target["name"] == caller):
+                    raise PermissionError(f"Reviewer {caller!r} cannot flag worker {args.worker!r} outside its team")
+            res = store.add_review_flag(
+                args.worker, reviewer_name, args.severity, args.summary,
+                turn_no=args.turn, file_path=args.file, line_start=args.line_start, line_end=args.line_end,
+            )
+            _emit(res, as_json, lambda f: print(
+                f"Flagged {f['worker_name']} [{f['severity']}] by {f['reviewer_name']}: {_sanitize_human(f['summary'])}", flush=True))
             return 0
         if cmd == "post":
             token = (args.token or _env("WORKER_TOKEN")) if worker_mode else (args.token or "")
@@ -585,6 +697,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 _wake_supervisor_best_effort(swarm_dir)
             return 0
         if cmd == "read":
+            if args.status and caller_row is not None and caller_role != "manager":
+                raise PermissionError(f"Worker role cannot execute `hivectl read --status` (role={caller_role!r})")
             if args.limit < 0:
                 raise ValueError("--limit must be >= 0")
             seq_list: list[int] | None = None
@@ -595,6 +709,14 @@ def _dispatch(args: argparse.Namespace) -> int:
                 seq_list = [int(p) for p in parts]
             res = store.read_board(since=args.since, limit=args.limit, seqs=seq_list, status=bool(args.status))
             if args.status:
+                if caller_row is not None:
+                    assert caller is not None
+                    res = {
+                        "swarm_id": res["swarm_id"],
+                        "title": res["title"],
+                        "head_seq": res["head_seq"],
+                        "workers": [_public_worker(caller_row), *store.list_team_workers(caller)],
+                    }
                 _emit(res, as_json, lambda d: print(f"Swarm: {d['swarm_id']} (head_seq={d['head_seq']}) {_sanitize_human(d['title'])}\n" + "\n".join(f"  {w['name']}: {w['state']}" for w in d["workers"]), flush=True))
             else:
                 _emit(res, as_json, lambda d: print("\n".join(f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}" for m in d["messages"]), flush=True) if d["messages"] else None)
