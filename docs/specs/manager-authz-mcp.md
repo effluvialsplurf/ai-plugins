@@ -2,7 +2,7 @@
 
 - **Slug:** `manager-authz-mcp`
 - **Date:** `2026-12-03`
-- **Status:** Approved
+- **Status:** Implemented
 - **Slice Scope:** 2 commits, ~340 LOC (≤3 commits, ≤600 LOC)
 - **Parent Feature / Roadmap:** `Slice 6 of 11 (swarmctl-v3): SLICE-4 -> SLICE-6 -> SLICE-10`
 
