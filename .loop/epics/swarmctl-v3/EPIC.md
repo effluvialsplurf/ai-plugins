@@ -22,7 +22,7 @@ Canonical files, types, schemas, and entrypoints (`(planned)` until merged into 
 
 - `plugins/hive/scripts/bin/hivectl`, `tools/bump_version.py` — v0.4.0 layout & rename-safe gate *(merged: `SLICE-1` `ca56876`)*
 - `config.py::load_config`, `cli.py::resolve_hive_dir` — per-layer `"swarmctl"`→`"hive"` merge, `ROLES += manager`, `HIVE_*`/`SWARMCTL_*` env resolver, fail-closed `.swarm/` *(planned: `SLICE-2`)*
-- `store.py::SwarmStore` — v3 schema (`workers.{parent_worker,role,task_summary,base_sha}`, `meta.rr_cursor`, `review_snapshots`, `review_flags`), RR claim, no killed-name reuse *(planned: `SLICE-4`)*
+- `store.py::SwarmStore` — v3 schema (`workers.{parent_worker,role,task_summary,base_sha}`, `meta.rr_cursor`, `review_snapshots`, `review_flags`), RR claim, no killed-name reuse *(merged: `SLICE-4` `0f8bccd`)*
 - `review_capture.py::capture_worker_review` — bounded `share`-only capture (`INV-5`) & locked JSON schemas *(planned: `SLICE-7`)*
 - `ui.py` — `GET /api/reviews`, `GET /api/reviews/<worker>/diff` *(planned: `SLICE-8`)*
 
@@ -31,13 +31,13 @@ Canonical files, types, schemas, and entrypoints (`(planned)` until merged into 
 | # | Slice Slug | Wave | Worker | Status | Est. Size | Depends On | Builder / Reviewer | Branch |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `hive-rename-core` | 1 | `slice-rename-core` | Merged | 3c / ~310L | none | `claude-sub/sonnet` (C1–C2) + `gemini-4-hydrogen-medium` (C3) / `gemini-4-neon-high` | `slice/hive-rename-core` |
-| 2 | `hive-rename-compat` | 2 | `slice-rename-compat` | Queued | 2c / ~380L | #1 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/hive-rename-compat` |
-| 3 | `hive-repo-tools-docs` | 2 | `slice-repo-tools-docs` | Queued | 2c / ~320L | #1 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/hive-repo-tools-docs` |
-| 4 | `hive-schema-v3` | 2 | `slice-schema-v3` | Queued | 2c / ~380L | #1 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/hive-schema-v3` |
-| 5 | `manager-authz-cli` | 3 | `slice-mgr-cli` | Queued | 3c / ~460L | #2, #4 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/manager-authz-cli` |
-| 6 | `manager-authz-mcp` | 3 | `slice-mgr-mcp` | Queued | 2c / ~340L | #4 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/manager-authz-mcp` |
-| 7 | `auto-review-capture` | 3 | `slice-review-capture` | Queued | 2c / ~450L | #4 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/auto-review-capture` |
-| 8 | `review-ui-api` | 3 | `slice-review-api` | Queued | 2c / ~320L | #4 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/review-ui-api` |
+| 2 | `hive-rename-compat` | 2 | `slice-rename-compat` | Building | 2c / ~340L | #1 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/hive-rename-compat` |
+| 3 | `hive-repo-tools-docs` | 2 | `slice-repo-tools-docs` | Merged | 2c / ~250L | #1 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/hive-repo-tools-docs` |
+| 4 | `hive-schema-v3` | 2 | `slice-schema-v3` | Merged | 2c / ~430L | #1 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/hive-schema-v3` |
+| 5 | `manager-authz-cli` | 3 | `slice-mgr-cli` | Queued | 3c / ~460L | #2, #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/manager-authz-cli` |
+| 6 | `manager-authz-mcp` | 3 | `slice-mgr-mcp` | Queued | 2c / ~340L | #2, #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/manager-authz-mcp` |
+| 7 | `auto-review-capture` | 3 | `slice-review-capture` | Spec | 2c / ~450L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/auto-review-capture` |
+| 8 | `review-ui-api` | 3 | `slice-review-api` | Spec | 2c / ~320L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/review-ui-api` |
 | 9 | `review-ui-spa` | 4 | `slice-review-spa` | Queued | 2c / ~360L | #8 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/review-ui-spa` |
 | 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Queued | 2c / ~280L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/prekill-capture-e2e` |
 | 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Queued | 2c / ~260L | #3, #5 | `claude-sub/sonnet` / `gemini-4-neon-high` | `slice/lean-runbook-manager-epic` |
@@ -54,3 +54,5 @@ Logged by Slice Workers instead of scope-creeping their active slice. Triage wit
 ## 5. Merge & Verification Log
 - `2026-12-03` initialized `epic/swarmctl-v3` from `main` (seeded from `docs/designs/swarmctl-v3/spec.md`)
 - `2026-12-03` #1 `hive-rename-core` (`ca56876`) | Builder: `claude-sub/claude-sonnet-5-5` (C1–C2) + `gemini-4-hydrogen-medium` (C3; Pool 4 5h cap) | Reviewer: `gemini-4-neon-high` (APPROVE) | Gate: `tools/gate.sh` PASS (279 tests)
+- `2026-12-03` #3 `hive-repo-tools-docs` (`0a70a6b`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE) | Gate: `tools/gate.sh` PASS (279 tests)
+- `2026-12-03` #4 `hive-schema-v3` (`0f8bccd`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE) | Gate: `tools/gate.sh` PASS (283 tests)
