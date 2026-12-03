@@ -2,7 +2,7 @@
 
 Read this file first after a compaction or fresh session. Keep entries to 1 line.
 
-- **Stage:** build
+- **Stage:** review
 - **Gate:** OPEN
 - **Branch:** `slice/hive-schema-v3`
 - **Spec:** `docs/specs/hive-schema-v3.md`
@@ -16,3 +16,4 @@ Read this file first after a compaction or fresh session. Keep entries to 1 line
 ## Progress Log
 - `2026-12-03` initialized `hive-schema-v3` (`SLICE-4`), wrote `docs/specs/hive-schema-v3.md` & `LOOP-STATE.md`.
 - `2026-12-03` Spec Gate OPEN; wrote `.loop/hive-schema-v3/plan.md` and started Stage 4 build.
+- `2026-12-03` C1 (`store.py` v3) + C2 (`test_store.py` 12/12 PASS); running full `tools/gate.sh`.
