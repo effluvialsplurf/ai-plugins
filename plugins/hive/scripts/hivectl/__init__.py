@@ -17,7 +17,7 @@ from .store import SwarmStore, parse_mentions, validate_ident
 from .worktree import WorkspaceManager
 
 
-def _read_plugin_version(default: str = "0.3.0") -> str:
+def _read_plugin_version(default: str = "0.4.0") -> str:
     manifest = Path(__file__).resolve().parents[2] / ".claude-plugin" / "plugin.json"
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))

@@ -113,7 +113,7 @@ class TestPreflight(Base):
         ):
             with self.subTest(runner=runner), self.assertRaises(C.PreflightError) as cm:
                 C.preflight_runner(runner, cfg, which=which, home=self.home)
-            self.assertIn("swarmctl config", str(cm.exception))
+            self.assertIn("hivectl config", str(cm.exception))
 
     def test_codex_needs_local_auth_but_not_implicitly_enabled(self) -> None:
         cfg = self.cfg(codex={"enabled": True})
@@ -167,7 +167,7 @@ class TestSeat(Base):
     def test_strict_raises_with_hint(self) -> None:  # EDGE-1
         cfg = C.default_config()
         cfg["review_policy"] = "strict-cross-vendor"
-        with self.assertRaisesRegex(RuntimeError, "swarmctl config"):
+        with self.assertRaisesRegex(RuntimeError, "hivectl config"):
             C.resolve_review_seat(cfg, "reviewer", "claude", which=_which("claude"), home=self.home)
 
     def test_same_family_ok_uses_role(self) -> None:
@@ -195,7 +195,8 @@ class TestValidation(Base):
             {"runners": {"codex": {"enabled": "false"}}}, {"runners": {"codex": 1}},
             {"roles": {"builder": "x"}}, {"roles": {"builder": {"timeout_sec": True}}},
             {"roles": {"builder": {"timeout_sec": -1}}}, {"roles": {"builder": {"runner": "zzz"}}},
-            {"swarmctl": {"stall_timeout_sec": 0}}, {"swarmctl": {"wait_timeout_sec": {"claude": "x"}}},
+            {"hive": {"stall_timeout_sec": 0}}, {"hive": {"wait_timeout_sec": {"claude": "x"}}},
+            {"swarmctl": "not-an-object"},
         ]
         for patch in bad:
             with self.subTest(patch=patch):
@@ -238,13 +239,13 @@ class TestSetup(Base):
     def test_preserves_existing_customizations(self) -> None:  # H2
         existing = C.default_config()
         existing["roles"]["builder"]["model"] = "custom-m"
-        existing["swarmctl"]["worktree_root"] = "/tmp/wt"
+        existing["hive"]["worktree_root"] = "/tmp/wt"
         existing["runners"]["claude"]["default_model"] = "keepme"
         existing["runners"]["codex"] = {"enabled": True, "default_model": "gpt-x"}
         C.save_user_config(existing, home=self.home)
         cfg, _ = self.run_setup("\n\nn\nn\n\n")  # keep codex enabled, gemini n, opencode n, custom n
         self.assertEqual(cfg["roles"]["builder"]["model"], "custom-m")
-        self.assertEqual(cfg["swarmctl"]["worktree_root"], "/tmp/wt")
+        self.assertEqual(cfg["hive"]["worktree_root"], "/tmp/wt")
         self.assertEqual(cfg["runners"]["claude"]["default_model"], "keepme")
         self.assertEqual(cfg["runners"]["codex"], {"enabled": True, "default_model": "gpt-x"})
 
@@ -260,6 +261,32 @@ class TestSetup(Base):
         cfg, out = self.run_setup("n\nn\nn\nn\nbogus\n")
         self.assertEqual(cfg["review_policy"], "cross-vendor-if-available")
         self.assertIn("unknown policy", out)
+
+
+class TestRenameCompat(Base):
+    def test_manager_role_registered(self) -> None:
+        self.assertIn("manager", C.ROLES)
+        self.assertIn("manager", C.default_config()["roles"])
+
+    def test_per_layer_swarmctl_merge_repo_beats_user(self) -> None:  # CUJ-1
+        self.write_user({"hive": {"worktree_root": "/user/wt", "stall_timeout_sec": 99}})
+        self.write_repo({"swarmctl": {"worktree_root": "/repo/wt"}})
+        cfg = C.load_config(self.repo, home=self.home)
+        self.assertNotIn("swarmctl", cfg)
+        self.assertEqual(cfg["hive"]["worktree_root"], "/repo/wt")
+        self.assertEqual(cfg["hive"]["stall_timeout_sec"], 99)
+
+    def test_within_layer_hive_beats_swarmctl(self) -> None:
+        self.write_repo({"swarmctl": {"worktree_root": "/old", "stall_timeout_sec": 42}, "hive": {"worktree_root": "/new"}})
+        cfg = C.load_config(self.repo, home=self.home)
+        self.assertEqual(cfg["hive"]["worktree_root"], "/new")
+        self.assertEqual(cfg["hive"]["stall_timeout_sec"], 42)
+
+    def test_hive_custom_cmd_overrides_swarmctl_custom_cmd(self) -> None:
+        cfg = C.default_config()
+        cfg["runners"]["custom"] = {"enabled": True}
+        with mock.patch.dict(os.environ, {"SWARMCTL_CUSTOM_CMD": "oldtool", "HIVE_CUSTOM_CMD": "newtool"}):
+            C.preflight_runner("custom", cfg, which=_which("newtool"), home=self.home)
 
 
 if __name__ == "__main__":
