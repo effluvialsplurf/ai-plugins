@@ -19,7 +19,7 @@ from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
 from .config import load_config, preflight_runner, resolve_review_seat
 from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, validate_ident
-from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor
+from .supervisor import _capture_review_best_effort, _has_pending_work, _is_pid_alive, _kill_turn_no, _signal_pgid, ensure_supervisor
 from .worktree import WorkspaceManager
 
 CLAUDE_MODELS = ("sonnet", "opus", "haiku")
@@ -383,6 +383,10 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
                 if _is_pid_alive(pid):
                     raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
         if wc["workspace_mode"] == "share":
+            _capture_review_best_effort(
+                store, repo_root, swarm_dir, name,
+                _kill_turn_no(store, name, int(wc["turn_count"])),
+            )
             wm.remove(repo_root, cwt, wc["branch_name"], "share", force=force,
                       branch_owned=bool(wc.get("branch_owned", 1)), worktree_root=wt_root)
         return store.mark_killed(name)
@@ -580,7 +584,7 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
             swarm_id=ctx.swarm_id, worker_name=name, worker_token="dry-run-token", runner=runner,
             model=model, workspace_path=str(ctx.repo_root), permission_mode=perm, session_id="",
             fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0,
-            timeout_sec=t_sec, allow_write=allow_w, allow_subagents=allow_sub, swarm_dir=str(ctx.swarm_dir)))
+            timeout_sec=t_sec, allow_write=allow_w, allow_subagents=allow_sub, swarm_dir=str(ctx.swarm_dir), role=eff_role))
         preflight_runner(runner, cfg)
         wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or "") or None)
         wt_path, branch, b_owned = wm.create_v2(

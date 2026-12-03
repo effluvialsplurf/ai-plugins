@@ -516,6 +516,7 @@ def run_supervisor_loop(
                             prompt_delta=format_prompt_delta(w, msgs), delivered_max_seq=dmax,
                             timeout_sec=float(w["timeout_sec"]), allow_write=tuple(aw),
                             allow_subagents=bool(w["allow_subagents"]), swarm_dir=str(sdir),
+                            role=str(w.get("role") or "builder"),
                         )
                         adapter = adapter_factory(req.runner)
                         proc = adapter.start_turn(req)
