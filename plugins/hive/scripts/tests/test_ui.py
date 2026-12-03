@@ -374,6 +374,147 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
         self.assertEqual(sw_info["repo_name"], Path(self._tmp.name).name)
         self.assertTrue(bool(sw_info["version"]))
 
+    def test_reviews_api_and_v2_fallback(self) -> None:
+        v3_dir = Path(self._tmp.name) / ".hive" / "rev3"
+        v3_dir.mkdir(parents=True, exist_ok=True)
+        with SwarmStore(v3_dir / "board.db") as st:
+            st.init_swarm("rev3", self._tmp.name, title="Review API")
+            st.add_worker("mgr-a", "Coordinate", role="manager")
+            st.add_worker("bld-1", "Implement parser\nMore details", role="builder", parent_worker="mgr-a",
+                          workspace_mode="share", workspace_path=str(v3_dir / "worktrees" / "bld-1"), branch_name="hive/rev3/bld-1")
+            st.set_worker_base_sha("bld-1", "base111")
+            st.add_worker("bld-2", "Implement lexer", role="builder", parent_worker="mgr-a",
+                          workspace_mode="share", workspace_path=str(v3_dir / "worktrees" / "bld-2"), branch_name="hive/rev3/bld-2")
+            st.record_review_snapshot(
+                "bld-1", 1, base_sha="base111", head_sha="head222", branch_name="hive/rev3/bld-1",
+                commit_count=1, commits=[{"sha": "head222", "subject": "feat: parse", "author_time": "2026-12-03T00:00:00Z"}],
+                files=[{"path": "a.py", "added": 4, "deleted": 1, "binary": False, "untracked": False, "truncated": False}],
+                diff_relpath="reviews/bld-1/turn-1.diff", diff_bytes=120, truncated=0,
+            )
+            st.add_review_flag("bld-1", "rev-1", "blocker", "Null check", file_path="a.py", line_start=5, line_end=9)
+            st.add_review_flag("bld-1", "rev-1", "warn", "Naming", file_path="a.py", line_start=40, line_end=42)
+
+        v2_dir = Path(self._tmp.name) / ".hive" / "v2swarm"
+        v2_dir.mkdir(parents=True, exist_ok=True)
+        v2_db = v2_dir / "board.db"
+        conn = sqlite3.connect(str(v2_db))
+        conn.execute("CREATE TABLE meta (id INTEGER PRIMARY KEY, swarm_id TEXT, title TEXT, repo_root TEXT)")
+        conn.execute("INSERT INTO meta VALUES (1, 'v2swarm', 'V2', '/tmp')")
+        conn.execute("PRAGMA user_version = 2"); conn.commit(); conn.close()
+
+        srv, _ = self._start_server(token="revtok")
+        try:
+            port = srv.server_port
+            code, _, raw = self._request(port, "GET", "/api/reviews?swarm=rev3", {"X-Hive-Token": "revtok"})
+            self.assertEqual(code, 200)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertEqual(data["user_version"], 3)
+            by_name = {w["name"]: w for w in data["workers"]}
+            self.assertEqual(set(by_name), {"bld-1", "bld-2", "mgr-a"})
+            b1 = by_name["bld-1"]
+            self.assertEqual((b1["role"], b1["parent_worker"], b1["task_summary"], b1["base_sha"]), ("builder", "mgr-a", "Implement parser", "base111"))
+            self.assertEqual((b1["snapshot"]["turn_no"], b1["snapshot"]["head_sha"], b1["available_turns"]), (1, "head222", [1]))
+            self.assertEqual(b1["flag_counts"], {"blocker": 1, "warn": 1, "note": 0, "total": 2})
+
+            code_f, _, raw_f = self._request(port, "GET", "/api/reviews?swarm=rev3&flagged_only=1&token=revtok")
+            self.assertEqual(code_f, 200)
+            f_data = json.loads(raw_f.decode("utf-8"))
+            self.assertEqual([w["name"] for w in f_data["workers"]], ["bld-1"])
+
+            self.assertEqual(self._request(port, "GET", "/api/reviews?swarm=rev3&flagged_only=2&token=revtok")[0], 400)
+            self.assertEqual(self._request(port, "GET", "/api/reviews?swarm=rev3")[0], 403)
+            for verb in ("POST", "PUT", "PATCH", "DELETE"):
+                self.assertEqual(self._request(port, verb, "/api/reviews?token=revtok")[0], 405)
+
+            # v2 DB fallback: 200 empty workers, never 503
+            code_v2, _, raw_v2 = self._request(port, "GET", "/api/reviews?swarm=v2swarm&token=revtok")
+            self.assertEqual((code_v2, json.loads(raw_v2.decode("utf-8"))["workers"]), (200, []))
+            self.assertEqual(self._request(port, "GET", "/api/reviews/alpha/diff?swarm=v2swarm&token=revtok")[0], 404)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_review_diff_endpoint_filtering_and_confinement(self) -> None:
+        diff_t0 = "diff --git a/init.py b/init.py\n--- a/init.py\n+++ b/init.py\n@@ -1,1 +1,1 @@\n-x=0\n+x=1\n"
+        diff_t1 = (
+            "diff --git a/a.py b/a.py\nindex 111..222 100644\n--- a/a.py\n+++ b/a.py\n"
+            "@@ -4,3 +4,4 @@ def f():\n pass\n+line5\n+line6\n@@ -39,3 +40,4 @@ def g():\n pass\n+line41\n"
+            "diff --git a/b.py b/b.py\nindex 333..444 100644\n--- a/b.py\n+++ b/b.py\n"
+            "@@ -1,2 +1,3 @@\n+b1\n ok\n"
+        )
+        rev_dir = self.swarm_dir / "reviews" / "alpha"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        (rev_dir / "turn-0.diff").write_text(diff_t0, encoding="utf-8")
+        (rev_dir / "turn-1.diff").write_text(diff_t1, encoding="utf-8")
+        with SwarmStore(self.swarm_dir / "board.db") as st:
+            st.record_review_snapshot("alpha", 0, head_sha="h0", diff_relpath="reviews/alpha/turn-0.diff", diff_bytes=len(diff_t0))
+            st.record_review_snapshot("alpha", 1, head_sha="h1", diff_relpath="reviews/alpha/turn-1.diff", diff_bytes=len(diff_t1))
+            st.add_review_flag("alpha", "beta", "blocker", "Check line 5", file_path="a.py", line_start=5, line_end=6)
+
+        srv, _ = self._start_server(token="difftok")
+        try:
+            port = srv.server_port
+            # Default turn -> latest (1), full diff
+            code, _, raw = self._request(port, "GET", "/api/reviews/alpha/diff?token=difftok")
+            d1 = json.loads(raw.decode("utf-8"))
+            self.assertEqual((code, d1["turn_no"], d1["diff"]), (200, 1, diff_t1))
+
+            # Explicit turn=0
+            code0, _, raw0 = self._request(port, "GET", "/api/reviews/alpha/diff?turn=0&token=difftok")
+            self.assertEqual((code0, json.loads(raw0.decode("utf-8"))["turn_no"]), (200, 0))
+
+            # Line-range flagged_only=1: keeps a.py header + hunk 1, drops hunk 2 & b.py
+            code_f, _, raw_f = self._request(port, "GET", "/api/reviews/alpha/diff?flagged_only=1&token=difftok")
+            fd = json.loads(raw_f.decode("utf-8"))["diff"]
+            self.assertEqual(code_f, 200)
+            self.assertIn("+line5", fd)
+            self.assertNotIn("+line41", fd)
+            self.assertNotIn("b.py", fd)
+
+            # File-level flag (line_start=0) includes full b.py
+            with SwarmStore(self.swarm_dir / "board.db") as st:
+                st.add_review_flag("alpha", "beta", "warn", "File flag", file_path="b.py", line_start=0, line_end=0)
+            fd2 = json.loads(self._request(port, "GET", "/api/reviews/alpha/diff?flagged_only=1&token=difftok")[2].decode("utf-8"))["diff"]
+            self.assertIn("diff --git a/b.py b/b.py", fd2)
+
+            # Worker-level flag (file_path='') includes full diff
+            with SwarmStore(self.swarm_dir / "board.db") as st:
+                st.add_review_flag("alpha", "beta", "note", "Worker flag", file_path="")
+            fd3 = json.loads(self._request(port, "GET", "/api/reviews/alpha/diff?flagged_only=1&token=difftok")[2].decode("utf-8"))["diff"]
+            self.assertEqual(fd3, diff_t1)
+
+            # Clean worker (no flags) with flagged_only=1 -> empty diff; missing worker/snapshot -> 404
+            b_rev = self.swarm_dir / "reviews" / "beta"
+            b_rev.mkdir(parents=True, exist_ok=True)
+            (b_rev / "turn-1.diff").write_text(diff_t0, encoding="utf-8")
+            with SwarmStore(self.swarm_dir / "board.db") as st:
+                st.record_review_snapshot("beta", 1, head_sha="hb", diff_relpath="reviews/beta/turn-1.diff", diff_bytes=len(diff_t0))
+            self.assertEqual(json.loads(self._request(port, "GET", "/api/reviews/beta/diff?flagged_only=1&token=difftok")[2].decode("utf-8"))["diff"], "")
+            self.assertEqual(self._request(port, "GET", "/api/reviews/missing/diff?token=difftok")[0], 404)
+            self.assertEqual(self._request(port, "GET", "/api/reviews/alpha/diff?turn=99&token=difftok")[0], 404)
+
+            # EDGE-5 traversal & symlink confinement -> 403
+            self.assertEqual(self._request(port, "GET", "/api/reviews/..%2Fsecret/diff?token=difftok")[0], 403)
+            self.assertEqual(self._request(port, "GET", "/api/reviews/coordinator/diff?token=difftok")[0], 403)
+            outside_f = Path(self._tmp.name) / "secret.diff"
+            outside_f.write_text("SECRET", encoding="utf-8")
+            (rev_dir / "turn-1.diff").unlink()
+            (rev_dir / "turn-1.diff").symlink_to(outside_f)
+            self.assertEqual(self._request(port, "GET", "/api/reviews/alpha/diff?token=difftok")[0], 403)
+            sym_w = self.swarm_dir / "reviews" / "symw"
+            outside_d = Path(self._tmp.name) / "outside-dir"
+            outside_d.mkdir()
+            sym_w.symlink_to(outside_d)
+            with SwarmStore(self.swarm_dir / "board.db") as st:
+                st.add_worker("symw", "Symlink worker")
+                st.record_review_snapshot("symw", 1, head_sha="hs", diff_relpath="reviews/symw/turn-1.diff", diff_bytes=1)
+            self.assertEqual(self._request(port, "GET", "/api/reviews/symw/diff?token=difftok")[0], 403)
+            import shutil
+            shutil.rmtree(self.swarm_dir / "reviews")
+            (self.swarm_dir / "reviews").symlink_to(outside_d)
+            self.assertEqual(self._request(port, "GET", "/api/reviews/alpha/diff?token=difftok")[0], 403)
+        finally:
+            srv.shutdown(); srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
