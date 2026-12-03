@@ -78,10 +78,10 @@ class TestCheckAgnostic(Fixture):
         self.write("plugins/p/skills/s/SKILL.md", "Claude Code and the codex CLI; claude-code docs\n")
         self.assertEqual(check_agnostic.scan(self.root), [])
 
-    def test_swarmctl_gets_no_model_id_exemption(self):
+    def test_hive_gets_no_model_id_exemption(self):
         for s in ("--model gemini-2.5-pro", "gemini-4-argon-high", "Gemini 2.5 Pro", "gemini-pro", "model gpt 5"):
-            self.write("plugins/swarmctl/skills/s/SKILL.md", f"run {s}\n")
-            self.write("plugins/swarmctl/agents/a.md", f"---\nmodel: inherit\n---\n{s}\n")
+            self.write("plugins/hive/skills/s/SKILL.md", f"run {s}\n")
+            self.write("plugins/hive/agents/a.md", f"---\nmodel: inherit\n---\n{s}\n")
             self.assertEqual(len(check_agnostic.scan(self.root)), 2, s)
 
     def test_harness_names_are_legal_text(self):
