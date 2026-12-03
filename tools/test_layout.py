@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGINS = {"build-loop", "deep-review", "lean-runbook", "swarmctl"}
+PLUGINS = {"build-loop", "deep-review", "lean-runbook", "hive"}
 
 
 def tracked(*paths):
@@ -35,15 +35,15 @@ class TestLayout(unittest.TestCase):
         self.assertEqual(data["name"], "lean-runbook")
         self.assertFalse({"hooks", "mcpServers", "dependencies"} & set(data))
 
-    def test_swarmctl_has_no_antigravity_root_manifest(self):
-        self.assertFalse((ROOT / "plugins/swarmctl/plugin.json").exists())
+    def test_hive_has_no_antigravity_root_manifest(self):
+        self.assertFalse((ROOT / "plugins/hive/plugin.json").exists())
 
     def test_egm_runbook_is_gone(self):
         self.assertFalse((ROOT / "plugins/egm-runbook").exists())
         self.assertEqual(tracked("*egm-runbook*"), [])
 
     def test_packaging_test_resolves_repo_root_via_parents_4(self):
-        src = (ROOT / "plugins/swarmctl/scripts/tests/test_mcp_packaging.py").read_text()
+        src = (ROOT / "plugins/hive/scripts/tests/test_mcp_packaging.py").read_text()
         self.assertIn("REPO_ROOT = Path(__file__).resolve().parents[4]", src)
 
     def test_no_committed_symlinks(self):

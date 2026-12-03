@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -90,13 +91,20 @@ class TestBumpVersion(unittest.TestCase):
             bump_version.bump_plugin(root, "demo", "patch")
             self.assertEqual(bump_version.check_changed_plugins_bumped(root, base="origin/main"), [])
 
-    def test_swarmctl_cli_version_matches_plugin_manifest(self) -> None:
-        manifest_ver = json.loads((ROOT / "plugins/swarmctl/.claude-plugin/plugin.json").read_text())["version"]
+    def test_renamed_or_removed_plugin_dir_is_skipped_vs_base(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(root, dual_manifest=True, git_init=True)
+            shutil.rmtree(root / "plugins/demo")
+            self.assertEqual(bump_version.check_changed_plugins_bumped(root, base="origin/main"), [])
+
+    def test_hivectl_cli_version_matches_plugin_manifest(self) -> None:
+        manifest_ver = json.loads((ROOT / "plugins/hive/.claude-plugin/plugin.json").read_text())["version"]
         res = subprocess.run(
-            [str(ROOT / "plugins/swarmctl/scripts/bin/swarmctl"), "--version"],
+            [str(ROOT / "plugins/hive/scripts/bin/hivectl"), "--version"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(res.stdout.strip(), f"swarmctl {manifest_ver}")
+        self.assertEqual(res.stdout.strip(), f"hivectl {manifest_ver}")
 
 
 if __name__ == "__main__":

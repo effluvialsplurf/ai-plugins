@@ -9,7 +9,7 @@ from pathlib import Path
 GATE = Path(__file__).resolve().parent / "gate.sh"
 CHECK = GATE.parent / "check_agnostic.py"
 SUITES = (
-    "plugins/swarmctl/scripts/tests",
+    "plugins/hive/scripts/tests",
     "plugins/lean-runbook/skills/lean-runbook/scripts",
     "plugins/lean-runbook/skills/lean-design/scripts",
     "tools",
