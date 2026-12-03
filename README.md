@@ -21,7 +21,7 @@ ai-plugins/
 │   └── check_agnostic.py     # INV-2 / INV-8 grep gate (no model IDs or install paths outside adapter files)
 └── plugins/
     ├── lean-runbook/         # lean-design + lean-runbook; Claude Code and Antigravity 2.0 hooks, PATH shims
-    ├── swarmctl/             # Local worker swarm: CLI + stdio MCP (Claude plugin only; never an Antigravity plugin)
+    ├── hive/                 # Local worker swarm (hivectl): CLI + stdio MCP (Claude plugin only; never an Antigravity plugin)
     ├── build-loop/           # Multi-stage planned build loop (Claude/Kiro/Codex/Custom) + context-costs skill
     └── deep-review/          # Three-axis code review (correctness, structure, testing) + receiving-deep-review
 ```
@@ -33,7 +33,7 @@ ai-plugins/
 | [`deep-review`](./plugins/deep-review) | Claude Code *(portable)* | **Agnostic via instruction** | All rubrics, output schema, and `SKILL.md` fallbacks work on **any** harness (parallel subagents or sequential fresh passes). `superpowers` is optional; no manifest dependencies. |
 | [`build-loop`](./plugins/build-loop) | Claude Code *(portable core)* | **Methodology agnostic; scripts coupled** | Templates, `setup.md`, `failure-classes.md`, `version-custom-harness.md`, `watch-pr.sh`, `stall-watch.sh` and `context-costs` work anywhere. Agents use `model: inherit`; `loop_ledger.py`/`context_breakdown.py` (Claude transcripts) and Kiro/Codex wrappers need conversion elsewhere. |
 | [`lean-runbook`](./plugins/lean-runbook) (`lean-design` + `lean-runbook`) | Claude Code and Antigravity 2.0 | **Agnostic core; harness text in `references/harness-*.md`** | One hook adapter (`runbook.py hook`, auto-detects the payload) gates writes on both harnesses; `pre-commit` and the `lean-runbook` / `lean-design` PATH shims cover the rest. Core skills name 5 roles and a 4-tier dispatch ladder; provider detail lives in `references/harness-{claude,antigravity,generic}.md`. |
-| [`swarmctl`](./plugins/swarmctl) | any MCP-capable harness | **Agnostic (CLI + stdio MCP)** | Claude plugin via `mcpServers`; elsewhere put the `swarmctl` shim on `PATH`. Never installed into Antigravity (it would shadow the built-in `swarm`). |
+| [`hive`](./plugins/hive) | any MCP-capable harness | **Agnostic (CLI + stdio MCP)** | Claude plugin via `mcpServers`; elsewhere put the `hivectl` shim on `PATH`. Never installed into Antigravity (it would shadow the built-in `swarm`). |
 
 For the full component-by-component audit, role-to-model-family seat matrix (Anthropic Claude, Google Gemini,
 OpenAI/Codex, and Open-Weights/Local models), and single-vendor compensation rules, see
@@ -56,7 +56,7 @@ In Claude Code:
 /plugin install deep-review@ai-plugins
 /plugin install build-loop@ai-plugins
 /plugin install lean-runbook@ai-plugins
-/plugin install swarmctl@ai-plugins
+/plugin install hive@ai-plugins
 ```
 
 *(Install only the plugin(s) you want. No plugin declares dependencies; `superpowers@claude-plugins-official` is optional and the skills fall back to plain instructions without it.)* Restart Claude Code after installing.
@@ -90,7 +90,7 @@ claude --plugin-dir plugins/lean-runbook
 git clone https://github.com/effluvialsplurf/ai-plugins.git ~/Projects/ai-plugins
 cd ~/Projects/ai-plugins
 
-./install.sh --antigravity                      # Symlink plugins/* that have a root plugin.json into ~/.gemini/config/plugins/ (swarmctl is skipped)
+./install.sh --antigravity                      # Symlink plugins/* that have a root plugin.json into ~/.gemini/config/plugins/ (hive is skipped)
 ./install.sh --antigravity --copy               # Standalone copy instead of symlinks
 ```
 
@@ -109,7 +109,7 @@ Or install both Antigravity and Claude Code at once with `./install.sh` (default
 ### 3. Any Other Harness (Codex CLI, Gemini CLI, Cursor, Windsurf, OpenCode, Kiro, Cline/Roo Code, Open-Weights)
 
 Clone the repository once, then install the **portable Agent Skills** (`deep-review`, `receiving-deep-review`,
-`build-loop`, `context-costs`, `lean-design`, `lean-runbook`, `swarmctl`) into your harness's skills directory with `./install.sh`:
+`build-loop`, `context-costs`, `lean-design`, `lean-runbook`, `hive`) into your harness's skills directory with `./install.sh`:
 
 ```bash
 git clone https://github.com/effluvialsplurf/ai-plugins.git ~/Projects/ai-plugins
@@ -138,7 +138,7 @@ cd ~/Projects/ai-plugins
 ./install.sh --codex --only deep-review                     # deep-review + receiving-deep-review
 ./install.sh --gemini-cli --only lean-design                # lean-design (3-doc suite + design_check.py)
 ./install.sh --agents --only deep-review,lean-design,context-costs
-./install.sh --bin-dir ~/.local/bin                         # PATH shims: lean-runbook, lean-design, swarmctl
+./install.sh --bin-dir ~/.local/bin                         # PATH shims: lean-runbook, lean-design, hivectl
 ```
 
 #### Manual Install (No `install.sh` Needed)
@@ -149,7 +149,7 @@ Every skill is a standard directory containing `SKILL.md`. Copy or symlink any s
 - `plugins/build-loop/skills/build-loop` & `plugins/build-loop/skills/context-costs` *(keep `plugins/build-loop/{templates,scripts}` handy in your clone)*
 - `plugins/lean-runbook/skills/lean-design` *(self-contained with `scripts/design_check.py` and `templates/`)*
 - `plugins/lean-runbook/skills/lean-runbook` *(self-contained with `scripts/runbook.py` CLI and `templates/`)*
-- `plugins/swarmctl/skills/swarmctl` *(pair with `./install.sh --bin-dir ~/.local/bin --only swarmctl` and register `swarmctl mcp` as a stdio MCP server)*
+- `plugins/hive/skills/hive` *(pair with `./install.sh --bin-dir ~/.local/bin --only hive` and register `hivectl mcp` as a stdio MCP server)*
 
 ---
 

@@ -424,7 +424,7 @@
           </p>
         </div>
         <div class="card">
-          <h3><code>swarmctl</code></h3>
+          <h3><code>hive</code> (<code>hivectl</code>)</h3>
           <p class="muted"><strong>Portable Local Swarm</strong></p>
           <p style="font-size:13.5px;margin-bottom:0;">
             MCP server + UNIX CLI giving Claude Code (and other harnesses) background workers, a shared board, <code>share</code> worktrees, and cross-vendor runners.
@@ -461,19 +461,19 @@
               <td>Design or rearchitect a project before coding</td>
               <td><code>lean-design</code></td>
               <td class="only-agy">Native <code>swarm</code> + <code>lean-design</code> shim</td>
-              <td class="only-claude"><code>swarmctl</code> (or <code>Agent</code>) + <code>lean-design</code> shim</td>
+              <td class="only-claude"><code>hivectl</code> (or <code>Agent</code>) + <code>lean-design</code> shim</td>
             </tr>
             <tr>
               <td>Build a feature or multi-slice epic with Spec Gate</td>
               <td><code>lean-runbook</code></td>
               <td class="only-agy">Native <code>swarm</code> (<code>workspace: "share"</code>) + root <code>hooks.json</code></td>
-              <td class="only-claude"><code>swarmctl</code> (<code>share</code> worktrees) + <code>hooks/hooks.json</code></td>
+              <td class="only-claude"><code>hivectl</code> (<code>share</code> worktrees) + <code>hooks/hooks.json</code></td>
             </tr>
             <tr>
               <td>Parallel workers &amp; cross-vendor review</td>
-              <td>Native <code>swarm</code> / <code>swarmctl</code></td>
+              <td>Native <code>swarm</code> / <code>hivectl</code></td>
               <td class="only-agy">Built-in <code>swarm</code> across Pools 1–3 (+ optional Pool 4)</td>
-              <td class="only-claude"><code>swarmctl</code> MCP tools across <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>opencode</code></td>
+              <td class="only-claude"><code>hivectl</code> MCP tools across <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>opencode</code></td>
             </tr>
             <tr>
               <td>Thorough branch / PR quality review</td>
@@ -511,7 +511,7 @@
       <p>
         Every active plugin lives in <code>plugins/&lt;name&gt;/</code> and is registered in <code>.claude-plugin/marketplace.json</code>.
         Running <code>./install.sh</code> derives plugins, skills, and CLI shims dynamically, installs <code>lean-runbook</code>,
-        <code>lean-design</code>, and <code>swarmctl</code> into <code>~/.local/bin</code>, and auto-repairs legacy symlinks from old
+        <code>lean-design</code>, and <code>hivectl</code> into <code>~/.local/bin</code>, and auto-repairs legacy symlinks from old
         <code>claude/</code> or <code>antigravity/</code> layouts.
       </p>
 
@@ -531,13 +531,13 @@ cd ~/Projects/ai-plugins
 # Check link health
 ./install.sh --antigravity --status</code></pre>
           <div class="callout warn">
-            <strong>Do NOT install <code>swarmctl</code> as an Antigravity plugin</strong> — <code>plugins/swarmctl/</code> intentionally omits root <code>plugin.json</code> so its MCP <code>swarm</code> tool never collides with Antigravity's built-in <code>swarm</code> tool. Also avoid installing <code>lean-design</code>/<code>lean-runbook</code> into <code>~/.gemini/config/skills</code> if <code>lean-runbook</code> is already linked as a plugin.
+            <strong>Do NOT install <code>hive</code> as an Antigravity plugin</strong> — <code>plugins/hive/</code> intentionally omits root <code>plugin.json</code> so its MCP <code>swarm</code> tool never collides with Antigravity's built-in <code>swarm</code> tool. Also avoid installing <code>lean-design</code>/<code>lean-runbook</code> into <code>~/.gemini/config/skills</code> if <code>lean-runbook</code> is already linked as a plugin.
           </div>
         </div>
 
         <div class="card claude-card only-claude">
           <h3><span class="badge claude">Claude Code</span></h3>
-          <p class="muted">Installs all 4 plugins (<code>deep-review</code>, <code>build-loop</code>, <code>lean-runbook</code>, <code>swarmctl</code>) with automatic hooks &amp; MCP registration, plus CLI shims.</p>
+          <p class="muted">Installs all 4 plugins (<code>deep-review</code>, <code>build-loop</code>, <code>lean-runbook</code>, <code>hive</code>) with automatic hooks &amp; MCP registration, plus CLI shims.</p>
 <pre><code># Recommended (local clone — installs marketplace + PATH shims)
 git clone https://github.com/effluvialsplurf/ai-plugins.git ~/Projects/ai-plugins
 cd ~/Projects/ai-plugins
@@ -546,7 +546,7 @@ cd ~/Projects/ai-plugins
 # Or install directly from GitHub inside Claude Code:
 /plugin marketplace add effluvialsplurf/ai-plugins
 /plugin install lean-runbook@ai-plugins
-/plugin install swarmctl@ai-plugins
+/plugin install hive@ai-plugins
 /plugin install deep-review@ai-plugins
 /plugin install build-loop@ai-plugins
 
@@ -617,7 +617,7 @@ claude --plugin-dir plugins/lean-runbook</code></pre>
             <line x1="214" y1="175" x2="236" y2="175" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5" marker-end="url(#arr)" />
 
             <rect x="238" y="144" width="202" height="62" rx="8" fill="rgba(240,154,92,0.12)" stroke="#f09a5c" stroke-width="1.5" />
-            <text x="339" y="166" text-anchor="middle" fill="#f09a5c" font-weight="700">Tier 2 · swarmctl</text>
+            <text x="339" y="166" text-anchor="middle" fill="#f09a5c" font-weight="700">Tier 2 · hivectl</text>
             <text x="339" y="184" text-anchor="middle" fill="currentColor" opacity="0.75" font-size="10.5">Claude Code default</text>
             <text x="339" y="198" text-anchor="middle" fill="currentColor" opacity="0.6" font-size="10">MCP/CLI, cross-vendor CLIs</text>
 
@@ -656,7 +656,7 @@ claude --plugin-dir plugins/lean-runbook</code></pre>
             <tr>
               <td><code>explorer</code></td>
               <td class="only-agy"><code>swarm</code> <code>scout</code> on <code>gemini-3.8-flash-low</code> (Pool 1, <code>inherit</code>)</td>
-              <td class="only-claude"><code>Explore</code> subagent on <code>haiku</code> (or read-only <code>swarmctl</code> worker)</td>
+              <td class="only-claude"><code>Explore</code> subagent on <code>haiku</code> (or read-only <code>hivectl</code> worker)</td>
             </tr>
             <tr>
               <td><code>planner</code></td>
@@ -666,12 +666,12 @@ claude --plugin-dir plugins/lean-runbook</code></pre>
             <tr>
               <td><code>builder</code></td>
               <td class="only-agy"><code>swarm</code> <code>builder-*</code> / <code>slice-*</code> on <code>claude-sonnet-5-5-medium</code> (Pool 2), <code>claude-sub</code> (Pool 4), or <code>gemini-4-argon-medium</code> (Pool 3) in <code>workspace: "share"</code></td>
-              <td class="only-claude"><code>swarmctl</code> worker (<code>runner=claude</code>, <code>workspace=share</code>, <code>sonnet</code>) for parallel slices, or <code>Agent</code> (<code>sonnet</code>) for single slice</td>
+              <td class="only-claude"><code>hivectl</code> worker (<code>runner=claude</code>, <code>workspace=share</code>, <code>sonnet</code>) for parallel slices, or <code>Agent</code> (<code>sonnet</code>) for single slice</td>
             </tr>
             <tr>
               <td><code>reviewer</code></td>
               <td class="only-agy"><strong>Strict opposite vendor:</strong> Claude built &rarr; <code>gemini-4-neon-high</code>; Gemini built &rarr; <code>claude-opus-5-5-high</code> or Pool 4 <code>claude-sub</code> (<code>opus</code>, <code>high</code>)</td>
-              <td class="only-claude"><strong>Cross-vendor via <code>swarmctl</code>:</strong> <code>runner=gemini</code> or <code>runner=codex</code> (<code>inherit</code>, read-only). Same-family fallback: fresh <code>opus</code> + disclose in <code>branch-review.md</code></td>
+              <td class="only-claude"><strong>Cross-vendor via <code>hivectl</code>:</strong> <code>runner=gemini</code> or <code>runner=codex</code> (<code>inherit</code>, read-only). Same-family fallback: fresh <code>opus</code> + disclose in <code>branch-review.md</code></td>
             </tr>
           </tbody>
         </table>
@@ -684,7 +684,7 @@ claude --plugin-dir plugins/lean-runbook</code></pre>
       <p>
         Both environments share the exact same mental model — <strong>a shared message board, `@worker` mentions, read-only
         <code>inherit</code> workers, and isolated git worktree <code>share</code> workers</strong> — implemented natively in Antigravity
-        and via the <code>swarmctl</code> MCP server in Claude Code.
+        and via the <code>hivectl</code> MCP server in Claude Code.
       </p>
 
       <div class="grid-2 env-split">
@@ -717,19 +717,19 @@ claude --plugin-dir plugins/lean-runbook</code></pre>
           </ol>
         </div>
 
-        <!-- Claude Code swarmctl -->
+        <!-- Claude Code hivectl -->
         <div class="card claude-card only-claude">
-          <h3><span class="badge claude">Claude Code</span> <code>swarmctl</code> MCP &amp; CLI</h3>
+          <h3><span class="badge claude">Claude Code</span> <code>hivectl</code> MCP &amp; CLI</h3>
           <p class="muted">
-            When <code>swarmctl@ai-plugins</code> is installed, Claude Code gets four MCP tools mirroring Antigravity's board:
-            <code>swarm</code>, <code>post_message</code>, <code>read_board</code>, and <code>swarm_wait</code> — plus full CLI parity via <code>swarmctl</code>.
+            When <code>hive@ai-plugins</code> is installed, Claude Code gets four MCP tools mirroring Antigravity's board:
+            <code>swarm</code>, <code>post_message</code>, <code>read_board</code>, and <code>swarm_wait</code> — plus full CLI parity via <code>hivectl</code>.
           </p>
           <ol>
-            <li><strong>Discover available runners:</strong> Run <code>swarm(action="models")</code> (or <code>swarmctl models</code>). Default runner is <code>claude</code> (uses your local Claude subscription — no API key needed). Additional runners: <code>codex</code>, <code>gemini</code>, <code>opencode</code>, <code>custom</code>.</li>
+            <li><strong>Discover available runners:</strong> Run <code>swarm(action="models")</code> (or <code>hivectl models</code>). Default runner is <code>claude</code> (uses your local Claude subscription — no API key needed). Additional runners: <code>codex</code>, <code>gemini</code>, <code>opencode</code>, <code>custom</code>.</li>
             <li><strong>Choose workspace mode intentionally:</strong>
               <ul>
                 <li><code>inherit</code> — worker runs <strong>read-only</strong> in your current checkout (scouts, planners, reviewers).</li>
-                <li><code>share</code> — worker gets its own isolated git worktree under <code>&lt;repo&gt;/.swarm/</code> and may edit, test, and commit.</li>
+                <li><code>share</code> — worker gets its own isolated git worktree under <code>&lt;repo&gt;/.hive/</code> and may edit, test, and commit.</li>
                 <li><code>unsafe</code> — explicit opt-in only (writes directly to your main checkout).</li>
               </ul>
             </li>
@@ -742,20 +742,20 @@ claude --plugin-dir plugins/lean-runbook</code></pre>
                 <li>Merge the branch, then <code>swarm(action="kill", name="slice-a")</code> (killing a dirty <code>share</code> worktree is blocked unless <code>force=true</code>).</li>
               </ol>
             </li>
-            <li><strong><code>Agent</code> tool vs. <code>swarmctl</code>:</strong> Use Claude Code's built-in <code>Agent</code> tool for quick, lightweight same-family subagents (<code>Explore</code>, <code>deep-review:axis-reviewer</code>). Use <code>swarmctl</code> for parallel isolated worktrees, long-lived board steering, and true cross-vendor reviews.</li>
+            <li><strong><code>Agent</code> tool vs. <code>hivectl</code>:</strong> Use Claude Code's built-in <code>Agent</code> tool for quick, lightweight same-family subagents (<code>Explore</code>, <code>deep-review:axis-reviewer</code>). Use <code>hivectl</code> for parallel isolated worktrees, long-lived board steering, and true cross-vendor reviews.</li>
           </ol>
         </div>
       </div>
 
-      <h3 class="only-claude"><code>swarmctl</code> Quick CLI Parity Reference</h3>
-<pre class="only-claude"><code>swarmctl models                                       # List available runners &amp; default
-swarmctl add slice-1 --workspace share --brief "..."  # Spawn isolated worktree worker
-swarmctl add critic-1 --runner gemini --workspace inherit --brief "..."
-swarmctl status                                       # Inspect live workers &amp; worktrees
-swarmctl post "@slice-1 run ./tools/gate.sh before finishing"
-swarmctl wait --since 3 --timeout-sec 45              # Wait for board replies
-swarmctl read --since 0                               # Read board history
-swarmctl kill slice-1                                 # Retire &amp; clean worktree (--force if dirty)</code></pre>
+      <h3 class="only-claude"><code>hivectl</code> Quick CLI Parity Reference</h3>
+<pre class="only-claude"><code>hivectl models                                       # List available runners &amp; default
+hivectl add slice-1 --workspace share --brief "..."  # Spawn isolated worktree worker
+hivectl add critic-1 --runner gemini --workspace inherit --brief "..."
+hivectl status                                       # Inspect live workers &amp; worktrees
+hivectl post "@slice-1 run ./tools/gate.sh before finishing"
+hivectl wait --since 3 --timeout-sec 45              # Wait for board replies
+hivectl read --since 0                               # Read board history
+hivectl kill slice-1                                 # Retire &amp; clean worktree (--force if dirty)</code></pre>
     </section>
 
     <!-- SECTION 6: END-TO-END WORKFLOWS -->
@@ -925,9 +925,9 @@ lean-runbook pre-commit   # optional git hook check</code></pre>
               <td>Run <code>lean-runbook</code> / <code>lean-design</code> directly in a normal chat using native <code>swarm</code>.</td>
             </tr>
             <tr class="only-agy">
-              <td>Installing <code>swarmctl</code> as an Antigravity plugin</td>
+              <td>Installing <code>hive</code> as an Antigravity plugin</td>
               <td>Its MCP tool name <code>swarm</code> collides with Antigravity's native <code>swarm</code> tool.</td>
-              <td>Let <code>./install.sh --antigravity</code> skip <code>swarmctl</code>; use native <code>swarm</code> in Antigravity.</td>
+              <td>Let <code>./install.sh --antigravity</code> skip <code>hive</code>; use native <code>swarm</code> in Antigravity.</td>
             </tr>
             <tr class="only-agy">
               <td>Installing <code>lean-runbook</code> in both <code>plugins/</code> and <code>skills/</code></td>
@@ -952,7 +952,7 @@ lean-runbook pre-commit   # optional git hook check</code></pre>
             <tr>
               <td>Letting the builder's own model family silently sign off Stage 5</td>
               <td>Shared blind spots miss spec drift and edge-case bugs.</td>
-              <td>Assign opposite vendor (Antigravity <code>swarm</code> or Claude <code>swarmctl</code>); if single-vendor, disclose in <code>branch-review.md</code> and run full boundary/mutation tests.</td>
+              <td>Assign opposite vendor (Antigravity <code>swarm</code> or Claude <code>hivectl</code>); if single-vendor, disclose in <code>branch-review.md</code> and run full boundary/mutation tests.</td>
             </tr>
             <tr>
               <td>Committing <code>.loop/</code> scratch state to git</td>
@@ -984,7 +984,7 @@ lean-runbook pre-commit   # optional git hook check</code></pre>
           "Let the planner draft the 3 docs, run 3 parallel fresh Goldfish reviewers (clarity, opposite-vendor architect, handoff), resolve tradeoffs, and pass lean-design check --strict."
         ],
         promptAgy: "Start lean design for <slug> (redesign from <input-doc> | greenfield). Use native swarm across pools (never /teamwork) for scout, drafter, and 3-lens cross-vendor Goldfish review.",
-        promptClaude: "Start lean design for <slug> (redesign from <input-doc> | greenfield). Use lean-design CLI shims, fresh subagents / swarmctl for drafter and 3-lens Goldfish review (cross-vendor reviewer via swarmctl if gemini/codex is available)."
+        promptClaude: "Start lean design for <slug> (redesign from <input-doc> | greenfield). Use lean-design CLI shims, fresh subagents / hivectl for drafter and 3-lens Goldfish review (cross-vendor reviewer via hivectl if gemini/codex is available)."
       }
     },
     feature: {
@@ -997,7 +997,7 @@ lean-runbook pre-commit   # optional git hook check</code></pre>
           "After Stage 5 cross-vendor review passes and ./tools/gate.sh is green, merge, run lean-runbook finish, and compact before the next slice."
         ],
         promptAgy: "Start lean runbook for <slug> using docs/designs/<slug>/spec.md. Check live quotas with swarm(action=\"models\", all=True), load swarm_pane, and route across Pools 1-3 (+ Pool 4 claude-sub if available) with opposite-vendor Stage 5 review.",
-        promptClaude: "Start lean runbook for <slug> using docs/designs/<slug>/spec.md. Keep main chat thin; use swarmctl (workspace=\"share\" for parallel slices, inherit for read-only reviewers) or Agent subagents, enforce ./tools/gate.sh after every commit, and use a non-Claude swarmctl reviewer for Stage 5 if available."
+        promptClaude: "Start lean runbook for <slug> using docs/designs/<slug>/spec.md. Keep main chat thin; use hivectl (workspace=\"share\" for parallel slices, inherit for read-only reviewers) or Agent subagents, enforce ./tools/gate.sh after every commit, and use a non-Claude hivectl reviewer for Stage 5 if available."
       }
     },
     swarm: {
@@ -1010,7 +1010,7 @@ lean-runbook pre-commit   # optional git hook check</code></pre>
           "Merge a worker's branch and run the integration gate BEFORE killing the worker (killing deletes the share worktree)."
         ],
         promptAgy: "Check swarm(action=\"models\", all=True) and load swarm_pane. Spawn two parallel workspace=\"share\" builders on disjoint slices (split across Claude and Argon pools), and review each merged-ready branch with a fresh opposite-vendor inherit critic inspecting git diff <base>...<branch>.",
-        promptClaude: "Run swarm(action=\"models\") via swarmctl. Spawn two parallel workspace=\"share\" workers on disjoint slices, coordinate via post_message and swarm_wait, then spawn a fresh read-only inherit reviewer (runner=gemini or codex if available) before merging and killing the share workers."
+        promptClaude: "Run swarm(action=\"models\") via hivectl. Spawn two parallel workspace=\"share\" workers on disjoint slices, coordinate via post_message and swarm_wait, then spawn a fresh read-only inherit reviewer (runner=gemini or codex if available) before merging and killing the share workers."
       }
     },
     review: {
