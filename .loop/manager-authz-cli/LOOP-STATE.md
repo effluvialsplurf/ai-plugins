@@ -2,7 +2,7 @@
 
 Read this file first after a compaction or fresh session. Keep entries to 1 line.
 
-- **Stage:** build
+- **Stage:** review
 - **Gate:** OPEN
 - **Branch:** `slice/manager-authz-cli`
 - **Spec:** `docs/specs/manager-authz-cli.md`
