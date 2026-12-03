@@ -143,7 +143,7 @@ class AgnosticSkillTests(unittest.TestCase):
             self.assertTrue(models and re.sub(r"\s+#.*$", "", models[-1]).strip("\"'") == "inherit", agent_file)
 
     def test_v2_config_routing_and_coordinator_done_documented(self):
-        swarm_skill = (ROOT / "plugins/swarmctl/skills/swarmctl/SKILL.md").read_text()
+        swarm_skill = (ROOT / "plugins/hive/skills/hive/SKILL.md").read_text()
         for token in ("swarmctl config", "swarmctl ui", "swarmctl watch", "swarmctl inspect", "swarmctl resume",
                       "--role", "--review-for", "--branch", "--detach", "--timeout", "--allow-write",
                       "--allow-subagents", "~/.config/ai-plugins/config.json", ".ai-plugins.json"):

@@ -32,10 +32,10 @@
       "license": "MIT"
     },
     {
-      "name": "swarmctl",
-      "version": "0.3.3",
+      "name": "hive",
+      "version": "0.4.0",
       "description": "Minimal local multi-agent swarm: spawn background workers on Claude or other CLIs, coordinate through a shared board via MCP tools or a UNIX CLI.",
-      "source": "./plugins/swarmctl",
+      "source": "./plugins/hive",
       "category": "development",
       "license": "MIT"
     }

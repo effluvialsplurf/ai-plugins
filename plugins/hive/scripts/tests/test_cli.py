@@ -17,8 +17,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from swarmctl import SwarmStore, WorkspaceManager
-from swarmctl.cli import (
+from hivectl import SwarmStore, WorkspaceManager
+from hivectl.cli import (
     CLAUDE_MODELS,
     CLAUDE_MODELS_ALL,
     build_parser,
@@ -56,7 +56,7 @@ class TestCli(unittest.TestCase):
         (self.repo / "README.md").write_text("# test repo\n", encoding="utf-8")
         _git(self.repo, "add", "README.md")
         _git(self.repo, "commit", "-m", "initial commit")
-        self.swarm_dir = self.repo / ".swarm" / "default"
+        self.swarm_dir = self.repo / ".hive" / "default"
         self.db_path = self.swarm_dir / "board.db"
         self.home = (Path(self.tmp.name) / "home").resolve()
         self.home.mkdir()
@@ -145,16 +145,16 @@ class TestCli(unittest.TestCase):
         code, out, err = self._run_cli(["--repo", str(self.repo), "--swarm", "../evil", "status"])
         self.assertEqual(code, 1)
         self.assertIn("swarm", err.lower())
-        self.assertFalse((self.repo / ".swarm").exists())
+        self.assertFalse((self.repo / ".hive").exists())
 
         with self.assertRaises(ValueError):
             resolve_swarm_dir(self.repo, "../evil")
 
-        # Uninitialized swarm must not create .swarm or board.db
+        # Uninitialized swarm must not create .hive or board.db
         code, out, err = self._run_cli(["--repo", str(self.repo), "--swarm", "typo", "read"])
         self.assertEqual(code, 1)
         self.assertTrue(len(err.strip()) > 0)
-        self.assertFalse((self.repo / ".swarm" / "typo" / "board.db").exists())
+        self.assertFalse((self.repo / ".hive" / "typo" / "board.db").exists())
 
         code, out, err = self._run_cli(["--repo", str(self.repo), "status"])
         self.assertEqual(code, 1)
@@ -282,7 +282,7 @@ class TestCli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse((self.swarm_dir / "worktrees" / "w3").exists())
         branch_res = subprocess.run(
-            ["git", "show-ref", "--verify", "--quiet", "refs/heads/swarm/default/w3"],
+            ["git", "show-ref", "--verify", "--quiet", "refs/heads/hive/default/w3"],
             cwd=str(self.repo),
         )
         self.assertNotEqual(branch_res.returncode, 0)
@@ -451,7 +451,7 @@ class TestCli(unittest.TestCase):
         lock_f = open(self.swarm_dir / "supervisor.lock", "a+", encoding="utf-8")
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            with patch("swarmctl.cli._safe_ensure_supervisor", return_value=None):
+            with patch("hivectl.cli._safe_ensure_supervisor", return_value=None):
                 code, _, err = self._run_cli(
                     ["--repo", str(self.repo), "kill", "wlock", "--force", "--timeout", "0.1"]
                 )
@@ -466,7 +466,7 @@ class TestCli(unittest.TestCase):
 
             t = threading.Thread(target=_bg_finish)
             t.start()
-            with patch("swarmctl.cli._safe_ensure_supervisor", return_value=None):
+            with patch("hivectl.cli._safe_ensure_supervisor", return_value=None):
                 code, out, err = self._run_cli(
                     ["--repo", str(self.repo), "kill", "wlock", "--force", "--timeout", "1.0", "--json"]
                 )
@@ -493,7 +493,7 @@ class TestCli(unittest.TestCase):
         try:
             with SwarmStore(self.db_path) as store:
                 store.set_worker_pid("wpid", sleeper_bad.pid)
-            with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_wake:
+            with patch("hivectl.cli._wake_supervisor_best_effort") as mock_wake:
                 code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "wpid"])
                 self.assertEqual(code, 1)
                 self.assertIsNone(sleeper_bad.poll())
@@ -512,7 +512,7 @@ class TestCli(unittest.TestCase):
         try:
             with SwarmStore(self.db_path) as store:
                 store.set_worker_pid("wpid", sleeper_good.pid)
-            with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_wake2:
+            with patch("hivectl.cli._wake_supervisor_best_effort") as mock_wake2:
                 code, out, err = self._run_cli(["--repo", str(self.repo), "kill", "wpid", "--json"])
                 self.assertEqual(code, 0, err)
                 self.assertEqual(json.loads(out)["state"], "killed")
@@ -546,7 +546,7 @@ class TestCli(unittest.TestCase):
         self.assertEqual(msg["sender"], "coordinator")
         self.assertEqual(msg["body"], "-leading-dash message")
 
-        # Worker-mode repo discovery from inside a subdirectory of .swarm/default/worktrees/w1
+        # Worker-mode repo discovery from inside a subdirectory of .hive/default/worktrees/w1
         sub_dir = w1_wt / "nested" / "dir"
         sub_dir.mkdir(parents=True)
         self.assertEqual(resolve_repo_root(None, cwd=sub_dir), self.repo)
@@ -564,7 +564,7 @@ class TestCli(unittest.TestCase):
         }
 
         # Valid worker post from inside share worktree subdir succeeds and does NOT spawn supervisor
-        with patch("swarmctl.cli.ensure_supervisor") as mock_sup:
+        with patch("hivectl.cli.ensure_supervisor") as mock_sup:
             code, out, err = self._run_cli(["post", "hello from w1", "--json"], env=worker_env, cwd=sub_dir)
             self.assertEqual(code, 0, err)
             w_msg = json.loads(out)
@@ -638,7 +638,7 @@ class TestCli(unittest.TestCase):
                 observed_env[k] = os.environ.get(k)
             return 9999
 
-        with patch("swarmctl.cli.ensure_supervisor", side_effect=_capture_env):
+        with patch("hivectl.cli.ensure_supervisor", side_effect=_capture_env):
             code, _, err = self._run_cli(
                 ["--repo", str(self.repo), "supervise", "--daemon", "--json"],
                 env={"SWARMCTL_AGENT": "leaked_agent"},
@@ -672,7 +672,7 @@ class TestCli(unittest.TestCase):
             w1_token = w1_row["worker_token"]
 
         # Idle timeout exits 0 with timed_out: true
-        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_probe:
+        with patch("hivectl.cli._wake_supervisor_best_effort") as mock_probe:
             code, out, err = self._run_cli(
                 [
                     "--repo",
@@ -820,7 +820,7 @@ class TestCli(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "import sys; from swarmctl.cli import main; raise SystemExit(main())",
+                "import sys; from hivectl.cli import main; raise SystemExit(main())",
                 "--repo",
                 str(self.repo),
                 "tail",
@@ -865,7 +865,7 @@ class TestCli(unittest.TestCase):
     def test_supervise_daemon_and_mcp_lazy_import_error(self) -> None:
         self._run_cli(["--repo", str(self.repo), "init"])
 
-        with patch("swarmctl.cli.ensure_supervisor", return_value=4242) as mock_ens:
+        with patch("hivectl.cli.ensure_supervisor", return_value=4242) as mock_ens:
             code, out, err = self._run_cli(
                 ["--repo", str(self.repo), "supervise", "--daemon", "--json"]
             )
@@ -873,7 +873,7 @@ class TestCli(unittest.TestCase):
             self.assertEqual(json.loads(out), {"pid": 4242, "already_running": False})
             mock_ens.assert_called_once()
 
-        with patch("swarmctl.cli.ensure_supervisor", return_value=None):
+        with patch("hivectl.cli.ensure_supervisor", return_value=None):
             code, out, err = self._run_cli(
                 ["--repo", str(self.repo), "supervise", "--daemon", "--json"]
             )
@@ -881,7 +881,7 @@ class TestCli(unittest.TestCase):
             self.assertEqual(json.loads(out), {"pid": None, "already_running": True})
 
         # mcp lazy-import failure exits 1 cleanly without Python traceback
-        with patch.dict(sys.modules, {"swarmctl.mcp_server": None}):
+        with patch.dict(sys.modules, {"hivectl.mcp_server": None}):
             code, out, err = self._run_cli(["--repo", str(self.repo), "mcp"])
         self.assertEqual(code, 1)
         self.assertIn("MCP server is not available yet", err)
@@ -889,12 +889,12 @@ class TestCli(unittest.TestCase):
 
     def test_module_entrypoint_and_symlinked_bin_launcher_without_pythonpath(self) -> None:
         scripts_root = Path(__file__).resolve().parents[1]
-        bin_path = scripts_root / "bin" / "swarmctl"
+        bin_path = scripts_root / "bin" / "hivectl"
 
-        # 1. python3 -m swarmctl models --json succeeds with PYTHONPATH=plugins/swarmctl/scripts
+        # 1. python3 -m hivectl models --json succeeds with PYTHONPATH=plugins/hive/scripts
         mod_env = {**os.environ, "PYTHONPATH": str(scripts_root)}
         res_mod = subprocess.run(
-            [sys.executable, "-m", "swarmctl", "models", "--json"],
+            [sys.executable, "-m", "hivectl", "models", "--json"],
             env=mod_env,
             capture_output=True,
             text=True,
@@ -902,14 +902,14 @@ class TestCli(unittest.TestCase):
         self.assertEqual(res_mod.returncode, 0, res_mod.stderr)
         self.assertEqual(json.loads(res_mod.stdout)["default_runner"], "claude")
 
-        # 2. Executable bit check on bin/swarmctl
+        # 2. Executable bit check on bin/hivectl
         self.assertTrue(bin_path.is_file(), f"Missing {bin_path}")
         self.assertTrue(os.access(bin_path, os.X_OK), f"{bin_path} is not executable")
 
-        # 3. Real symlink in temp dir -> bin/swarmctl invoked without PYTHONPATH
+        # 3. Real symlink in temp dir -> bin/hivectl invoked without PYTHONPATH
         sym_dir = Path(self.tmp.name) / "usr_local_bin"
         sym_dir.mkdir()
-        sym_bin = sym_dir / "swarmctl"
+        sym_bin = sym_dir / "hivectl"
         sym_bin.symlink_to(bin_path)
 
         clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -1008,7 +1008,7 @@ class TestCli(unittest.TestCase):
 
     def test_inspect_resume_init_worktree_hygiene_and_no_900(self) -> None:
         # EDGE-9: zero hardcoded 900.0 in cli.py
-        cli_src = (Path(__file__).resolve().parents[1] / "swarmctl" / "cli.py").read_text(encoding="utf-8")
+        cli_src = (Path(__file__).resolve().parents[1] / "hivectl" / "cli.py").read_text(encoding="utf-8")
         self.assertNotIn("900.0", cli_src)
 
         ext_root = (Path(self.tmp.name) / "ext_wt").resolve()
@@ -1018,11 +1018,11 @@ class TestCli(unittest.TestCase):
         self.assertEqual(code, 0, err)
         meta = json.loads(out)
         self.assertEqual(meta["worktree_root"], str(ext_root))
-        self.assertTrue((self.repo / ".swarm" / ".gdignore").is_file())
+        self.assertTrue((self.repo / ".hive" / ".gdignore").is_file())
         self.assertTrue((ext_root / ".gdignore").is_file())
         excl = _git(self.repo, "rev-parse", "--git-path", "info/exclude").stdout.strip()
         excl_path = Path(excl) if Path(excl).is_absolute() else (self.repo / excl)
-        self.assertIn("/.swarm/", excl_path.read_text(encoding="utf-8").splitlines())
+        self.assertIn("/.hive/", excl_path.read_text(encoding="utf-8").splitlines())
 
         # Add w1 + forked w2 (with transcript_seed), record turn usage, then inspect
         self._run_cli(["--repo", str(self.repo), "add", "w1", "--brief", "seed brief", "--no-wake"])
@@ -1054,7 +1054,7 @@ class TestCli(unittest.TestCase):
             store.set_rate_limit("429 limit", "2026-12-01T00:00:00Z", worker_name="w1")
             self.assertEqual(store.claim_runnable_workers(), [])
 
-        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_wake:
+        with patch("hivectl.cli._wake_supervisor_best_effort") as mock_wake:
             code, out, err = self._run_cli(["--repo", str(self.repo), "resume", "--json"])
             self.assertEqual(code, 0, err)
             resumed = json.loads(out)
@@ -1188,10 +1188,10 @@ class TestCli(unittest.TestCase):
             "--workspace", "share", "--no-wake", "--json",
         ])
         self.assertEqual(code, 0, err)
-        self.assertEqual(Path(json.loads(out)["workspace_path"]), self.repo / ".swarm" / "noext" / "worktrees" / "wnoext")
+        self.assertEqual(Path(json.loads(out)["workspace_path"]), self.repo / ".hive" / "noext" / "worktrees" / "wnoext")
         code, _, err = self._run_cli(["--repo", str(self.repo), "--swarm", "noext", "kill", "wnoext", "--json"])
         self.assertEqual(code, 0, err)
-        self.assertFalse((self.repo / ".swarm" / "noext" / "worktrees" / "wnoext").exists())
+        self.assertFalse((self.repo / ".hive" / "noext" / "worktrees" / "wnoext").exists())
 
         # 2. --detach worktree with unreferenced commit: non-force kill refuses in waiting state; --force rescues ref (EDGE-5)
         code, out, err = self._run_cli([
@@ -1207,7 +1207,7 @@ class TestCli(unittest.TestCase):
 
         code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "wdet"])
         self.assertEqual(code, 1)
-        self.assertIn("refs/swarm-rescue/", err)
+        self.assertIn("refs/hive-rescue/", err)
         self.assertTrue(wt_det.exists())
         with SwarmStore(self.db_path) as st:
             self.assertEqual(st.get_worker("wdet")["state"], "waiting")
@@ -1215,12 +1215,12 @@ class TestCli(unittest.TestCase):
         code, _, err = self._run_cli(["--repo", str(self.repo), "kill", "wdet", "--force", "--json"])
         self.assertEqual(code, 0, err)
         self.assertFalse(wt_det.exists())
-        refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/swarm-rescue/").stdout
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/hive-rescue/").stdout
         self.assertIn(det_sha, refs)
 
     def test_ui_watch_per_host_wait_timeout_and_supervisor_probe(self) -> None:
-        from swarmctl.cli import _resolve_wait_timeout
-        from swarmctl.ui import _SPA_HTML
+        from hivectl.cli import _resolve_wait_timeout
+        from hivectl.ui import _SPA_HTML
         import sqlite3
 
         # 1. Discovery D4: SPA never overwrites global fallback logOffset with per-worker t.next_offset
@@ -1231,7 +1231,7 @@ class TestCli(unittest.TestCase):
         self.assertEqual(self._run_cli(["--repo", str(self.repo), "ui"])[0], 1)
         self.assertEqual(self._run_cli(["--repo", str(self.repo), "watch", "--once"])[0], 1)
 
-        v1_dir = self.repo / ".swarm" / "v1"
+        v1_dir = self.repo / ".hive" / "v1"
         v1_dir.mkdir(parents=True)
         v1_db = v1_dir / "board.db"
         conn = sqlite3.connect(str(v1_db))
@@ -1266,7 +1266,7 @@ class TestCli(unittest.TestCase):
         self.assertIn("Watch Swarm", out_h)
         self.assertIn("w1:", out_h)
 
-        with patch("swarmctl.cli.serve_ui", return_value="http://127.0.0.1:4321/?token=t") as mock_ui:
+        with patch("hivectl.cli.serve_ui", return_value="http://127.0.0.1:4321/?token=t") as mock_ui:
             code, _, err = self._run_cli(["--repo", str(self.repo), "ui", "--host", "127.0.0.1", "--port", "4321", "--open"])
             self.assertEqual(code, 0, err)
             mock_ui.assert_called_once_with(self.swarm_dir, host="127.0.0.1", port=4321, open_browser=True)
@@ -1291,13 +1291,13 @@ class TestCli(unittest.TestCase):
             with SwarmStore(sdir / "board.db") as s_probe:
                 s_probe.post_message("system", "[circuit-breaker] worker w1 halted: orphan PID 999 died @coordinator")
 
-        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_skip:
+        with patch("hivectl.cli._wake_supervisor_best_effort") as mock_skip:
             # timeout=0 and worker_mode never probe ensure_supervisor (M5)
             self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1", "--timeout", "0", "--json"])
             self._run_cli(["--repo", str(self.repo), "wait", "--for", "w1", "--since", "1", "--timeout", "0.1", "--poll-sec", "0.02", "--json"], env=w_env)
             mock_skip.assert_not_called()
 
-        with patch("swarmctl.cli._wake_supervisor_best_effort", side_effect=_fake_restart) as mock_probe:
+        with patch("hivectl.cli._wake_supervisor_best_effort", side_effect=_fake_restart) as mock_probe:
             code, out, err = self._run_cli([
                 "--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "1",
                 "--timeout", "1.0", "--poll-sec", "0.02", "--json",
@@ -1311,7 +1311,7 @@ class TestCli(unittest.TestCase):
         # Idle swarm (0 pending work) never probes ensure_supervisor during wait (M1)
         with SwarmStore(self.db_path) as st:
             st.mark_killed("w1")
-        with patch("swarmctl.cli._wake_supervisor_best_effort") as mock_idle:
+        with patch("hivectl.cli._wake_supervisor_best_effort") as mock_idle:
             self._run_cli(["--repo", str(self.repo), "wait", "--for", "coordinator", "--since", "2", "--timeout", "0.1", "--poll-sec", "0.02", "--json"])
             mock_idle.assert_not_called()
 

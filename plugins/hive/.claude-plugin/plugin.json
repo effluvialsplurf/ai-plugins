@@ -1,6 +1,6 @@
 {
-  "name": "swarmctl",
-  "version": "0.3.3",
+  "name": "hive",
+  "version": "0.4.0",
   "description": "Minimal local multi-agent swarm: CLI + zero-dependency MCP server (swarm, post_message, read_board, swarm_wait).",
   "author": {
     "name": "effluvialsplurf"
@@ -8,8 +8,8 @@
   "repository": "https://github.com/effluvialsplurf/ai-plugins",
   "license": "MIT",
   "mcpServers": {
-    "swarmctl": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/bin/swarmctl",
+    "hive": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/bin/hivectl",
       "args": [
         "mcp"
       ]

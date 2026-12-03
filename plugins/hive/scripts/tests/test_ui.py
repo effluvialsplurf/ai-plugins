@@ -6,15 +6,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from swarmctl.store import SwarmStore
-from swarmctl.ui import SchemaVersionError, SwarmBusyError, build_snapshot, create_ui_server, delete_swarm, list_swarms, open_readonly_db, read_worker_log_slice
-from swarmctl.watch import run_watch
+from hivectl.store import SwarmStore
+from hivectl.ui import SchemaVersionError, SwarmBusyError, build_snapshot, create_ui_server, delete_swarm, list_swarms, open_readonly_db, read_worker_log_slice
+from hivectl.watch import run_watch
 
 
 class TestReadonlyUIAndWatch(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.swarm_dir = Path(self._tmp.name) / ".swarm" / "default"
+        self.swarm_dir = Path(self._tmp.name) / ".hive" / "default"
         self.swarm_dir.mkdir(parents=True, exist_ok=True)
         with SwarmStore(self.swarm_dir / "board.db") as st:
             st.init_swarm("default", self._tmp.name, title="UI Test Swarm")
@@ -71,7 +71,7 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
             srv.shutdown(); srv.server_close()
 
     def test_v1_unmigrated_database_returns_503_and_watch_raises(self) -> None:
-        v1_dir = Path(self._tmp.name) / ".swarm" / "v1swarm"
+        v1_dir = Path(self._tmp.name) / ".hive" / "v1swarm"
         v1_dir.mkdir(parents=True, exist_ok=True)
         v1_db = v1_dir / "board.db"
         conn = sqlite3.connect(str(v1_db))
@@ -198,7 +198,7 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
             run_watch(self.swarm_dir, worker="../bad", once=True)
 
     def test_repo_wide_swarms_multi_swarm_snapshot_and_safe_delete(self) -> None:
-        swarm_root = Path(self._tmp.name) / ".swarm"
+        swarm_root = Path(self._tmp.name) / ".hive"
         # 1. Archived swarm (all killed, 2 turn logs)
         arch_dir = swarm_root / "archived-run"
         arch_dir.mkdir(parents=True, exist_ok=True)
@@ -235,7 +235,7 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
         lock_f = open(lock_swarm / "supervisor.lock", "wb")
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        # 5. Symlinked swarm entry pointing outside .swarm
+        # 5. Symlinked swarm entry pointing outside .hive
         outside = Path(self._tmp.name) / "outside-target"
         outside.mkdir()
         (swarm_root / "sym-swarm").symlink_to(outside)
@@ -310,26 +310,26 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
 
     def test_cli_ui_auto_discovers_named_swarm_and_reports_git_exclude(self) -> None:
         from unittest.mock import patch
-        from swarmctl import cli
+        from hivectl import cli
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             # Initialize a real git repo and a named swarm (no "default" swarm)
             import subprocess
             subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
             self.assertEqual(cli.main(["--repo", str(repo), "--swarm", "feat-x", "init", "--title", "Feature X"]), 0)
-            # Local git hygiene keeps .swarm/ excluded in .git/info/exclude (not committed .gitignore)
-            sw_info = list_swarms(repo / ".swarm")
+            # Local git hygiene keeps .hive/ excluded in .git/info/exclude (not committed .gitignore)
+            sw_info = list_swarms(repo / ".hive")
             self.assertTrue(sw_info["git_excluded"])
             self.assertFalse((repo / ".gitignore").exists())
             self.assertEqual([s["swarm_id"] for s in sw_info["swarms"]], ["feat-x"])
-            # `swarmctl ui` without --swarm auto-selects feat-x instead of failing on missing default
-            with patch("swarmctl.cli.serve_ui", return_value="http://127.0.0.1:4321/?token=t") as mock_ui:
+            # `hivectl ui` without --swarm auto-selects feat-x instead of failing on missing default
+            with patch("hivectl.cli.serve_ui", return_value="http://127.0.0.1:4321/?token=t") as mock_ui:
                 self.assertEqual(cli.main(["--repo", str(repo), "ui", "--port", "4321"]), 0)
-                mock_ui.assert_called_once_with((repo / ".swarm" / "feat-x").resolve(), host="127.0.0.1", port=4321, open_browser=False)
+                mock_ui.assert_called_once_with((repo / ".hive" / "feat-x").resolve(), host="127.0.0.1", port=4321, open_browser=False)
 
     def test_scroll_preservation_thinking_tokens_and_project_naming(self) -> None:
-        from swarmctl.store import default_swarm_title, slugify_swarm_id
-        from swarmctl.ui import _SPA_HTML, parse_jsonl_activity
+        from hivectl.store import default_swarm_title, slugify_swarm_id
+        from hivectl.ui import _SPA_HTML, parse_jsonl_activity
 
         # 1. thinking_tokens system events render cleanly instead of raw JSON blobs
         ev = parse_jsonl_activity(json.dumps({
@@ -370,7 +370,7 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
         # 3. Project-related swarm naming helpers + repo_name in list_swarms
         self.assertEqual(slugify_swarm_id("epic/Props Loader!"), "props-loader")
         self.assertEqual(default_swarm_title("/tmp/my-app", "props-loader"), "my-app: props-loader")
-        sw_info = list_swarms(Path(self._tmp.name) / ".swarm")
+        sw_info = list_swarms(Path(self._tmp.name) / ".hive")
         self.assertEqual(sw_info["repo_name"], Path(self._tmp.name).name)
         self.assertTrue(bool(sw_info["version"]))
 

@@ -60,13 +60,13 @@ class TestInstallRegistry(Sandbox):
         bindir = self.tmp / "bin"
         r = self.install("--bin-dir", str(bindir))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.names(bindir), ["lean-design", "lean-runbook", "swarmctl"])
+        self.assertEqual(self.names(bindir), ["hivectl", "lean-design", "lean-runbook"])
         for p in bindir.iterdir():
             self.assertTrue(p.is_symlink() and os.access(p, os.X_OK), p)
 
     def test_default_bin_dir_is_filled_for_every_target(self):
         self.assertEqual(self.install("--antigravity").returncode, 0)
-        self.assertEqual(self.names(self.home / ".local/bin"), ["lean-design", "lean-runbook", "swarmctl"])
+        self.assertEqual(self.names(self.home / ".local/bin"), ["hivectl", "lean-design", "lean-runbook"])
 
     def test_shims_resolve_their_script_through_the_symlink(self):
         bindir = self.tmp / "bin"
@@ -170,7 +170,7 @@ class TestInstallFixes(Sandbox):
         self.assertEqual(self.install("--antigravity").returncode, 0)
         for t in ("--antigravity", "--codex"):
             self.assertEqual(self.install("--uninstall", t).returncode, 0)
-            self.assertEqual(self.names(self.home / ".local/bin"), ["lean-design", "lean-runbook", "swarmctl"])
+            self.assertEqual(self.names(self.home / ".local/bin"), ["hivectl", "lean-design", "lean-runbook"])
         self.assertEqual(self.install("--uninstall").returncode, 0)
         self.assertEqual(self.names(self.home / ".local/bin"), [])
 
@@ -267,10 +267,10 @@ class TestRepairAndGuards(Sandbox):
 
     def test_dangling_legacy_bin_link_is_repaired_in_place(self):
         bindir = self.tmp / "bin"
-        self.link(bindir / "swarmctl", ROOT / "claude/swarmctl/scripts/bin/swarmctl")
-        r = self.install("--bin-dir", str(bindir), "--only", "swarmctl")
+        self.link(bindir / "hivectl", ROOT / "claude/hive/scripts/bin/hivectl")
+        r = self.install("--bin-dir", str(bindir), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(os.readlink(bindir / "swarmctl"), str(ROOT / "plugins/swarmctl/scripts/bin/swarmctl"))
+        self.assertEqual(os.readlink(bindir / "hivectl"), str(ROOT / "plugins/hive/scripts/bin/hivectl"))
         self.assertFalse((self.home / ".cache/ai-plugins-backups").exists())
 
     def test_dangling_legacy_skills_link_is_repaired(self):
@@ -474,7 +474,7 @@ class TestInstallConfigure(Sandbox):
         bindir = self.tmp / "bin"
         r_bin = self.install("--bin-dir", str(bindir), "--configure", "--non-interactive")
         self.assertEqual(r_bin.returncode, 0, r_bin.stderr)
-        self.assertEqual(self.names(bindir), ["lean-design", "lean-runbook", "swarmctl"])
+        self.assertEqual(self.names(bindir), ["hivectl", "lean-design", "lean-runbook"])
         self.assertTrue((self.home / ".config/ai-plugins/config.json").is_file())
 
 

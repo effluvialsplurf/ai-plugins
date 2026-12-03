@@ -206,6 +206,8 @@ def check_changed_plugins_bumped(root: Path, base: str = "origin/main") -> list[
     })
     errors: list[str] = []
     for plugin in changed_plugins:
+        if not (root / "plugins" / plugin).is_dir():
+            continue  # plugin removed or renamed on disk
         base_ver = _base_plugin_version(root, base, plugin)
         if base_ver is None:
             continue  # brand-new plugin not present on base

@@ -23,7 +23,7 @@ GUIDANCE_FORBIDDEN = re.compile(r"\bnative\s+swarm\b|workflows/", re.I)
 PROBE_RE = re.compile(r"--version|`\s*(?:which|type)\s+\S|^\s*\$\s*(?:which|type)\s+\S", re.M)
 FENCED_PROBE_RE = re.compile(r"^\s*(?:which|type)\s+[a-z0-9._-]+(?:\s|$)", re.M)
 COMMAND_V_RE = re.compile(r"\bcommand\s+-v\s+([\w-]+)")
-ALLOWED_COMMAND_V = {"lean-runbook": {"swarmctl"}, "build-loop": {"swarmctl", "codex", "kiro-cli"}}
+ALLOWED_COMMAND_V = {"lean-runbook": {"swarmctl", "hivectl"}, "build-loop": {"swarmctl", "hivectl", "codex", "kiro-cli"}}  # swarmctl until SLICE-3/11
 ALLOWED = re.compile(r"^plugins/[^/]+/skills/[^/]+/references/(?:harness|version)-[^/]+\.md$")  # strict adapter paths
 # Antigravity hooks.json is scanned; Claude-only hooks/hooks.json and .claude-plugin manifests are not text-scanned
 # (swarmctl's mcpServers legitimately uses ${CLAUDE_PLUGIN_ROOT}); manifests get the key check below instead.
@@ -77,7 +77,7 @@ def scan(root: Path) -> list:
                     for blk in re.findall(r"```(?:bash|sh|shell|zsh)?\n(.*?)```", text, re.S):
                         for m in FENCED_PROBE_RE.finditer(blk):
                             bad.append(f"{rpath}: forbidden runtime probe {m.group(0).strip()!r} (INV-9)")
-                    ok_bins = ALLOWED_COMMAND_V.get(pname, {"swarmctl"})
+                    ok_bins = ALLOWED_COMMAND_V.get(pname, {"swarmctl", "hivectl"})
                     for m in COMMAND_V_RE.finditer(text):
                         if m.group(1) not in ok_bins:
                             bad.append(f"{rpath}: forbidden runtime probe 'command -v {m.group(1)}' (INV-9)")

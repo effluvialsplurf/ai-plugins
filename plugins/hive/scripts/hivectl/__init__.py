@@ -1,4 +1,4 @@
-"""Portable minimalist swarm orchestration core (`swarmctl`)."""
+"""Portable minimalist swarm orchestration core (`hivectl`)."""
 from __future__ import annotations
 
 import json
