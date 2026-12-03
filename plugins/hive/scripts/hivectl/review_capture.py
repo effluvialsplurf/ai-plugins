@@ -1,0 +1,332 @@
+"""Bounded, zero-token git diff and commit capture for `share` worker worktrees."""
+from __future__ import annotations
+
+import logging
+import os
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from .store import SwarmStore, validate_ident
+
+logger = logging.getLogger(__name__)
+
+MAX_FILE_BYTES = 512 * 1024
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+GIT_TIMEOUT_SEC = 5.0
+_MAX_COMMITS = 100
+
+
+def _run_git(wt: Path, args: list[str], *, text: bool = True, timeout: float = GIT_TIMEOUT_SEC) -> subprocess.CompletedProcess[Any]:
+    return subprocess.run(
+        ["git", "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false", "-c", "diff.relative=false", "-C", str(wt), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _git_stdout(wt: Path, args: list[str]) -> str:
+    res = _run_git(wt, args, text=True)
+    if res.returncode != 0:
+        raise subprocess.CalledProcessError(res.returncode, ["git", *args], res.stdout, res.stderr)
+    return (res.stdout or "").strip()
+
+
+def _resolve_fallback_base(wt: Path, head_sha: str) -> str:
+    for ref in ("origin/HEAD", "main", "master"):
+        res = _run_git(wt, ["merge-base", "HEAD", ref], text=True)
+        if res.returncode == 0 and (res.stdout or "").strip():
+            return res.stdout.strip()
+    return head_sha
+
+
+def _git_blob_size(wt: Path, rev_path: str) -> int:
+    res = _run_git(wt, ["cat-file", "-s", rev_path], text=True)
+    if res.returncode == 0:
+        try:
+            return max(0, int((res.stdout or "").strip()))
+        except ValueError:
+            pass
+    return 0
+
+
+def _regular_file_size(path: Path) -> int | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_size
+
+
+def _is_binary_prefix(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return b"\x00" in fh.read(8192)
+    except OSError:
+        return True
+
+
+def _truncate_utf8(data: bytes, limit: int) -> bytes:
+    if len(data) <= limit:
+        return data
+    if limit <= 0:
+        return b""
+    if limit == 1:
+        return b"\n"
+    valid = data[: limit - 1].decode("utf-8", errors="ignore").encode("utf-8")
+    nl = valid.rfind(b"\n")
+    if nl != -1:
+        return valid[: nl + 1]
+    return valid + b"\n"
+
+
+def _truncation_notice(rel_path: str, reason: str) -> bytes:
+    return (
+        f"diff --git a/{rel_path} b/{rel_path}\n"
+        f"--- a/{rel_path}\n"
+        f"+++ b/{rel_path}\n"
+        f"@@ -0,0 +0,0 @@\n"
+        f"# [truncated: {reason}]\n"
+    ).encode("utf-8")
+
+
+def _format_untracked_diff(rel_path: str, raw: bytes) -> tuple[bytes, int]:
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    count = len(lines)
+    header = (
+        f"diff --git a/{rel_path} b/{rel_path}\n"
+        f"new file mode 100644\n"
+        f"--- /dev/null\n"
+        f"+++ b/{rel_path}\n"
+        f"@@ -0,0 +1,{count} @@\n"
+    )
+    body = "".join(f"+{ln}\n" for ln in lines)
+    return (header + body).encode("utf-8"), count
+
+
+def _collect_commits(wt: Path, base_sha: str, head_sha: str) -> list[dict[str, str]]:
+    if not base_sha or not head_sha or base_sha == head_sha:
+        return []
+    res = _run_git(wt, ["log", f"--format=%H%x1f%aI%x1f%s", f"-n{_MAX_COMMITS}", f"{base_sha}..{head_sha}"], text=True)
+    if res.returncode != 0:
+        return []
+    commits: list[dict[str, str]] = []
+    for line in (res.stdout or "").splitlines():
+        if not line:
+            continue
+        parts = line.split("\x1f", 2)
+        if len(parts) == 3:
+            commits.append({"sha": parts[0], "subject": parts[2], "author_time": parts[1]})
+    return commits
+
+
+def _collect_tracked(
+    wt: Path, base_sha: str, head_sha: str, remaining_budget: int
+) -> tuple[list[dict[str, Any]], list[bytes], int, bool]:
+    res = _run_git(wt, ["diff", "--numstat", "--no-renames", "-z", base_sha], text=False)
+    if res.returncode != 0:
+        raise subprocess.CalledProcessError(res.returncode, ["git", "diff", "--numstat"], res.stdout, res.stderr)
+    files: list[dict[str, Any]] = []
+    chunks: list[bytes] = []
+    budget = remaining_budget
+    snap_truncated = False
+
+    for rec in (res.stdout or b"").split(b"\x00"):
+        if not rec:
+            continue
+        parts = rec.split(b"\t", 2)
+        if len(parts) != 3:
+            continue
+        raw_add, raw_del, raw_path = parts
+        rel_path = raw_path.decode("utf-8", errors="replace")
+        is_bin = raw_add == b"-" or raw_del == b"-"
+        added = 0 if is_bin else int(raw_add or b"0")
+        deleted = 0 if is_bin else int(raw_del or b"0")
+
+        if is_bin:
+            files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": True, "untracked": False, "truncated": False})
+            continue
+
+        if budget <= 0:
+            snap_truncated = True
+            files.append({"path": rel_path, "added": added, "deleted": deleted, "binary": False, "untracked": False, "truncated": True})
+            continue
+
+        wt_size = _regular_file_size(wt / rel_path) or 0
+        head_size = _git_blob_size(wt, f"{head_sha}:{rel_path}")
+        base_size = _git_blob_size(wt, f"{base_sha}:{rel_path}")
+        if max(wt_size, head_size, base_size) > MAX_FILE_BYTES:
+            snap_truncated = True
+            files.append({"path": rel_path, "added": added, "deleted": deleted, "binary": False, "untracked": False, "truncated": True})
+            notice = _truncation_notice(rel_path, "file exceeds 512 KB cap")
+            if budget > 0:
+                piece = _truncate_utf8(notice, budget)
+                chunks.append(piece)
+                budget -= len(piece)
+            continue
+
+        d_res = _run_git(wt, ["diff", "--no-ext-diff", "--no-color", base_sha, "--", rel_path], text=False)
+        if d_res.returncode != 0:
+            raise subprocess.CalledProcessError(d_res.returncode, ["git", "diff", rel_path], d_res.stdout, d_res.stderr)
+        diff_data = d_res.stdout or b""
+        file_trunc = False
+        if len(diff_data) > MAX_FILE_BYTES:
+            diff_data = _truncate_utf8(diff_data, MAX_FILE_BYTES)
+            file_trunc = True
+            snap_truncated = True
+        if len(diff_data) > budget:
+            diff_data = _truncate_utf8(diff_data, budget)
+            file_trunc = True
+            snap_truncated = True
+        if diff_data:
+            chunks.append(diff_data)
+            budget -= len(diff_data)
+        files.append({"path": rel_path, "added": added, "deleted": deleted, "binary": False, "untracked": False, "truncated": file_trunc})
+
+    return files, chunks, budget, snap_truncated
+
+
+def _collect_untracked(
+    wt: Path, remaining_budget: int
+) -> tuple[list[dict[str, Any]], list[bytes], int, bool]:
+    res = _run_git(wt, ["ls-files", "--others", "--exclude-standard", "-z"], text=False)
+    if res.returncode != 0:
+        raise subprocess.CalledProcessError(res.returncode, ["git", "ls-files"], res.stdout, res.stderr)
+    files: list[dict[str, Any]] = []
+    chunks: list[bytes] = []
+    budget = remaining_budget
+    snap_truncated = False
+
+    for raw_path in (res.stdout or b"").split(b"\x00"):
+        if not raw_path:
+            continue
+        rel_path = raw_path.decode("utf-8", errors="replace")
+        full = wt / rel_path
+        fsize = _regular_file_size(full)
+        if fsize is None:
+            continue
+        if _is_binary_prefix(full):
+            files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": True, "untracked": True, "truncated": False})
+            continue
+        if budget <= 0:
+            snap_truncated = True
+            files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": False, "untracked": True, "truncated": True})
+            continue
+        if fsize > MAX_FILE_BYTES:
+            snap_truncated = True
+            files.append({"path": rel_path, "added": 0, "deleted": 0, "binary": False, "untracked": True, "truncated": True})
+            notice = _truncation_notice(rel_path, "untracked file exceeds 512 KB cap")
+            if budget > 0:
+                piece = _truncate_utf8(notice, budget)
+                chunks.append(piece)
+                budget -= len(piece)
+            continue
+
+        raw_bytes = full.read_bytes()
+        diff_data, added = _format_untracked_diff(rel_path, raw_bytes)
+        file_trunc = False
+        if len(diff_data) > MAX_FILE_BYTES:
+            diff_data = _truncate_utf8(diff_data, MAX_FILE_BYTES)
+            file_trunc = True
+            snap_truncated = True
+        if len(diff_data) > budget:
+            diff_data = _truncate_utf8(diff_data, budget)
+            file_trunc = True
+            snap_truncated = True
+        if diff_data:
+            chunks.append(diff_data)
+            budget -= len(diff_data)
+        files.append({"path": rel_path, "added": added, "deleted": 0, "binary": False, "untracked": True, "truncated": file_trunc})
+
+    return files, chunks, budget, snap_truncated
+
+
+def _write_diff_atomic(hive_dir: Path, worker_name: str, turn_no: int, diff_bytes: bytes) -> str:
+    reviews_dir = hive_dir / "reviews"
+    if reviews_dir.is_symlink():
+        raise OSError(f"Refusing symlinked reviews directory: {reviews_dir}")
+    reviews_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(reviews_dir, 0o700)
+    worker_dir = reviews_dir / worker_name
+    if worker_dir.is_symlink():
+        raise OSError(f"Refusing symlinked worker review directory: {worker_dir}")
+    worker_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(worker_dir, 0o700)
+
+    dest = worker_dir / f"turn-{turn_no}.diff"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=worker_dir, prefix=".tmp-", suffix=".diff", delete=False) as tf:
+            tmp_path = Path(tf.name)
+            os.chmod(tmp_path, 0o600)
+            tf.write(diff_bytes)
+            tf.flush()
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    return f"reviews/{worker_name}/turn-{turn_no}.diff"
+
+
+def capture_worker_review(
+    store: SwarmStore,
+    repo_root: Path | str,
+    hive_dir: Path | str,
+    worker_name: str,
+    turn_no: int,
+) -> dict[str, Any] | None:
+    """Capture commits, file stats, and bounded 0600 diff for a `share` worker."""
+    _ = repo_root
+    try:
+        validate_ident(worker_name, "worker")
+        t_no = int(turn_no)
+        if t_no < 0:
+            raise ValueError("turn_no must be >= 0")
+        w = store.get_worker(worker_name)
+        if w is None or w.get("workspace_mode") != "share":
+            return None
+        wt = Path(str(w.get("workspace_path") or ""))
+        if not wt.is_dir():
+            logger.warning("review capture skipped for %s: worktree missing (%s)", worker_name, wt)
+            return None
+
+        head_sha = _git_stdout(wt, ["rev-parse", "HEAD"])
+        branch_res = _run_git(wt, ["rev-parse", "--abbrev-ref", "HEAD"], text=True)
+        branch_name = (branch_res.stdout or "").strip() if branch_res.returncode == 0 else str(w.get("branch_name") or "")
+        base_sha = str(w.get("base_sha") or "").strip() or _resolve_fallback_base(wt, head_sha)
+
+        commits = _collect_commits(wt, base_sha, head_sha)
+        t_files, t_chunks, budget, t_trunc = _collect_tracked(wt, base_sha, head_sha, MAX_SNAPSHOT_BYTES)
+        u_files, u_chunks, _, u_trunc = _collect_untracked(wt, budget)
+
+        diff_bytes = b"".join(t_chunks + u_chunks)
+        diff_relpath = _write_diff_atomic(Path(hive_dir), worker_name, t_no, diff_bytes)
+        return store.record_review_snapshot(
+            worker_name,
+            t_no,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            branch_name=branch_name,
+            commit_count=len(commits),
+            commits=commits,
+            files=t_files + u_files,
+            diff_relpath=diff_relpath,
+            diff_bytes=len(diff_bytes),
+            truncated=int(t_trunc or u_trunc),
+        )
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        logger.warning("review capture failed for %s turn %s: %s", worker_name, turn_no, exc)
+        return None

@@ -311,6 +311,22 @@ warn_stale_claude_config() {
   if grep -qs 'egm-runbook@ai-plugins' "${cfg}/settings.json" "${cfg}/plugins/installed_plugins.json"; then
     echo "warning: egm-runbook@ai-plugins is still installed/enabled; run: claude plugin uninstall egm-runbook@ai-plugins" >&2
   fi
+  local stale_id
+  while IFS= read -r stale_id; do
+    [[ -n "${stale_id}" ]] || continue
+    echo "warning: ${stale_id} is still installed/enabled but not in ${REPO_DIR}/plugins; run: claude plugin uninstall ${stale_id}" >&2
+  done < <(python3 -I -c 'import os,re,sys
+pdir, cfg = sys.argv[1], sys.argv[2]
+known = {d for d in os.listdir(pdir) if os.path.isdir(os.path.join(pdir, d))} if os.path.isdir(pdir) else set()
+seen = set()
+for rel in ("settings.json", os.path.join("plugins", "installed_plugins.json")):
+  p = os.path.join(cfg, rel)
+  if not os.path.isfile(p): continue
+  try: txt = open(p, encoding="utf-8").read()
+  except OSError: continue
+  for m in re.findall(r"([a-z0-9][a-z0-9-]*)@ai-plugins", txt):
+    if m != "egm-runbook" and m not in known and m not in seen:
+      seen.add(m); print(f"{m}@ai-plugins")' "${REPO_DIR}/plugins" "${cfg}" 2>/dev/null || true)
 }
 
 status_antigravity() {
@@ -440,7 +456,7 @@ try:
         mod = importlib.util.module_from_spec(spec)
         sys.modules["_cfg"] = mod
         spec.loader.exec_module(mod)
-        d = mod.validate_config(mod._deep_merge(mod.default_config(), raw))
+        d = mod.validate_config(mod._deep_merge(mod.default_config(), mod._normalize_layer(raw)))
     else:
         if raw.get("version") != 1 or isinstance(raw.get("version"), bool):
             raise ValueError("unsupported or non-v1 config")
@@ -672,9 +688,17 @@ install_skills() {
   for skill in "${installed_names[@]}"; do
     for entry in "${BIN_CATALOG[@]}"; do
       IFS='|' read -r name group rel <<< "${entry}"
-      [[ "${name}" == "${skill}" ]] || continue
-      if grep -q mcpServers "${REPO_DIR}/plugins/${group}/.claude-plugin/plugin.json" 2>/dev/null; then
-        echo "  - ${skill}: register '${skill} mcp' as a stdio MCP server in your harness (shim linked in ${BIN_DEST})."
+      [[ "${group}" == "${skill}" ]] || continue
+      local manifest="${REPO_DIR}/plugins/${group}/.claude-plugin/plugin.json"
+      [[ -f "${manifest}" ]] || continue
+      local mcp_bin
+      mcp_bin="$(python3 -I -c 'import json,os,sys
+d=json.load(open(sys.argv[1]))
+for v in (d.get("mcpServers") or {}).values():
+  cmd=(v.get("command") or "")
+  if cmd: print(os.path.basename(cmd))' "${manifest}" 2>/dev/null || true)"
+      if [[ -n "${mcp_bin}" ]] && printf '%s\n' "${mcp_bin}" | grep -qxF "${name}"; then
+        echo "  - ${skill}: register '${name} mcp' as a stdio MCP server in your harness (shim linked in ${BIN_DEST})."
       fi
     done
   done

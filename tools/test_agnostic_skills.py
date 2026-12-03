@@ -19,7 +19,7 @@ FORBIDDEN = re.compile(
     r"\b(?:gemini|claude|opus|sonnet|haiku|gpt|codex|flash|o3|o4)\b|\.gemini/|\.claude/|"
     r"subagent_type|run_command|write_to_file|mcp__|\b(?:Task|Agent) tool\b", re.I)
 ALLOWED = re.compile(r"harness-[\w-]+\.md|Claude Code")
-PROBE = re.compile(r"--version|command\s+-v\s+(?!swarmctl\b)|`\s*(?:which|type)\s+\S|^\s*\$?\s*(?:which|type)\s+\S", re.M)
+PROBE = re.compile(r"--version|command\s+-v\s+(?!hivectl\b)|`\s*(?:which|type)\s+\S|^\s*\$?\s*(?:which|type)\s+\S", re.M)
 ROLES = ("planner", "builder", "reviewer", "explorer", "orchestrator")
 
 
@@ -67,9 +67,9 @@ class AgnosticSkillTests(unittest.TestCase):
         text = (LR / "skills/lean-runbook/SKILL.md").read_text()
         for role in ROLES:
             self.assertRegex(text, rf"`{role}`")
-        for tier in ("native swarm", "`swarmctl`", "native subagents", "fresh sessions"):
+        for tier in ("native swarm", "`hivectl`", "native subagents", "fresh sessions"):
             self.assertIn(tier, text)
-        tiers = ("native swarm", "`swarmctl`", "native subagents", "fresh sessions")
+        tiers = ("native swarm", "`hivectl`", "native subagents", "fresh sessions")
         ladder = text[text.index("native swarm") - 8:]
         pos = [ladder.index(t) for t in tiers]
         self.assertEqual(pos, sorted(pos))
@@ -107,11 +107,11 @@ class AgnosticSkillTests(unittest.TestCase):
         for name in ("claude", "antigravity", "generic"):
             self.assertIn(f"](./references/harness-{name}.md)", text, name)
 
-    def test_only_runtime_probe_is_command_v_swarmctl(self):
+    def test_only_runtime_probe_is_command_v_hivectl(self):
         for f in LR.glob("skills/*/SKILL.md"):
             probes = re.findall(r"command -v ([\w-]+)", f.read_text())
-            self.assertTrue(set(probes) <= {"swarmctl"}, (f, probes))
-        self.assertIn("command -v swarmctl", (LR / "skills/lean-runbook/SKILL.md").read_text())
+            self.assertTrue(set(probes) <= {"hivectl"}, (f, probes))
+        self.assertIn("command -v hivectl", (LR / "skills/lean-runbook/SKILL.md").read_text())
 
     def test_harness_references_exist_and_skill_links_resolve(self):
         for name in ("antigravity", "claude", "generic"):
@@ -143,9 +143,10 @@ class AgnosticSkillTests(unittest.TestCase):
             self.assertTrue(models and re.sub(r"\s+#.*$", "", models[-1]).strip("\"'") == "inherit", agent_file)
 
     def test_v2_config_routing_and_coordinator_done_documented(self):
-        swarm_skill = (ROOT / "plugins/swarmctl/skills/swarmctl/SKILL.md").read_text()
-        for token in ("swarmctl config", "swarmctl ui", "swarmctl watch", "swarmctl inspect", "swarmctl resume",
-                      "--role", "--review-for", "--branch", "--detach", "--timeout", "--allow-write",
+        swarm_skill = (ROOT / "plugins/hive/skills/hive/SKILL.md").read_text()
+        for subcmd in ("config", "ui", "watch", "inspect", "resume"):
+            self.assertIn(f"hivectl {subcmd}", swarm_skill, subcmd)
+        for token in ("--role", "--review-for", "--branch", "--detach", "--timeout", "--allow-write",
                       "--allow-subagents", "~/.config/ai-plugins/config.json", ".ai-plugins.json"):
             self.assertIn(token, swarm_skill, token)
         claude_ref = (LR / "skills/lean-runbook/references/harness-claude.md").read_text()
@@ -197,28 +198,28 @@ class AgnosticSkillTests(unittest.TestCase):
             res, elapsed = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertLessEqual(elapsed, 2.0)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (b) Explicit runners.codex.enabled = false -> exit 2
             user_cfg.write_text(json.dumps({"version": 1, "runners": {"claude": {"enabled": True}, "codex": {"enabled": False}}}))
             res, elapsed = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertLessEqual(elapsed, 2.0)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (c) Non-bool runners.codex.enabled = "false" -> fails closed with exit 2
             user_cfg.write_text(json.dumps({"version": 1, "runners": {"codex": {"enabled": "false"}}}))
             res, _ = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertIn("runners.codex.enabled must be true or false", res.stderr)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (d) Malformed JSON -> fails closed with exit 2
             user_cfg.write_text("{bad json")
             res, _ = run_script("--dry-run")
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertIn("invalid config JSON", res.stderr)
-            self.assertIn("swarmctl config", res.stderr)
+            self.assertIn("hivectl config", res.stderr)
 
             # (e) Deep-merged layers: user enables codex, repo .ai-plugins.json customizes claude -> passes guard
             user_cfg.write_text(json.dumps({"version": 1, "runners": {"codex": {"enabled": True}}}))

@@ -17,7 +17,7 @@ agent to convert the plugin cleanly, preserve all core safety invariants, and ve
    cd ~/Projects/ai-plugins
    ```
 2. Check [`docs/PORTABILITY.md`](./PORTABILITY.md):
-   - Core skills (`deep-review`, `receiving-deep-review`, `context-costs`, `lean-design`, `lean-runbook`, `swarmctl`) and CLI shims (`lean-runbook`, `lean-design`, `swarmctl`) are already harness-agnostic and install directly via `./install.sh --skills <your-skills-dir>` (and natively in both Claude Code and Antigravity 2.0 via `./install.sh`).
+   - Core skills (`deep-review`, `receiving-deep-review`, `context-costs`, `lean-design`, `lean-runbook`, `hive`) and CLI shims (`lean-runbook`, `lean-design`, `hivectl`) are already harness-agnostic and install directly via `./install.sh --skills <your-skills-dir>` (and natively in both Claude Code and Antigravity 2.0 via `./install.sh`).
    - If you want custom native hooks, IDE rules, or model-seat adapters for another harness/model family, create a branch (e.g., `git checkout -b port/<your-harness>` — note `converted/` is untracked unless you add it to `.gitignore` or commit on your port branch) and run the appropriate prompt below.
 3. Install the converted output into your harness's plugin or skills directory (see [README.md](../README.md#installation)).
 
@@ -46,7 +46,7 @@ Target plugins to convert (edit a new copy under `converted/codex/` so originals
 Follow these conversion rules strictly:
 1. **Inspect first:** Read `docs/PORTABILITY.md`, the "Shared Conversion Invariants" in `docs/CONVERSION-PROMPTS.md`, and the target plugin's `SKILL.md`, `references/`, `scripts/`, `hooks.json`, and `templates/`.
 2. **Replace harness-specific orchestration:**
-   - Replace harness adapter references with Codex CLI native subagents, `swarmctl`, OR headless `codex exec` calls (`codex --search exec -m <model> -c model_reasoning_effort=<effort> ... < /dev/null`).
+   - Replace harness adapter references with Codex CLI native subagents, `hivectl`, OR headless `codex exec` calls (`codex --search exec -m <model> -c model_reasoning_effort=<effort> ... < /dev/null`).
    - Keep `plugins/build-loop/scripts/codex-review.sh` and `codex-usage.sh` working; update default `CODEX_MODEL` / `CODEX_EFFORT` to match my current Codex CLI, and note that `codex-review.sh` requires a file-based auth token at `~/.codex/auth.json` (or `CODEX_AUTH_FILE`, not OS keyring-only auth).
    - Replace `${CLAUDE_PLUGIN_ROOT}` and `~/.gemini/config/plugins/lean-runbook/...` with `~/.codex/skills/<skill-name>/...` (or a configurable `AI_PLUGINS_DIR` env var), rewrite Antigravity-specific `next_guidance()` strings in `runbook.py` / `design_check.py`, and update sample model cells in `templates/epic-ledger.md` and Claude/Kiro wording in `build-loop/templates/{implementer-contract,fixer-brief,dispatch}.md`.
    - Replace references to `CLAUDE.md` with `AGENTS.md`, and remove hard requirements on Claude's `superpowers:*` or `/egm:*` skills (keep `lean-design` as the self-contained design workflow).
@@ -113,15 +113,15 @@ Follow these conversion rules strictly:
 
 ## Prompt 3: Anthropic Claude / Claude Code (Already Native)
 
-`plugins/lean-runbook` (`lean-design` + `lean-runbook`), `plugins/deep-review`, `plugins/build-loop`, and `plugins/swarmctl` already ship natively for Claude Code with `.claude-plugin/plugin.json`, `hooks/hooks.json`, and `model: inherit` agents — no conversion prompt is needed. Install directly via:
+`plugins/lean-runbook` (`lean-design` + `lean-runbook`), `plugins/deep-review`, `plugins/build-loop`, and `plugins/hive` already ship natively for Claude Code with `.claude-plugin/plugin.json`, `hooks/hooks.json`, and `model: inherit` agents — no conversion prompt is needed. Install directly via:
 
 ```text
 /plugin marketplace add effluvialsplurf/ai-plugins
 /plugin install lean-runbook@ai-plugins
-/plugin install swarmctl@ai-plugins
+/plugin install hive@ai-plugins
 ```
 
-Or from a local clone: `./install.sh --claude` (which also installs the `lean-runbook`, `lean-design`, and `swarmctl` CLI shims into `~/.local/bin`).
+Or from a local clone: `./install.sh --claude` (which also installs the `lean-runbook`, `lean-design`, and `hivectl` CLI shims into `~/.local/bin`).
 
 ---
 
@@ -181,7 +181,7 @@ My primary model(s):
 - Strongest Planner/Critic model: <model>
 - Optional Second-Vendor Critic model: <model or "none">
 
-Plugins I want to use: <deep-review | lean-design | lean-runbook | build-loop | swarmctl>
+Plugins I want to use: <deep-review | lean-design | lean-runbook | build-loop | hive>
 
 Follow these conversion rules (preserving all "Shared Conversion Invariants" from the top of `docs/CONVERSION-PROMPTS.md`, including `lean-design`'s 15–20m/60m budgets, `lean-runbook`'s ≤300-line and ≤3-commit/≤600-LOC caps, and fresh-context Goldfish review):
 1. **Inspect `docs/PORTABILITY.md`** and the selected plugin(s) in this repo.
@@ -221,7 +221,7 @@ You are adapting plugins from the `ai-plugins` repository to a custom harness an
   - Planner / Drafter: {{PLANNER_MODEL}}
   - Builder / Fixer: {{BUILDER_MODEL}}
   - Adversarial Critic (different vendor preferred): {{CRITIC_MODEL}}
-- **Plugins to Convert:** {{PLUGINS}} (e.g., deep-review, lean-design, lean-runbook, build-loop, swarmctl)
+- **Plugins to Convert:** {{PLUGINS}} (e.g., deep-review, lean-design, lean-runbook, build-loop, hive)
 - **Target Skills / Rules Directory:** {{SKILLS_DIR}}
 - **Persistent Instructions File:** {{RULES_FILE}} (e.g., AGENTS.md)
 - **Subagent Mechanism:** {{SUBAGENT_MECHANISM}} (e.g., native subagent tool / CLI command `<cmd>` / sequential fresh sessions)

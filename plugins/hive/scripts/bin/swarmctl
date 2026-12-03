@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Deprecated compat shim for `swarmctl` -> `hivectl` (`ADR-5`, `BR-6`)."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    print("warning: 'swarmctl' is deprecated; use 'hivectl' instead.", file=sys.stderr, flush=True)
+    target = Path(__file__).resolve().with_name("hivectl")
+    os.execv(sys.executable, [sys.executable, str(target), *sys.argv[1:]])

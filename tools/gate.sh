@@ -59,7 +59,7 @@ if [[ -f tools/bump_version.py ]]; then
 fi
 
 total=0
-for suite in plugins/swarmctl/scripts/tests plugins/lean-runbook/skills/lean-runbook/scripts \
+for suite in plugins/hive/scripts/tests plugins/lean-runbook/skills/lean-runbook/scripts \
              plugins/lean-runbook/skills/lean-design/scripts tools; do
   [[ -d "$suite" ]] || fail "missing suite $suite"
   out="$(python3 -m unittest discover -s "$suite" 2>&1)" || fail "suite $suite" "$out"
