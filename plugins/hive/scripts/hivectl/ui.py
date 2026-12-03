@@ -14,6 +14,8 @@ from .ui_spa import SPA_HTML
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 _TURN_LOG_RE = re.compile(r"\Aturn-([1-9][0-9]*)\.jsonl\Z")
+_DIFF_GIT_RE = re.compile(r"\Adiff --git a/(.*) b/(.*)\Z")
+_HUNK_RE = re.compile(r"\A@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _MAX_INT, _INITIAL_MSG_LIMIT, _MAX_EVENT_TEXT = (1 << 63) - 1, 200, 32768
 _SPA_HTML = SPA_HTML
 
@@ -28,6 +30,10 @@ class SwarmBusyError(RuntimeError):
     def __init__(self, code: str, detail: str) -> None:
         self.code = code
         super().__init__(detail)
+
+
+class ReviewNotFoundError(LookupError):
+    """Raised when a requested worker, review snapshot, or diff file does not exist."""
 
 
 def _nonneg_int(val: Any, name: str) -> int:
@@ -555,6 +561,267 @@ def build_snapshot(swarm_dir: Path | str, *, since: int = 0, log_offset: int = 0
         conn.close()
 
 
+def _parse_json_list(raw: Any) -> list[Any]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        val = json.loads(raw)
+        return val if isinstance(val, list) else []
+    except ValueError:
+        return []
+
+
+def _parse_bool_flag(raw: str | None, name: str) -> bool:
+    if raw is None or raw == "0":
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(f"{name} must be 0 or 1")
+
+
+def _snapshot_summary(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
+    r = dict(row)
+    return {
+        "turn_no": int(r.get("turn_no") or 0),
+        "base_sha": str(r.get("base_sha") or ""),
+        "head_sha": str(r.get("head_sha") or ""),
+        "branch_name": str(r.get("branch_name") or ""),
+        "commit_count": int(r.get("commit_count") or 0),
+        "commits": _parse_json_list(r.get("commits_json")),
+        "files": _parse_json_list(r.get("files_json")),
+        "diff_relpath": str(r.get("diff_relpath") or ""),
+        "diff_bytes": int(r.get("diff_bytes") or 0),
+        "truncated": bool(r.get("truncated")),
+        "captured_at": str(r.get("captured_at") or ""),
+    }
+
+
+def _resolve_confined_review_diff(swarm_dir: Path | str, worker_name: str, diff_relpath: str, turn_no: int) -> Path:
+    """Resolve `<swarm_dir>/reviews/<worker>/<diff>` while rejecting traversal or symlinks (`EDGE-5`)."""
+    try:
+        validate_ident(worker_name, "worker")
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
+    sdir = Path(swarm_dir).resolve()
+    raw_reviews = sdir / "reviews"
+    if raw_reviews.is_symlink():
+        raise PermissionError("Refusing to follow symlinked reviews directory")
+    reviews_root = raw_reviews.resolve()
+    try:
+        reviews_root.relative_to(sdir)
+    except ValueError as exc:
+        raise PermissionError("Reviews directory escapes swarm directory") from exc
+    raw_wdir = reviews_root / worker_name
+    if raw_wdir.is_symlink():
+        raise PermissionError("Refusing to follow symlinked worker review directory")
+    wdir = raw_wdir.resolve()
+    try:
+        wdir.relative_to(reviews_root)
+    except ValueError as exc:
+        raise PermissionError("Worker review directory escapes reviews root") from exc
+    rel = diff_relpath.strip() or f"reviews/{worker_name}/turn-{turn_no}.diff"
+    rel_p = Path(rel)
+    if rel_p.is_absolute() or ".." in rel_p.parts:
+        raise PermissionError(f"Invalid review diff path: {rel!r}")
+    cur = sdir
+    for part in rel_p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise PermissionError(f"Refusing to follow symlinked review path: {part}")
+    diff_file = cur.resolve()
+    try:
+        diff_file.relative_to(wdir)
+    except ValueError as exc:
+        raise PermissionError("Review diff escapes worker review directory") from exc
+    if not diff_file.is_file():
+        raise ReviewNotFoundError(f"Review diff not found for {worker_name!r} turn {turn_no}")
+    return diff_file
+
+
+def _split_diff_sections(diff_text: str) -> list[tuple[str, list[str]]]:
+    """Split unified diff into `(file_path, lines)` sections."""
+    sections: list[list[str]] = []
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git ") or not sections:
+            sections.append([line])
+        else:
+            sections[-1].append(line)
+    out: list[tuple[str, list[str]]] = []
+    for sec in sections:
+        fpath = ""
+        m = _DIFF_GIT_RE.match(sec[0].rstrip("\r\n"))
+        if m:
+            a_p, b_p = m.group(1), m.group(2)
+            fpath = a_p if b_p == "/dev/null" else b_p
+        if not fpath or fpath == "dev/null":
+            for ln in sec:
+                if ln.startswith("+++ b/"):
+                    fpath = ln[6:].rstrip("\r\n")
+                    break
+        out.append((fpath, sec))
+    return out
+
+
+def _filter_section_hunks(lines: list[str], file_flags: list[Mapping[str, Any]]) -> str:
+    """Keep file header and hunks overlapping any line-range flag."""
+    if any(int(f.get("line_start") or 0) == 0 for f in file_flags):
+        return "".join(lines)
+    header: list[str] = []
+    hunks: list[tuple[int, int, list[str]]] = []
+    cur_hunk: list[str] | None = None
+    cur_start, cur_end = 0, 0
+    for ln in lines:
+        m = _HUNK_RE.match(ln)
+        if m:
+            if cur_hunk is not None:
+                hunks.append((cur_start, cur_end, cur_hunk))
+            ns = int(m.group(1))
+            nc = int(m.group(2)) if m.group(2) is not None else 1
+            cur_start = ns
+            cur_end = ns if nc == 0 else ns + nc - 1
+            cur_hunk = [ln]
+        elif cur_hunk is not None:
+            cur_hunk.append(ln)
+        else:
+            header.append(ln)
+    if cur_hunk is not None:
+        hunks.append((cur_start, cur_end, cur_hunk))
+    ranges = []
+    for f in file_flags:
+        ls = int(f.get("line_start") or 0)
+        le = int(f.get("line_end") or 0) or ls
+        ranges.append((ls, le))
+    kept: list[str] = []
+    for hs, he, h_lines in hunks:
+        if any(hs <= le and he >= ls for ls, le in ranges):
+            kept.extend(h_lines)
+    return ("".join(header) + "".join(kept)) if kept else ""
+
+
+def filter_diff_by_flags(diff_text: str, flags: list[Mapping[str, Any]]) -> str:
+    """Filter a unified diff according to worker, file, or line-range review flags."""
+    if not diff_text or not flags:
+        return ""
+    if any(not str(f.get("file_path") or "").strip() for f in flags):
+        return diff_text
+    by_file: dict[str, list[Mapping[str, Any]]] = {}
+    for f in flags:
+        fp = str(f.get("file_path") or "").strip()
+        by_file.setdefault(fp, []).append(f)
+    kept_sections: list[str] = []
+    for fpath, sec_lines in _split_diff_sections(diff_text):
+        matched = by_file.get(fpath)
+        if not matched:
+            continue
+        filtered = _filter_section_hunks(sec_lines, matched)
+        if filtered:
+            kept_sections.append(filtered)
+    return "".join(kept_sections)
+
+
+def build_reviews(swarm_dir: Path | str, *, flagged_only: bool = False) -> dict[str, Any]:
+    """Return read-only review summaries and flags per worker (`user_version < 3` returns empty)."""
+    conn = open_readonly_db(swarm_dir)
+    try:
+        ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if ver < 3:
+            return {"user_version": ver, "flagged_only": bool(flagged_only), "workers": []}
+        w_rows = conn.execute("SELECT * FROM workers ORDER BY name ASC").fetchall()
+        snap_rows = conn.execute("SELECT * FROM review_snapshots ORDER BY worker_name ASC, turn_no ASC, id ASC").fetchall()
+        flag_rows = conn.execute("SELECT * FROM review_flags ORDER BY id ASC").fetchall()
+        snaps_by_w: dict[str, list[dict[str, Any]]] = {}
+        for r in snap_rows:
+            snaps_by_w.setdefault(str(r["worker_name"]), []).append(_snapshot_summary(r))
+        flags_by_w: dict[str, list[dict[str, Any]]] = {}
+        for r in flag_rows:
+            flags_by_w.setdefault(str(r["worker_name"]), []).append(dict(r))
+        workers_out: list[dict[str, Any]] = []
+        for wr in w_rows:
+            w = _public_worker(wr)
+            wn = str(w["name"])
+            w_snaps = snaps_by_w.get(wn, [])
+            w_flags = flags_by_w.get(wn, [])
+            counts = {"blocker": 0, "warn": 0, "note": 0, "total": len(w_flags)}
+            for fl in w_flags:
+                sev = str(fl.get("severity") or "")
+                if sev in counts:
+                    counts[sev] += 1
+            if flagged_only and counts["total"] == 0:
+                continue
+            workers_out.append({
+                "name": wn,
+                "role": str(w.get("role") or "builder"),
+                "parent_worker": str(w.get("parent_worker") or ""),
+                "task_summary": str(w.get("task_summary") or ""),
+                "branch_name": str(w.get("branch_name") or ""),
+                "state": str(w.get("state") or ""),
+                "base_sha": str(w.get("base_sha") or ""),
+                "workspace_mode": str(w.get("workspace_mode") or ""),
+                "turn_count": int(w.get("turn_count") or 0),
+                "available_turns": [int(s["turn_no"]) for s in w_snaps],
+                "snapshot": w_snaps[-1] if w_snaps else None,
+                "flags": w_flags,
+                "flag_counts": counts,
+            })
+        return {"user_version": ver, "flagged_only": bool(flagged_only), "workers": workers_out}
+    finally:
+        conn.close()
+
+
+def read_worker_review_diff(
+    swarm_dir: Path | str, worker_name: str, *, turn: int | None = None, flagged_only: bool = False,
+) -> dict[str, Any]:
+    """Read symlink-confined `.diff` for `<worker>` (latest turn by default) with optional flag filtering."""
+    try:
+        validate_ident(worker_name, "worker")
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
+    if turn is not None:
+        _nonneg_int(turn, "turn")
+    conn = open_readonly_db(swarm_dir)
+    try:
+        ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if ver < 3:
+            raise ReviewNotFoundError(f"v{ver} database has no review snapshots")
+        if conn.execute("SELECT 1 FROM workers WHERE name = ?", (worker_name,)).fetchone() is None:
+            raise ReviewNotFoundError(f"Worker {worker_name!r} not found")
+        if turn is None:
+            snap_row = conn.execute(
+                "SELECT * FROM review_snapshots WHERE worker_name = ? ORDER BY turn_no DESC, id DESC LIMIT 1",
+                (worker_name,),
+            ).fetchone()
+        else:
+            snap_row = conn.execute(
+                "SELECT * FROM review_snapshots WHERE worker_name = ? AND turn_no = ?",
+                (worker_name, int(turn)),
+            ).fetchone()
+        if snap_row is None:
+            raise ReviewNotFoundError(f"No review snapshot for {worker_name!r}")
+        snap = _snapshot_summary(snap_row)
+        target_turn = snap["turn_no"]
+        flag_rows = conn.execute(
+            "SELECT * FROM review_flags WHERE worker_name = ? AND (turn_no = 0 OR turn_no = ?) ORDER BY id ASC",
+            (worker_name, target_turn),
+        ).fetchall()
+        flags = [dict(r) for r in flag_rows]
+    finally:
+        conn.close()
+    diff_file = _resolve_confined_review_diff(swarm_dir, worker_name, snap["diff_relpath"], target_turn)
+    diff_text = diff_file.read_text(encoding="utf-8", errors="replace")
+    if flagged_only:
+        diff_text = filter_diff_by_flags(diff_text, flags)
+    return {
+        "worker": worker_name,
+        "turn_no": target_turn,
+        "flagged_only": bool(flagged_only),
+        "diff": diff_text,
+        "diff_bytes": len(diff_text.encode("utf-8")),
+        "truncated": snap["truncated"],
+        "files": snap["files"],
+        "flags": flags,
+    }
+
+
 class _LoopbackHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -608,7 +875,7 @@ class SwarmUIRequestHandler(BaseHTTPRequestHandler):
             return
         parsed = urlsplit(self.path)
         q = parse_qs(parsed.query, keep_blank_values=True)
-        cand = q.get("token", [""])[0] or self.headers.get("X-Swarm-Token") or ""
+        cand = q.get("token", [""])[0] or self.headers.get("X-Swarm-Token") or self.headers.get("X-Hive-Token") or ""
         if not cand or not hmac.compare_digest(cand.encode("utf-8"), srv.ui_token.encode("utf-8")):
             return self._send_json(403, {"error": "invalid_token"}, head_only=head_only)
         try:
@@ -648,6 +915,32 @@ class SwarmUIRequestHandler(BaseHTTPRequestHandler):
                 if not w_exists and not res["exists"]:
                     return self._send_json(404, {"error": "worker_not_found"}, head_only=head_only)
                 return self._send_json(200, res, head_only=head_only)
+            if parsed.path == "/api/reviews":
+                flagged = _parse_bool_flag(q.get("flagged_only", [None])[0], "flagged_only")
+                target_dir = self._resolve_target_swarm(q.get("swarm", [None])[0])
+                return self._send_json(200, build_reviews(target_dir, flagged_only=flagged), head_only=head_only)
+            if parsed.path.startswith("/api/reviews/") and parsed.path.endswith("/diff"):
+                raw_mid = parsed.path[len("/api/reviews/") : -len("/diff")]
+                w_name = unquote(raw_mid)
+                if any(ch in raw_mid or ch in w_name for ch in ("/", "\\", "..")):
+                    return self._send_json(403, {"error": "invalid_worker_name"}, head_only=head_only)
+                try:
+                    validate_ident(w_name, "worker")
+                except ValueError:
+                    return self._send_json(403, {"error": "invalid_worker_name"}, head_only=head_only)
+                turn_s = q.get("turn", [None])[0]
+                if turn_s is not None and not turn_s.isdigit():
+                    return self._send_json(400, {"error": "invalid_query_param"}, head_only=head_only)
+                flagged = _parse_bool_flag(q.get("flagged_only", [None])[0], "flagged_only")
+                target_dir = self._resolve_target_swarm(q.get("swarm", [None])[0])
+                res = read_worker_review_diff(
+                    target_dir, w_name, turn=int(turn_s) if turn_s is not None else None, flagged_only=flagged,
+                )
+                return self._send_json(200, res, head_only=head_only)
+        except PermissionError as exc:
+            return self._send_json(403, {"error": "forbidden", "detail": str(exc)}, head_only=head_only)
+        except ReviewNotFoundError as exc:
+            return self._send_json(404, {"error": "review_not_found", "detail": str(exc)}, head_only=head_only)
         except ValueError as exc:
             return self._send_json(400, {"error": "bad_request", "detail": str(exc)}, head_only=head_only)
         except SchemaVersionError as exc:
