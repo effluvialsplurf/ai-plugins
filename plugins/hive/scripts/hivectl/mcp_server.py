@@ -355,6 +355,8 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
                           branch_owned=bool(wc.get("branch_owned", 1)), worktree_root=wt_root)
                 should_wake = True
                 return _public_worker(wc)
+            if cascade:
+                return _public_worker(wc)
             raise ValueError(f"Worker {name!r} is already killed")
         if wc["workspace_mode"] == "share" and not force and (cwt.exists() or cwt.is_symlink()):
             clean, out = wm.verify_clean(cwt)
@@ -536,6 +538,8 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
             raise PermissionError(f"Manager {ctx.agent!r} cannot add unsafe workers")
         if allow_sub:
             raise PermissionError(f"Manager {ctx.agent!r} cannot enable allow_subagents")
+        if a.get("title") is not None:
+            raise PermissionError(f"Manager {ctx.agent!r} cannot set swarm title")
         parent_worker = ctx.agent
     else:
         parent_worker = ""

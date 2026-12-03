@@ -688,6 +688,7 @@ class TestMcpManagerAuthz(_Base):
             call(12, "swarm", {"action": "inspect", "name": "bld-2"}),
             call(13, "swarm", {"action": "kill", "name": "bld-2"}),
             call(14, "swarm", {"action": "inspect", "name": "mgr-a"}),
+            call(15, "swarm", {"action": "add", "name": "bld-t", "brief": "b", "title": "hijack"}),
         ]
         out = run_direct(self.sdir, denied, role="worker", agent="mgr-a", env=mgr_env)
         for resp in out:
