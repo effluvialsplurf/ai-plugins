@@ -391,7 +391,7 @@ class TestSwarmStore(unittest.TestCase):
 
         with SwarmStore(v1_db) as st:
             ver = st._conn().execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(ver, 2)
+            self.assertEqual(ver, 3)
             self.assertEqual(st.get_meta()["supervisor_version"], 1)
             self.assertEqual(st.inspect_worker("old-w")["usage_totals"]["input_tokens"], 160)
             # Verify v1 CHECK constraints still enforced after additive migration
@@ -495,22 +495,24 @@ class TestSwarmStore(unittest.TestCase):
         self.assertEqual(self.store.get_worker_internal("w2")["state"], "killing")
         self.store.mark_killed("w2")
         self.assertEqual(self.store.get_worker_internal("w2")["turn_started_at"], "")
-        self.store.add_worker("w2", "re-added w2")
+        with self.assertRaises(ValueError):
+            self.store.add_worker("w2", "re-added w2")
+        self.store.add_worker("w2-b", "fresh w2-b")
 
-        # Clear rate limit -> w1 and w2 claimable again, log_offset reset to 0 on re-claim
+        # Clear rate limit -> w1 and w2-b claimable again, log_offset reset to 0 on re-claim
         cleared = self.store.clear_rate_limit()
         self.assertEqual(cleared["rate_limited_at"], "")
         self.assertEqual(cleared["rate_limited_until"], "")
         self.assertEqual(cleared["rate_limit_reason"], "")
         reclaimed = self.store.claim_runnable_workers()
-        self.assertEqual([w["name"] for w in reclaimed], ["w1", "w2"])
+        self.assertEqual([w["name"] for w in reclaimed], ["w1", "w2-b"])
         self.assertEqual(reclaimed[0]["log_offset"], 0)
         self.assertTrue(reclaimed[0]["turn_started_at"])
 
         # complete_turn and mark_stopped clear turn_started_at
         done_w1 = self.store.complete_turn("w1", delivered_max_seq=reclaimed[0]["delivered_max_seq"])
         self.assertEqual(done_w1["turn_started_at"], "")
-        stop_w2 = self.store.mark_stopped("w2", delivered_max_seq=reclaimed[1]["delivered_max_seq"], error="err")
+        stop_w2 = self.store.mark_stopped("w2-b", delivered_max_seq=reclaimed[1]["delivered_max_seq"], error="err")
         self.assertEqual(stop_w2["turn_started_at"], "")
 
         # Record turn usage (with upsert on duplicate (worker_name, turn_no) and model=None safe default)
@@ -536,12 +538,11 @@ class TestSwarmStore(unittest.TestCase):
         self.assertAlmostEqual(tot["cost_usd"], 0.050, places=6)
         self.assertEqual(tot["duration_ms"], 4000)
 
-        # Re-adding a killed worker purges old turn_usage rows so totals start fresh at 0
+        # Killed worker name cannot be reused (T4)
         self.store.mark_killing("w1")
         self.store.mark_killed("w1")
-        self.store.add_worker("w1", "fresh w1 after kill")
-        self.assertEqual(self.store.inspect_worker("w1")["usage_totals"]["turns"], 0)
-        self.assertEqual(self.store.inspect_worker("w1")["turn_usage"], [])
+        with self.assertRaises(ValueError):
+            self.store.add_worker("w1", "fresh w1 after kill")
 
         with self.assertRaises(ValueError):
             self.store.set_rate_limit("   ")
@@ -557,6 +558,179 @@ class TestSwarmStore(unittest.TestCase):
             self.store.record_turn_usage("w1", 1, exit_code=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             self.store.record_turn_usage("unknown", 1)
+
+    def test_v2_to_v3_idempotent_migration_and_schema_shape(self) -> None:
+        v2_db = self.root / ".hive" / "v2-legacy" / "board.db"
+        v2_db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(v2_db))
+        conn.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK(id = 1), swarm_id TEXT NOT NULL,
+              title TEXT DEFAULT '', repo_root TEXT NOT NULL, default_runner TEXT DEFAULT 'claude',
+              default_model TEXT DEFAULT '', max_concurrent INTEGER DEFAULT 4, max_turns INTEGER DEFAULT 25,
+              worktree_root TEXT DEFAULT '', supervisor_version INTEGER DEFAULT 2,
+              rate_limited_at TEXT DEFAULT '', rate_limited_until TEXT DEFAULT '', rate_limit_reason TEXT DEFAULT '');
+            CREATE TABLE workers (name TEXT PRIMARY KEY, runner TEXT NOT NULL, model TEXT DEFAULT '',
+              state TEXT NOT NULL CHECK(state IN ('waiting','working','killing','stopped','killed')),
+              workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('inherit','share')),
+              workspace_path TEXT NOT NULL, branch_name TEXT DEFAULT '',
+              permission_mode TEXT NOT NULL CHECK(permission_mode IN ('readonly','edit','unsafe')),
+              session_id TEXT DEFAULT '', fork_session_id TEXT DEFAULT '', transcript_seed TEXT DEFAULT '',
+              worker_token TEXT NOT NULL, last_seen_seq INTEGER DEFAULT 0, turn_count INTEGER DEFAULT 0,
+              pid INTEGER, last_error TEXT DEFAULT '', updated_at TEXT NOT NULL,
+              timeout_sec REAL DEFAULT 1800.0, stall_timeout_sec REAL DEFAULT 180.0, branch_owned INTEGER DEFAULT 1,
+              allow_write_json TEXT DEFAULT '[]', allow_subagents INTEGER DEFAULT 0, turn_started_at TEXT DEFAULT '',
+              turn_start_seq INTEGER DEFAULT 0, log_offset INTEGER DEFAULT 0, last_activity_at TEXT DEFAULT '');
+            CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
+              body TEXT NOT NULL, mentions_json TEXT NOT NULL, created_at TEXT NOT NULL);
+            INSERT INTO meta (id, swarm_id, title, repo_root) VALUES (1, 'v2-legacy', 'V2', '/tmp/repo');
+            INSERT INTO workers (name, runner, state, workspace_mode, workspace_path, permission_mode, worker_token, updated_at)
+              VALUES ('w-v2', 'claude', 'waiting', 'inherit', '/tmp/repo', 'readonly', 'tok-v2', '2026-12-01T00:00:00Z');
+            PRAGMA user_version = 2;
+            """
+        )
+        conn.close()
+
+        barrier = threading.Barrier(8)
+        errors: list[Exception] = []
+
+        def open_v3() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                with SwarmStore(v2_db) as st:
+                    m = st.get_meta()
+                    w = st.get_worker_internal("w-v2")
+                    if m["rr_cursor"] != "" or w is None or w["role"] != "builder" or w["parent_worker"] != "":
+                        raise AssertionError(f"Unexpected v3 migration state: {m}, {w}")
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_v3) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+        self.assertEqual(errors, [])
+
+        with SwarmStore(v2_db) as st:
+            c = st._conn()
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 3)
+            w_cols = {r["name"] for r in c.execute("PRAGMA table_info(workers)").fetchall()}
+            self.assertTrue({"parent_worker", "role", "task_summary", "base_sha"}.issubset(w_cols))
+            self.assertNotIn("team_id", w_cols)
+            f_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_flags)").fetchall()}
+            self.assertNotIn("status", f_cols)
+
+    def test_hierarchy_guards_task_summary_and_team_helpers(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        long_first_line = "  " + ("x" * 160) + "\nsecond line ignored"
+        mgr = self.store.add_worker("mgr-a", long_first_line, role="manager")
+        self.assertEqual(mgr["role"], "manager")
+        self.assertEqual(mgr["parent_worker"], "")
+        self.assertEqual(mgr["task_summary"], "x" * 140)
+
+        bld = self.store.add_worker("bld-1", "implement feature", parent_worker="mgr-a", role="builder", base_sha="deadbeef")
+        self.assertEqual(bld["parent_worker"], "mgr-a")
+        self.assertEqual(bld["role"], "builder")
+        self.assertEqual(bld["base_sha"], "deadbeef")
+
+        updated = self.store.set_worker_base_sha("bld-1", "cafebabe")
+        self.assertEqual(updated["base_sha"], "cafebabe")
+        self.assertEqual(updated["parent_worker"], "mgr-a")
+
+        # Invalid role, depth>1 (manager under manager, or child under builder), unknown/killing/killed parent
+        with self.assertRaises(ValueError):
+            self.store.add_worker("bad-role", "task", role="invalid")
+        with self.assertRaises(ValueError):
+            self.store.add_worker("sub-mgr", "task", parent_worker="mgr-a", role="manager")
+        with self.assertRaises(ValueError):
+            self.store.add_worker("sub-leaf", "task", parent_worker="bld-1", role="builder")
+        with self.assertRaises(ValueError):
+            self.store.add_worker("no-parent", "task", parent_worker="missing-mgr", role="builder")
+
+        rev = self.store.add_worker("rev-1", "review bld-1", parent_worker="mgr-a", role="reviewer")
+        self.assertEqual([w["name"] for w in self.store.list_live_children("mgr-a")], ["bld-1", "rev-1"])
+        self.store.mark_killing("bld-1")
+        self.store.mark_killed("bld-1")
+        self.assertEqual([w["name"] for w in self.store.list_live_children("mgr-a")], ["rev-1"])
+        self.assertEqual([w["name"] for w in self.store.list_team_workers("mgr-a", include_killed=True)], ["bld-1", "rev-1"])
+        self.assertEqual([w["name"] for w in self.store.list_team_workers("mgr-a", include_killed=False)], ["rev-1"])
+
+        # Killing/killed parent rejects new children (INV-3)
+        self.store.mark_killing("mgr-a")
+        with self.assertRaises(ValueError):
+            self.store.add_worker("bld-2", "late child", parent_worker="mgr-a", role="builder")
+        self.store.mark_killed("mgr-a")
+        with self.assertRaises(ValueError):
+            self.store.add_worker("bld-3", "dead parent", parent_worker="mgr-a", role="builder")
+        self.assertEqual(rev["role"], "reviewer")
+
+    def test_rr_fairness_claim_across_coordinator_and_managers(self) -> None:
+        self.store.init_swarm("default", str(self.root), max_concurrent=2)
+        self.store.add_worker("mgr-a", "manage a", role="manager")
+        self.store.add_worker("mgr-b", "manage b", role="manager")
+        # Mark managers at max_turns or complete their brief turn so only leaves are runnable
+        for m in self.store.claim_runnable_workers():
+            self.store.complete_turn(m["name"], delivered_max_seq=m["delivered_max_seq"])
+
+        # 2 coordinator leaves (''), 2 mgr-a leaves, 2 mgr-b leaves
+        self.store.add_worker("c-1", "coord leaf 1")
+        self.store.add_worker("c-2", "coord leaf 2")
+        self.store.add_worker("a-1", "mgr-a leaf 1", parent_worker="mgr-a")
+        self.store.add_worker("a-2", "mgr-a leaf 2", parent_worker="mgr-a")
+        self.store.add_worker("b-1", "mgr-b leaf 1", parent_worker="mgr-b")
+        self.store.add_worker("b-2", "mgr-b leaf 2", parent_worker="mgr-b")
+
+        # Tick 1 (rr_cursor='' -> starts after '' -> mgr-a, mgr-b)
+        t1 = self.store.claim_runnable_workers()
+        self.assertEqual([w["name"] for w in t1], ["a-1", "b-1"])
+        self.assertEqual(self.store.get_meta()["rr_cursor"], "mgr-b")
+
+        # Complete t1 -> Tick 2 (rr_cursor='mgr-b' -> wraps to '', then mgr-a)
+        for w in t1:
+            self.store.complete_turn(w["name"], delivered_max_seq=w["delivered_max_seq"])
+        t2 = self.store.claim_runnable_workers()
+        self.assertEqual([w["name"] for w in t2], ["c-1", "a-2"])
+        self.assertEqual(self.store.get_meta()["rr_cursor"], "mgr-a")
+
+        # Rate limit halts all teams (INV-4)
+        self.store.set_rate_limit("429 limit")
+        self.assertEqual(self.store.claim_runnable_workers(), [])
+        self.store.clear_rate_limit()
+        for w in t2:
+            self.store.complete_turn(w["name"], delivered_max_seq=w["delivered_max_seq"])
+        t3 = self.store.claim_runnable_workers()
+        self.assertEqual([w["name"] for w in t3], ["b-2", "c-2"])
+
+    def test_review_snapshots_and_flags_crud(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("bld-1", "build")
+        s1 = self.store.record_review_snapshot(
+            "bld-1", 1, base_sha="aaa", head_sha="bbb", branch_name="hive/default/bld-1",
+            commit_count=1, commits=[{"sha": "bbb", "subject": "init", "author_time": "2026-12-03T00:00:00Z"}],
+            files=[{"path": "a.py", "added": 5, "deleted": 1, "binary": False, "untracked": False, "truncated": False}],
+            diff_relpath="reviews/bld-1/turn-1.diff", diff_bytes=120, truncated=False,
+        )
+        self.assertEqual((s1["worker_name"], s1["turn_no"], s1["diff_bytes"]), ("bld-1", 1, 120))
+        # Upsert same (worker_name, turn_no)
+        s1_up = self.store.record_review_snapshot("bld-1", 1, base_sha="aaa", head_sha="ccc", diff_bytes=200, truncated=True)
+        self.assertEqual((s1_up["head_sha"], s1_up["truncated"]), ("ccc", 1))
+        self.assertEqual(len(self.store.list_review_snapshots("bld-1")), 1)
+        self.assertEqual(len(self.store.list_review_snapshots()), 1)
+
+        f1 = self.store.add_review_flag("bld-1", "rev-1", "blocker", "Missing null check", turn_no=1, file_path="a.py", line_start=5, line_end=9)
+        f2 = self.store.add_review_flag("bld-1", "rev-1", "note", "Looks clean overall")
+        self.assertEqual((f1["severity"], f2["severity"]), ("blocker", "note"))
+        self.assertEqual(len(self.store.list_review_flags("bld-1")), 2)
+        self.assertEqual([f["id"] for f in self.store.list_review_flags("bld-1", severity="blocker")], [f1["id"]])
+
+        with self.assertRaises(ValueError):
+            self.store.add_review_flag("bld-1", "rev-1", "critical", "bad sev")
+        with self.assertRaises(ValueError):
+            self.store.add_review_flag("bld-1", "rev-1", "warn", "bad range", line_start=10, line_end=5)
+        with self.assertRaises(ValueError):
+            self.store.add_review_flag("unknown-w", "rev-1", "warn", "missing worker")
 
 
 if __name__ == "__main__":
