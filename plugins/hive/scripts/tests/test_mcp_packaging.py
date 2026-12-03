@@ -43,7 +43,7 @@ def make_env(tmp: Path, **extra: str) -> dict[str, str]:
     if not stub.exists():
         stub.write_text('#!/bin/sh\necho \'{"session_id":"sid-stub","result":"ok"}\'\nexit 0\n')
         stub.chmod(0o755)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SWARMCTL_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SWARMCTL_", "HIVE_"))}
     env.update(HOME=str(tmp), PATH=f"{fakebin}{os.pathsep}{env.get('PATH', '')}")
     env.update(extra)
     return env
@@ -84,7 +84,7 @@ def run_direct(swarm_dir: Path, lines, role: str = "coordinator", agent: str | N
     out = io.StringIO()
     with mock.patch.dict(os.environ, env or {}, clear=False):
         for k in list(os.environ):
-            if k.startswith("SWARMCTL_") and k not in (env or {}):
+            if k.startswith(("SWARMCTL_", "HIVE_")) and k not in (env or {}):
                 del os.environ[k]
         rc = serve_stdio(swarm_dir, agent, role, stdin=gen(), stdout=out)
     assert rc == 0
@@ -698,6 +698,32 @@ class TestPackagingCUJ6(unittest.TestCase):
                            capture_output=True, text=True, timeout=30, env={**os.environ, "HOME": str(self.home)})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("mv .swarm .hive", r.stderr)
+
+    def test_dual_hive_and_swarm_dirs_never_suggests_nesting_and_allows_hive(self):
+        repo = git_repo(self.tmp)
+        (repo / ".swarm" / "legacy").mkdir(parents=True)
+        (repo / ".hive").mkdir(parents=True)
+        r_legacy = subprocess.run([sys.executable, str(self.launcher), "--repo", str(repo), "--swarm", "legacy", "status"],
+                                  capture_output=True, text=True, timeout=30, env={**os.environ, "HOME": str(self.home)})
+        self.assertNotEqual(r_legacy.returncode, 0)
+        self.assertNotIn("mv .swarm .hive", r_legacy.stderr)
+        self.assertIn("remove .swarm/", r_legacy.stderr)
+        r_init = subprocess.run([sys.executable, str(self.launcher), "--repo", str(repo), "--swarm", "fresh", "init"],
+                                capture_output=True, text=True, timeout=30, env={**os.environ, "HOME": str(self.home)})
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+        self.assertIn("legacy .swarm/", r_init.stderr)
+
+    def test_config_set_swarmctl_persists_under_hive_and_hive_env_precedence(self):
+        env = {**os.environ, "HOME": str(self.home)}
+        r = subprocess.run([sys.executable, str(self.launcher), "config", "--set", "swarmctl.worktree_root=/tmp/wt", "--json"],
+                           capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["hive"]["worktree_root"], "/tmp/wt")
+        repo = git_repo(self.tmp)
+        sdir = repo / ".hive" / "default"
+        ctx = mcp_server._Ctx(sdir, "default", repo, "coordinator", "coordinator", None)
+        with mock.patch.dict(os.environ, {"SWARMCTL_HOST": "claude", "HIVE_HOST": "codex"}):
+            self.assertEqual(mcp_server._resolve_wait_timeout(ctx, sdir / "board.db"), 45.0)
 
     def test_bin_dir_only(self):
         r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")

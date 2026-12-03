@@ -8,7 +8,7 @@ from typing import Any, Mapping, Sequence
 from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
 from .config import (
-    ROLES, _deep_merge, _env_first, _normalize_layer, _read_layer, default_config, load_config, preflight_runner,
+    ROLES, _deep_merge, _normalize_layer, _read_layer, default_config, load_config, preflight_runner,
     resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
 from .store import SwarmStore, _public_worker, default_swarm_title, validate_ident
@@ -77,10 +77,21 @@ def _env(suffix: str, default: str = "", env: Mapping[str, str] | None = None) -
 def resolve_hive_dir(repo_root: Path, swarm_id: str) -> Path:
     validate_ident(swarm_id, "swarm")
     root = repo_root.resolve()
-    hive_dir = root / ".hive" / swarm_id
-    if not hive_dir.exists() and (root / ".swarm").exists():
-        raise FileNotFoundError(
-            f"Unmigrated .swarm/ directory found at {root / '.swarm'}; run `mv .swarm .hive` to migrate"
+    hive_root = root / ".hive"
+    hive_dir = hive_root / swarm_id
+    legacy_root = root / ".swarm"
+    if legacy_root.exists():
+        if not hive_root.exists():
+            raise FileNotFoundError(
+                f"Unmigrated .swarm/ directory found at {legacy_root}; run `mv .swarm .hive` to migrate"
+            )
+        if not hive_dir.exists() and (legacy_root / swarm_id).exists():
+            raise FileNotFoundError(
+                f"Legacy .swarm/{swarm_id} found alongside .hive/; migrate boards into .hive/ and remove .swarm/"
+            )
+        print(
+            f"warning: legacy .swarm/ directory found alongside .hive/ at {legacy_root}; remove .swarm/ after migrating.",
+            file=sys.stderr,
         )
     return hive_dir
 
@@ -331,6 +342,8 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
             keys = [p.strip() for p in k_raw.split(".")]
             if not keys or any(not p for p in keys):
                 raise ValueError(f"Invalid --set key: {k_raw!r}")
+            if keys[0] == "swarmctl":
+                keys[0] = "hive"
             if v_raw.strip().lower() in ("nan", "inf", "-inf", "+inf", "infinity", "-infinity", "+infinity"):
                 raise ValueError(f"Non-finite --set value: {v_raw!r}")
             try:
@@ -345,7 +358,6 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
                     cur[k] = {}
                 cur = cur[k]
             cur[keys[-1]] = val
-        cfg = _normalize_layer(cfg)
         saved = save_user_config(cfg)
         if not args.show and not args.resolve_seat:
             _emit(load_config(repo_root), as_json, lambda _: print(f"saved {saved}", flush=True))

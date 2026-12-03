@@ -478,6 +478,20 @@ class TestInstallConfigure(Sandbox):
         self.assertEqual(self.names(bindir), ["hivectl", "lean-design", "lean-runbook", "swarmctl"])
         self.assertTrue((self.home / ".config/ai-plugins/config.json").is_file())
 
+    def test_status_normalizes_legacy_swarmctl_config_and_warns_stale_plugin(self):
+        cfg_file = self.home / ".config/ai-plugins/config.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text('{"version": 1, "swarmctl": {"worktree_root": "/tmp/wt"}}\n', encoding="utf-8")
+        st = self.install("--status")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("[configured]", st.stdout)
+        claude_cfg = self.home / ".claude/settings.json"
+        claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+        claude_cfg.write_text('{"enabledPlugins": {"swarmctl@ai-plugins": true}}\n', encoding="utf-8")
+        r = self.install("--claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("swarmctl@ai-plugins is still installed/enabled", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
