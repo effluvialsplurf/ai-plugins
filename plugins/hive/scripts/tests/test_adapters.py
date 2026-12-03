@@ -88,7 +88,7 @@ class TestAdapters(unittest.TestCase):
                 "--permission-mode",
                 "dontAsk",
                 "--allowedTools",
-                "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl --* post *),Bash(hivectl read *),Bash(hivectl --* read *)",
+                "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl --* post *),Bash(hivectl read),Bash(hivectl --* read),Bash(hivectl read *),Bash(hivectl --* read *)",
             ],
         )
         self.assertNotIn("--dangerously-skip-permissions", cmd_ro)
@@ -192,10 +192,10 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Grep,Glob,Bash,Write")
         self.assertEqual(
             cmd[cmd.index("--allowedTools") + 1],
-            "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl --* post *),Bash(hivectl read *),Bash(hivectl --* read *),Write(docs/specs/a.md),Write(x/b.md)",
+            "Read,Grep,Glob,Bash(hivectl post *),Bash(hivectl --* post *),Bash(hivectl read),Bash(hivectl --* read),Bash(hivectl read *),Bash(hivectl --* read *),Write(docs/specs/a.md),Write(x/b.md)",
         )
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
-        for bad in ("../escape.md", "a/../../b", "/etc/hosts", "", ".", "a/*.md", "a\x00b", "a,b", "a)b", "~/x", "a\\b", "{a,b}", ".hive", ".hive/x", "./.hive/x", ".git", ".git/config"):
+        for bad in ("../escape.md", "a/../../b", "/etc/hosts", "", ".", "a/*.md", "a\x00b", "a,b", "a)b", "~/x", "a\\b", "{a,b}", ".hive", ".hive/x", "./.hive/x", "a/.hive/b", ".git", ".git/config", "a/.git/config"):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 a.build_command(_make_req(allow_write=(bad,), swarm_dir=self.swarm_dir))
 
@@ -677,6 +677,9 @@ class TestRoleAdapterAuthZ(unittest.TestCase):
         for sub in ("add", "kill", "status", "inspect", "post", "read", "flag"):
             self.assertIn(f"Bash(hivectl {sub} *)", mgr_tools)
             self.assertIn(f"Bash(hivectl --* {sub} *)", mgr_tools)
+        for zsub in ("status", "read"):
+            self.assertIn(f"Bash(hivectl {zsub})", mgr_tools)
+            self.assertIn(f"Bash(hivectl --* {zsub})", mgr_tools)
         for denied in ("wait", "resume", "model", "title", "init", "config"):
             self.assertNotIn(f"hivectl {denied}", mgr_tools)
             self.assertNotIn(f"hivectl --* {denied}", mgr_tools)
@@ -689,9 +692,26 @@ class TestRoleAdapterAuthZ(unittest.TestCase):
         for sub in ("post", "read", "flag"):
             self.assertIn(f"Bash(hivectl {sub} *)", rev_tools)
             self.assertIn(f"Bash(hivectl --* {sub} *)", rev_tools)
+        self.assertIn("Bash(hivectl read)", rev_tools)
+        self.assertIn("Bash(hivectl --* read)", rev_tools)
         for denied in ("add", "kill", "status", "inspect", "wait"):
             self.assertNotIn(f"hivectl {denied}", rev_tools)
         self.assertEqual(a.build_env(rev_req)["HIVE_ROLE"], "reviewer")
+
+    def test_validate_write_path_blocks_symlinks_to_outside_and_protected_dirs(self) -> None:
+        a = _adapter()
+        ws = Path(self._tmp.name) / "ws"
+        outside = Path(self._tmp.name) / "outside"
+        ws.mkdir()
+        outside.mkdir()
+        (ws / ".hive").mkdir()
+        (ws / ".git").mkdir()
+        (ws / "link_out").symlink_to(outside)
+        (ws / "link_hive").symlink_to(ws / ".hive")
+        (ws / "link_git").symlink_to(ws / ".git")
+        for bad in ("link_out/secret.txt", "link_hive/board.db", "link_git/config"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                a.build_command(_make_req(allow_write=(bad,), workspace_path=str(ws), swarm_dir=self.swarm_dir))
 
 
 if __name__ == "__main__":

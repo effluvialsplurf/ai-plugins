@@ -11,7 +11,7 @@ from .config import (
     ROLES, _deep_merge, _normalize_layer, _read_layer, default_config, load_config, preflight_runner,
     resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
-from .store import VALID_FLAG_SEVERITIES, SwarmStore, _public_worker, default_swarm_title, validate_ident
+from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, validate_ident
 from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, run_supervisor_loop
 from .ui import list_swarms, open_readonly_db, serve_ui
 from .watch import run_watch
@@ -255,15 +255,26 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
     w = store.get_worker(name)
     if w is None:
         raise ValueError(f"Unknown worker: {name!r}")
-    live_children = store.list_live_children(name)
-    if live_children:
-        if not cascade:
+    if cascade:
+        if w["state"] != "killed":
+            store.mark_killing(name)
+        while True:
+            live_children = store.list_live_children(name)
+            if not live_children:
+                break
+            for child in live_children:
+                _handle_kill(store, swarm_dir, str(child["name"]), force, timeout, cascade=False)
+        w = store.get_worker(name) or w
+        if w["state"] == "killed":
+            if force and w["workspace_mode"] == "share":
+                wm.remove(repo_root, Path(w["workspace_path"]), w["branch_name"], "share", force=True,
+                          branch_owned=bool(w.get("branch_owned", 1)), worktree_root=wt_root)
+            return _public_worker(w)
+    else:
+        live_children = store.list_live_children(name)
+        if live_children:
             names = ", ".join(c["name"] for c in live_children)
             raise RuntimeError(f"Refusing to kill {name!r} with live children ({names}); pass --cascade")
-        store.mark_killing(name)
-        for child in live_children:
-            _handle_kill(store, swarm_dir, str(child["name"]), force, timeout, cascade=False)
-        w = store.get_worker(name) or w
     wt_path = Path(w["workspace_path"])
     if w["state"] == "killed" and not (force and w["workspace_mode"] == "share"):
         raise ValueError(f"Worker {name!r} is already killed")
@@ -311,6 +322,8 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
                 wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=True,
                           branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
                 should_wake = True
+                return _public_worker(w_curr)
+            if cascade:
                 return _public_worker(w_curr)
             raise ValueError(f"Worker {name!r} is already killed")
         if w_curr["workspace_mode"] == "share" and not force and (curr_wt.exists() or curr_wt.is_symlink()):
@@ -562,11 +575,13 @@ def _dispatch(args: argparse.Namespace) -> int:
             if args.review_for is not None and args.runner is not None:
                 raise ValueError("--review-for and --runner are mutually exclusive")
             eff_role = args.role or ("reviewer" if args.review_for is not None else "builder")
+            if eff_role not in VALID_ROLES:
+                raise ValueError(f"Invalid worker role: {eff_role!r}")
             parent_worker = ""
             if caller_row is not None:
                 assert caller is not None
-                if eff_role == "manager":
-                    raise PermissionError("Manager workers cannot add role 'manager' (depth=1 only)")
+                if eff_role not in (VALID_ROLES - {"manager"}):
+                    raise PermissionError(f"Manager workers cannot add role {eff_role!r} (leaf roles only)")
                 if args.fork is not None:
                     raise PermissionError("Manager workers cannot use --fork")
                 if args.unsafe:
@@ -575,7 +590,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                     raise PermissionError("Manager workers cannot use --allow-subagents")
                 parent_worker = caller
             existing = store.get_worker(args.name)
-            if existing is not None and existing["state"] != "killed":
+            if existing is not None:
                 raise ValueError(f"Worker {args.name!r} already exists in state {existing['state']!r}")
             meta, cfg = store.get_meta(), load_config(repo_root)
             role_spec = (cfg.get("roles") or {}).get(eff_role) or {} if eff_role else {}
@@ -594,7 +609,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                      else float(role_spec.get("timeout_sec") or sw_cfg.get("default_timeout_sec") or 1800.0))
             s_sec = (_finite_float(args.stall_timeout, "--stall-timeout", min_val=0.0, strict_gt=True) if args.stall_timeout is not None
                      else float(sw_cfg.get("stall_timeout_sec") or 180.0))
-            allow_w = tuple(_validate_write_path(p) for p in (args.allow_write or ()))
+            allow_w = tuple(_validate_write_path(p, repo_root) for p in (args.allow_write or ()))
             preflight_runner(resolved_runner, cfg)
             perm_mode = "unsafe" if args.unsafe else ("readonly" if args.workspace == "inherit" else "edit")
             get_adapter(resolved_runner).build_command(TurnRequest(
@@ -608,15 +623,15 @@ def _dispatch(args: argparse.Namespace) -> int:
                 repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id,
                 branch=args.branch, detach=bool(args.detach), worktree_root=wt_root)
             created_wt = args.workspace == "share"
-            base_sha = ""
-            if created_wt:
-                res_sha = subprocess.run(
-                    ["git", "-C", str(wt_path), "rev-parse", "HEAD"],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
-                )
-                if res_sha.returncode == 0:
-                    base_sha = res_sha.stdout.strip()
             try:
+                base_sha = ""
+                if created_wt:
+                    res_sha = subprocess.run(
+                        ["git", "-C", str(wt_path), "rev-parse", "HEAD"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+                    )
+                    if res_sha.returncode == 0:
+                        base_sha = res_sha.stdout.strip()
                 raw_w = store.add_worker(
                     args.name, args.brief, runner=resolved_runner, model=resolved_model,
                     workspace_mode=args.workspace, workspace_path=str(wt_path), branch_name=branch,
@@ -682,6 +697,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 _wake_supervisor_best_effort(swarm_dir)
             return 0
         if cmd == "read":
+            if args.status and caller_row is not None and caller_role != "manager":
+                raise PermissionError(f"Worker role cannot execute `hivectl read --status` (role={caller_role!r})")
             if args.limit < 0:
                 raise ValueError("--limit must be >= 0")
             seq_list: list[int] | None = None
@@ -692,6 +709,14 @@ def _dispatch(args: argparse.Namespace) -> int:
                 seq_list = [int(p) for p in parts]
             res = store.read_board(since=args.since, limit=args.limit, seqs=seq_list, status=bool(args.status))
             if args.status:
+                if caller_row is not None:
+                    assert caller is not None
+                    res = {
+                        "swarm_id": res["swarm_id"],
+                        "title": res["title"],
+                        "head_seq": res["head_seq"],
+                        "workers": [_public_worker(caller_row), *store.list_team_workers(caller)],
+                    }
                 _emit(res, as_json, lambda d: print(f"Swarm: {d['swarm_id']} (head_seq={d['head_seq']}) {_sanitize_human(d['title'])}\n" + "\n".join(f"  {w['name']}: {w['state']}" for w in d["workers"]), flush=True))
             else:
                 _emit(res, as_json, lambda d: print("\n".join(f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}" for m in d["messages"]), flush=True) if d["messages"] else None)
