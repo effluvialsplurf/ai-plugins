@@ -38,9 +38,9 @@ Canonical files, types, schemas, and entrypoints (`(planned)` until merged into 
 | 6 | `manager-authz-mcp` | 3 | `slice-mgr-mcp` | Building | 2c / ~340L | #2, #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/manager-authz-mcp` |
 | 7 | `auto-review-capture` | 3 | `slice-review-capture` | Merged | 3c / ~520L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/auto-review-capture` |
 | 8 | `review-ui-api` | 3 | `slice-review-api` | Merged | 3c / ~490L | #4 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/review-ui-api` |
-| 9 | `review-ui-spa` | 4 | `slice-review-spa` | Building | 2c / ~360L | #8 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/review-ui-spa` |
-| 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Queued | 2c / ~280L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/prekill-capture-e2e` |
-| 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Queued | 2c / ~260L | #3, #5 | `gemini-4-hydrogen-medium` / `gemini-4-neon-high` | `slice/lean-runbook-manager-epic` |
+| 9 | `review-ui-spa` | 4 | `slice-review-spa` | Merged | 3c / ~527L | #8 | `gemini-4-hydrogen-medium` / `gemini-4-neon-medium` | `slice/review-ui-spa` |
+| 10 | `prekill-capture-e2e` | 4 | `slice-prekill-e2e` | Queued | 2c / ~280L | #5, #6, #7 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/prekill-capture-e2e` |
+| 11 | `lean-runbook-manager-epic` | 4 | `slice-runbook-docs` | Spec | 2c / ~260L | #3, #5 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/lean-runbook-manager-epic` |
 
 ## 4. Unforeseen Work / Discovery Inbox
 Logged by Slice Workers instead of scope-creeping their active slice. Triage with the user.
@@ -61,3 +61,4 @@ Logged by Slice Workers instead of scope-creeping their active slice. Triage wit
 - `2026-12-03` #8 `review-ui-api` (`0400090`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (286 tests)
 - `2026-12-03` #7 `auto-review-capture` (`03b0f8e`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (292 tests)
 - `2026-12-03` #5 `manager-authz-cli` (`dc1598d`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-high` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (298 tests)
+- `2026-12-03` #9 `review-ui-spa` (`5b243fd`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `gemini-4-neon-medium` (same-family fallback, APPROVE after 1 fix pass) | Gate: `tools/gate.sh` PASS (309 tests)
