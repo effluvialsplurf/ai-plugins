@@ -672,9 +672,17 @@ install_skills() {
   for skill in "${installed_names[@]}"; do
     for entry in "${BIN_CATALOG[@]}"; do
       IFS='|' read -r name group rel <<< "${entry}"
-      [[ "${name}" == "${skill}" ]] || continue
-      if grep -q mcpServers "${REPO_DIR}/plugins/${group}/.claude-plugin/plugin.json" 2>/dev/null; then
-        echo "  - ${skill}: register '${skill} mcp' as a stdio MCP server in your harness (shim linked in ${BIN_DEST})."
+      [[ "${group}" == "${skill}" ]] || continue
+      local manifest="${REPO_DIR}/plugins/${group}/.claude-plugin/plugin.json"
+      [[ -f "${manifest}" ]] || continue
+      local mcp_bin
+      mcp_bin="$(python3 -I -c 'import json,os,sys
+d=json.load(open(sys.argv[1]))
+for v in (d.get("mcpServers") or {}).values():
+  cmd=(v.get("command") or "")
+  if cmd: print(os.path.basename(cmd))' "${manifest}" 2>/dev/null)"
+      if [[ -n "${mcp_bin}" ]] && printf '%s\n' "${mcp_bin}" | grep -qxF "${name}"; then
+        echo "  - ${skill}: register '${name} mcp' as a stdio MCP server in your harness (shim linked in ${BIN_DEST})."
       fi
     done
   done

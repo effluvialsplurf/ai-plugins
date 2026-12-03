@@ -34,7 +34,7 @@ class Sandbox(unittest.TestCase):
         stub.mkdir()
         (stub / "claude").write_text('#!/bin/sh\necho "$@" >> "$HOME/claude.log"\n')
         (stub / "claude").chmod(0o755)
-        base_env = {k: v for k, v in os.environ.items() if not k.startswith("SWARMCTL_")}
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith(("SWARMCTL_", "HIVE_"))}
         self.env = {**base_env, "HOME": str(self.home), "PATH": f"{stub}:{os.environ['PATH']}",
                     "XDG_CONFIG_HOME": str(self.home / ".config"), "XDG_DATA_HOME": str(self.home / ".local/share"),
                     "XDG_CACHE_HOME": str(self.home / ".cache"), "CLAUDE_CONFIG_DIR": str(self.home / ".claude")}
@@ -60,13 +60,13 @@ class TestInstallRegistry(Sandbox):
         bindir = self.tmp / "bin"
         r = self.install("--bin-dir", str(bindir))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.names(bindir), ["hivectl", "lean-design", "lean-runbook"])
+        self.assertEqual(self.names(bindir), ["hivectl", "lean-design", "lean-runbook", "swarmctl"])
         for p in bindir.iterdir():
             self.assertTrue(p.is_symlink() and os.access(p, os.X_OK), p)
 
     def test_default_bin_dir_is_filled_for_every_target(self):
         self.assertEqual(self.install("--antigravity").returncode, 0)
-        self.assertEqual(self.names(self.home / ".local/bin"), ["hivectl", "lean-design", "lean-runbook"])
+        self.assertEqual(self.names(self.home / ".local/bin"), ["hivectl", "lean-design", "lean-runbook", "swarmctl"])
 
     def test_shims_resolve_their_script_through_the_symlink(self):
         bindir = self.tmp / "bin"
@@ -170,12 +170,12 @@ class TestInstallFixes(Sandbox):
         self.assertEqual(self.install("--antigravity").returncode, 0)
         for t in ("--antigravity", "--codex"):
             self.assertEqual(self.install("--uninstall", t).returncode, 0)
-            self.assertEqual(self.names(self.home / ".local/bin"), ["hivectl", "lean-design", "lean-runbook"])
+            self.assertEqual(self.names(self.home / ".local/bin"), ["hivectl", "lean-design", "lean-runbook", "swarmctl"])
         self.assertEqual(self.install("--uninstall").returncode, 0)
         self.assertEqual(self.names(self.home / ".local/bin"), [])
 
     def test_target_that_matches_nothing_writes_no_shims(self):
-        r = self.install("--antigravity", "--only", "swarmctl")
+        r = self.install("--antigravity", "--only", "nonexistent")
         self.assertEqual(r.returncode, 1)
         self.assertIn("no plugins matched", r.stderr)
         self.assertEqual(self.names(self.home / ".local/bin"), [])
@@ -229,7 +229,7 @@ class TestRepairAndGuards(Sandbox):
     def test_legacy_link_is_repaired_even_when_only_filter_excludes_it(self):
         dest = self.home / ".gemini/config/plugins"
         self.link(dest / "lean-runbook", ROOT / "claude/lean-runbook")
-        self.assertEqual(self.install("--antigravity", "--only", "swarmctl").returncode, 1)  # nothing matched, repair still ran
+        self.assertEqual(self.install("--antigravity", "--only", "nonexistent").returncode, 1)  # nothing matched, repair still ran
         self.assertEqual(os.readlink(dest / "lean-runbook"), str(ROOT / "plugins/lean-runbook"))
 
     def test_legacy_antigravity_link_to_plugin_without_root_manifest_is_warned_and_left(self):
@@ -405,7 +405,8 @@ class TestInstallConfigure(Sandbox):
     """SLICE-10: --configure, --non-interactive, and shared config status (BR-1, BR-7, CUJ-7, EDGE-8, D5)."""
 
     def test_configure_non_interactive_standalone_writes_v1_schema_without_installing_targets(self):
-        with unittest.mock.patch.dict(os.environ, {"SWARMCTL_ROLE": "worker", "SWARMCTL_WORKER_TOKEN": "tok"}):
+        with unittest.mock.patch.dict(os.environ, {"HIVE_ROLE": "worker", "HIVE_WORKER_TOKEN": "tok",
+                                                   "SWARMCTL_ROLE": "worker", "SWARMCTL_WORKER_TOKEN": "tok"}):
             self.setUp()
         r = self.install("--configure", "--non-interactive")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -413,7 +414,7 @@ class TestInstallConfigure(Sandbox):
         self.assertTrue(cfg_file.is_file())
         self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
         data = json.loads(cfg_file.read_text(encoding="utf-8"))
-        self.assertEqual(set(data.keys()), {"version", "default_runner", "review_policy", "runners", "roles", "swarmctl"})
+        self.assertEqual(set(data.keys()), {"version", "default_runner", "review_policy", "runners", "roles", "hive"})
         self.assertEqual(data["version"], 1)
         self.assertEqual(data["default_runner"], "claude")
         self.assertEqual(data["review_policy"], "cross-vendor-if-available")
@@ -474,7 +475,7 @@ class TestInstallConfigure(Sandbox):
         bindir = self.tmp / "bin"
         r_bin = self.install("--bin-dir", str(bindir), "--configure", "--non-interactive")
         self.assertEqual(r_bin.returncode, 0, r_bin.stderr)
-        self.assertEqual(self.names(bindir), ["hivectl", "lean-design", "lean-runbook"])
+        self.assertEqual(self.names(bindir), ["hivectl", "lean-design", "lean-runbook", "swarmctl"])
         self.assertTrue((self.home / ".config/ai-plugins/config.json").is_file())
 
 

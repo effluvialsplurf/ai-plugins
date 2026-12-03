@@ -457,7 +457,7 @@ class TestMcpParity(_Base):
         })])[0]
         self.assertIs(r_codex["result"]["isError"], True)
         self.assertLess(time.monotonic() - t0, 2.0)
-        self.assertIn("swarmctl config", payload(r_codex)["error"])
+        self.assertIn("hivectl config", payload(r_codex)["error"])
         self.assertFalse((self.sdir / "worktrees" / "wcodex").exists())
 
         bad_calls = [
@@ -679,7 +679,25 @@ class TestPackagingCUJ6(unittest.TestCase):
         link = self.skills / "hive"
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.resolve(), self.skill_src.resolve())
-        # DISCOVERY: install.sh MCP hint needs skill name == bin name (hive != hivectl); SLICE-2 restores it.
+        self.assertIn("hivectl mcp", r.stdout)
+        self.assertNotIn("swarmctl mcp", r.stdout)
+
+    def test_deprecated_swarmctl_shim_warns_and_delegates(self):
+        shim = SCRIPTS / "bin" / "swarmctl"
+        r = subprocess.run([str(shim), "models", "--json"], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "HOME": str(self.home)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("deprecated", r.stderr)
+        self.assertEqual(json.loads(r.stdout)["default_runner"], "claude")
+
+    def test_unmigrated_swarm_dir_fails_closed_with_hint(self):  # EDGE-6
+        repo = git_repo(self.tmp)
+        (repo / ".swarm" / "default").mkdir(parents=True)
+        (repo / ".swarm" / "default" / "board.db").write_text("")
+        r = subprocess.run([sys.executable, str(self.launcher), "--repo", str(repo), "status"],
+                           capture_output=True, text=True, timeout=30, env={**os.environ, "HOME": str(self.home)})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mv .swarm .hive", r.stderr)
 
     def test_bin_dir_only(self):
         r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
@@ -725,7 +743,7 @@ class TestPackagingCUJ6(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.skills / "hive").is_symlink())
         self.assertTrue((self.bin / "hivectl").is_symlink())
-        self.assertEqual(r.stdout.count("Bin: linked"), 1)
+        self.assertEqual(r.stdout.count("Bin: linked"), 2)
 
     def test_bin_dir_no_match_exit_1(self):
         r = self.run_install("--bin-dir", str(self.bin), "--only", "nonexistent")

@@ -628,7 +628,7 @@ class TestCli(unittest.TestCase):
             cwd=sub_dir,
         )
         self.assertEqual(code, 1)
-        self.assertIn("requires SWARMCTL_WORKER_TOKEN", err)
+        self.assertIn("requires HIVE_WORKER_TOKEN", err)
 
         # _safe_ensure_supervisor strips worker env vars before calling ensure_supervisor
         observed_env: dict[str, str | None] = {}
@@ -998,7 +998,7 @@ class TestCli(unittest.TestCase):
             ["--repo", str(self.repo), "config", "--resolve-seat", "reviewer", "--review-for", "claude"]
         )
         self.assertEqual(code, 1)
-        self.assertIn("swarmctl config", err)
+        self.assertIn("hivectl config", err)
 
         # 5. M2: --non-interactive fails closed on malformed existing user config instead of wiping it
         cfg_file.write_text("{corrupt json", encoding="utf-8")
@@ -1079,7 +1079,7 @@ class TestCli(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertLess(time.monotonic() - t0, 2.0)
-        self.assertIn("swarmctl config", err)
+        self.assertIn("hivectl config", err)
         self.assertFalse((self.swarm_dir / "worktrees" / "wcodex").exists())
         with SwarmStore(self.db_path) as st:
             self.assertIsNone(st.get_worker("wcodex"))
@@ -1138,7 +1138,7 @@ class TestCli(unittest.TestCase):
             ["--repo", str(self.repo), "add", "wrev2", "--brief", "review", "--review-for", "claude", "--no-wake"]
         )
         self.assertEqual(code, 1)
-        self.assertIn("swarmctl config", err)
+        self.assertIn("hivectl config", err)
 
     def test_add_and_kill_branch_owned_detach_rescue_and_external_worktree_root(self) -> None:
         ext_root = (Path(self.tmp.name) / "wt_ext").resolve()
