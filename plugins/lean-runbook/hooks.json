@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./skills/lean-runbook/scripts/runbook.py hook pre-tool-use --harness antigravity",
+            "command": "./skills/lean-runbook/scripts/pre-tool-use.sh --harness antigravity",
             "timeout": 5
           }
         ]
@@ -23,7 +23,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./skills/lean-runbook/scripts/runbook.py hook pre-tool-use --harness antigravity",
+            "command": "./skills/lean-runbook/scripts/pre-tool-use.sh --harness antigravity",
             "timeout": 5
           }
         ]

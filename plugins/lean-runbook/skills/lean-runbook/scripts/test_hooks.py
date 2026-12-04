@@ -290,6 +290,55 @@ class TestHooks(Base):
         active_out = self.hook("session-start", {"cwd": str(self.repo)}, "--harness", "antigravity")["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("Prefs: orchestration_tool=hivectl review_policy=same-family-ok", active_out)
 
+    def test_pre_tool_use_sh_fastpath_zero_python_zero_git(self):
+        sh_hook = HERE / "pre-tool-use.sh"
+        self.rb("--cwd", str(self.repo), "finish")
+        self.assertTrue((self.data / ".active-index-v1").is_file())
+        self.assertEqual(list((self.data / "active-gates").iterdir()), [])
+
+        # Strip PATH to a directory with failing python3/git stubs to prove 0 invocations
+        fake_bin = self.tmp / "fake_bin"
+        fake_bin.mkdir()
+        for tool in ("python3", "git"):
+            stub = fake_bin / tool
+            stub.write_text("#!/bin/sh\nexit 99\n")
+            stub.chmod(0o755)
+        stripped_env = {**self.env, "PATH": str(fake_bin)}
+
+        for harness, expected_stdout in (("antigravity", "{}\n"), ("claude", "")):
+            for flag in (["--harness", harness], [f"--harness={harness}"]):
+                r = subprocess.run(
+                    [str(sh_hook), *flag],
+                    input=json.dumps(self.payloads("cmd", "ls", "")[harness]),
+                    env=stripped_env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(r.returncode, 0, (harness, flag, r.stderr))
+                self.assertEqual(r.stdout, expected_stdout, (harness, flag, r.stdout))
+
+    def test_pre_backfill_closed_gate_in_other_repo_enforces_deny(self):
+        sh_hook = HERE / "pre-tool-use.sh"
+        self.rb("--cwd", str(self.repo), "finish")
+        other = self.tmp / "repo_b"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], env=self.env, check=True)
+        self.rb("--cwd", str(other), "start", "feat-b")
+
+        # Simulate pre-backfill state (no .active-index-v1, no active-gates/)
+        (self.data / ".active-index-v1").unlink()
+        for p in (self.data / "active-gates").iterdir():
+            p.unlink()
+        (self.data / "active-gates").rmdir()
+
+        # Tamper Bash from inactive Repo A must still fall through to runbook.py -> deny & backfill
+        payload = {"tool_name": "Bash", "tool_input": {"command": f"rm -rf {self.data}"}, "cwd": str(self.repo)}
+        r = subprocess.run([str(sh_hook), "--harness", "claude"], input=json.dumps(payload), env=self.env, text=True, capture_output=True, check=True)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertTrue((self.data / ".active-index-v1").is_file())
+        self.assertEqual(len(list((self.data / "active-gates").iterdir())), 1)
+
 
 class TestPreCommit(Base):
     def stage(self, name):
