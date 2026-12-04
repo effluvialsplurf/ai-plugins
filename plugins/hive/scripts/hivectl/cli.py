@@ -195,7 +195,7 @@ def _resolve_since(since: int | None, after_seq: int | None, *, required: bool =
 
 def _compute_next_since(messages: Sequence[Mapping[str, Any]], since: int | None, head_seq: int) -> int:
     if messages:
-        return int(messages[-1]["seq"])
+        return max(int(m["seq"]) for m in messages)
     if since is not None:
         return int(since)
     return int(head_seq)
@@ -396,8 +396,16 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
 
     lock_free = _supervisor_lock_free(swarm_dir)
     if lock_free:
-        pid = int(w["pid"] or 0)
-        tok = str(w["worker_token"])
+        w_curr = store.get_worker_internal(name)
+        if w_curr is None:
+            raise ValueError(f"Unknown worker: {name!r}")
+        if w_curr["state"] == "killed":
+            if force and w_curr["workspace_mode"] == "share":
+                wm.remove(repo_root, Path(w_curr["workspace_path"]), w_curr["branch_name"], "share", force=True,
+                          branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
+            return _public_worker(w_curr)
+        pid = int(w_curr["pid"] or 0)
+        tok = str(w_curr["worker_token"])
         if pid > 0 and _is_pid_alive(pid) and not _verify_pid_worker_token(pid, tok):
             raise RuntimeError(f"Refusing to signal PID {pid} for worker {name!r}: worker token mismatch")
         store.mark_killing(name, force=force)
@@ -518,29 +526,39 @@ def _dispatch(args: argparse.Namespace) -> int:
     swarm_id = arg_swarm if arg_swarm is not None else (_env("SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
-    if worker_mode and cmd in ("init", "list", "model", "title", "supervise", "config", "resume", "ui", "watch", "wait", "migrate-db"):
+    if cmd == "migrate-db":
+        try:
+            if worker_mode:
+                if args.best_effort:
+                    return 0
+                raise PermissionError("Worker role cannot execute `hivectl migrate-db`")
+            base_cwd = Path(args.cwd).expanduser() if args.cwd else None
+            repo_root = resolve_repo_root(arg_repo, cwd=base_cwd)
+            res = migrate_all(repo_root / ".hive", busy_timeout_ms=args.busy_timeout_ms)
+            _emit(
+                res, as_json,
+                lambda d: print(
+                    f"migrated={len(d['migrated'])} skipped_current={len(d['skipped_current'])} "
+                    f"skipped_busy={len(d['skipped_busy'])} failed={len(d['failed'])}",
+                    flush=True,
+                ) if (d["migrated"] or d["skipped_busy"]) else None,
+            )
+            if res["failed"]:
+                for item in res["failed"]:
+                    print(f"warning: migrate-db failed for {item['swarm']}: {item['error']}", file=sys.stderr)
+                return 0 if args.best_effort else 1
+            return 0
+        except Exception as exc:
+            if args.best_effort:
+                print(f"warning: migrate-db failed: {exc}", file=sys.stderr)
+                return 0
+            raise
+
+    if worker_mode and cmd in ("init", "list", "model", "title", "supervise", "config", "resume", "ui", "watch", "wait"):
         raise PermissionError(f"Worker role cannot execute `hivectl {cmd}`")
 
     if cmd == "config":
         return _handle_config(args, as_json)
-
-    if cmd == "migrate-db":
-        base_cwd = Path(args.cwd).expanduser() if args.cwd else None
-        repo_root = resolve_repo_root(arg_repo, cwd=base_cwd)
-        res = migrate_all(repo_root / ".hive", busy_timeout_ms=args.busy_timeout_ms)
-        _emit(
-            res, as_json,
-            lambda d: print(
-                f"migrated={len(d['migrated'])} skipped_current={len(d['skipped_current'])} "
-                f"skipped_busy={len(d['skipped_busy'])} failed={len(d['failed'])}",
-                flush=True,
-            ) if (d["migrated"] or d["skipped_busy"]) else None,
-        )
-        if res["failed"]:
-            for item in res["failed"]:
-                print(f"warning: migrate-db failed for {item['swarm']}: {item['error']}", file=sys.stderr)
-            return 0 if args.best_effort else 1
-        return 0
 
     if cmd == "models":
         if arg_repo is not None:

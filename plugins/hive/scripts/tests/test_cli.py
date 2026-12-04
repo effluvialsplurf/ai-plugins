@@ -1634,6 +1634,20 @@ class TestCli(unittest.TestCase):
         self.assertIn('hivectl" migrate-db --cwd "$PWD" --busy-timeout-ms 1500', entries[0]["command"])
         self.assertEqual(entries[0]["timeout"], 5)
 
+        # --best-effort exits 0 cleanly even under invalid --repo/--cwd or HIVE_WORKER_TOKEN
+        c_bad, _, _ = self._run_cli(["migrate-db", "--repo", str(self.repo / "no-such-dir"), "--best-effort"])
+        self.assertEqual(c_bad, 0)
+        c_wrk, _, _ = self._run_cli(
+            ["migrate-db", "--cwd", str(self.repo), "--best-effort"],
+            env={"HIVE_WORKER_TOKEN": "tok-dummy"},
+        )
+        self.assertEqual(c_wrk, 0)
+        c_wrk_strict, _, _ = self._run_cli(
+            ["migrate-db", "--cwd", str(self.repo)],
+            env={"HIVE_WORKER_TOKEN": "tok-dummy"},
+        )
+        self.assertEqual(c_wrk_strict, 1)
+
     def test_preset_capacity_admission_inherit_branch_and_single_reaper_kill(self) -> None:
         from hivectl.capacity import AdmissionResult, CapacityProfile, list_known_swarm_dbs
 
