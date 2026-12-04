@@ -69,7 +69,7 @@ class TestCli(unittest.TestCase):
         os.environ["HOME"] = str(self.home)
         os.environ["PATH"] = f"{self.fakebin}{os.pathsep}{os.environ.get('PATH', '')}"
         for k in (
-            "HIVE_SWARM", "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT", "HIVE_HOST",
+            "HIVE_SWARM", "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT", "HIVE_HOST", "HIVE_CACHE_DIR", "XDG_CACHE_HOME",
             "SWARMCTL_SWARM", "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT", "SWARMCTL_HOST",
         ):
             os.environ.pop(k, None)
@@ -701,7 +701,7 @@ class TestCli(unittest.TestCase):
             mock_probe.assert_called_with(self.swarm_dir)
         self.assertEqual(code, 0, err)
         res_to = json.loads(out)
-        self.assertEqual(res_to, {"messages": [], "timed_out": True, "head_seq": 1})
+        self.assertEqual(res_to, {"messages": [], "timed_out": True, "head_seq": 1, "next_since": 1})
 
         # timeout == 0 polls once and returns immediately
         code, out, err = self._run_cli(
@@ -1399,9 +1399,9 @@ class TestCli(unittest.TestCase):
         orig_mark_killing = SwarmStore.mark_killing
         orig_mark_killed = SwarmStore.mark_killed
 
-        def _spy_killing(st_self: SwarmStore, name: str) -> dict[str, object]:
+        def _spy_killing(st_self: SwarmStore, name: str, force: bool = False) -> dict[str, object]:
             events.append(("killing", name))
-            return orig_mark_killing(st_self, name)
+            return orig_mark_killing(st_self, name, force=force)
 
         def _spy_killed(st_self: SwarmStore, name: str) -> dict[str, object]:
             events.append(("killed", name))
@@ -1520,8 +1520,8 @@ class TestCli(unittest.TestCase):
         # Live-supervisor --cascade: if mgr-a transitions to killed while children are killed, return cleanly
         orig_mark_killing = SwarmStore.mark_killing
 
-        def _reap_mgr_during_cascade(st_self: SwarmStore, name: str) -> dict[str, object]:
-            res = orig_mark_killing(st_self, name)
+        def _reap_mgr_during_cascade(st_self: SwarmStore, name: str, force: bool = False) -> dict[str, object]:
+            res = orig_mark_killing(st_self, name, force=force)
             if name == "mgr-a":
                 st_self.mark_killed("mgr-a")
             return res
@@ -1530,6 +1530,207 @@ class TestCli(unittest.TestCase):
             c, out, err = self._run_cli(["--repo", str(self.repo), "kill", "mgr-a", "--cascade", "--force", "--json"])
             self.assertEqual(c, 0, err)
             self.assertEqual(json.loads(out)["state"], "killed")
+
+    def test_readonly_opens_dual_parent_parser_and_after_seq_cursor(self) -> None:
+        # Post-subcommand --swarm / --repo / --json and subcommand precedence over root flags
+        c, out, err = self._run_cli(["init", "--swarm", "demo", "--repo", str(self.repo), "--json"])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out)["swarm_id"], "demo")
+        self._run_cli(["add", "w1", "--brief", "hi", "--no-wake", "--swarm", "demo", "--repo", str(self.repo)])
+        for i in range(2, 6):
+            self._run_cli(["post", f"msg {i} @coordinator", "--no-wake", "--swarm", "demo", "--repo", str(self.repo)])
+
+        # Subcommand --swarm wins over root --swarm
+        c, out, err = self._run_cli(["--swarm", "wrong", "read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "3", "--json"])
+        self.assertEqual(c, 0, err)
+        data = json.loads(out)
+        self.assertEqual([m["seq"] for m in data["messages"]], [4, 5])
+        self.assertEqual(data["next_since"], 5)
+        self.assertEqual(data["head_seq"], 5)
+
+        # Human read & wait print cursor footer; empty read preserves since
+        c, out_h, err = self._run_cli(["read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "3"])
+        self.assertEqual(c, 0, err)
+        self.assertIn("# cursor: next_since=5 head_seq=5", out_h)
+        c, out_e, err = self._run_cli(["read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "5", "--json"])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out_e)["next_since"], 5)
+
+        # Wait with --after-seq and mismatch/missing errors
+        c, out_w, err = self._run_cli(["wait", "--swarm", "demo", "--repo", str(self.repo), "--for", "coordinator", "--after-seq", "5", "--timeout", "0"])
+        self.assertEqual(c, 0, err)
+        self.assertIn("# cursor: next_since=5 head_seq=5", out_w)
+        self.assertEqual(self._run_cli(["read", "--swarm", "demo", "--repo", str(self.repo), "--since", "2", "--after-seq", "4"])[0], 1)
+        self.assertEqual(self._run_cli(["wait", "--swarm", "demo", "--repo", str(self.repo), "--for", "coordinator", "--timeout", "0"])[0], 1)
+        self.assertEqual(self._run_cli(["tail", "--swarm", "demo", "--repo", str(self.repo), "--since", "2", "--after-seq", "4"])[0], 1)
+
+        # Read-only commands open SwarmStore(..., readonly=True)
+        ro_calls: list[bool] = []
+        orig_init = SwarmStore.__init__
+
+        def _spy_init(st_self: SwarmStore, db_path: Path | str, readonly: bool = False, *a: object, **kw: object) -> None:
+            ro_calls.append(bool(readonly))
+            orig_init(st_self, db_path, readonly=readonly, *a, **kw)  # type: ignore[misc]
+
+        with patch.object(SwarmStore, "__init__", _spy_init):
+            for argv in (
+                ["status", "--swarm", "demo", "--repo", str(self.repo), "--json"],
+                ["read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "4", "--json"],
+                ["wait", "--swarm", "demo", "--repo", str(self.repo), "--for", "coordinator", "--after-seq", "5", "--timeout", "0", "--json"],
+                ["tail", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "4"],
+                ["inspect", "w1", "--swarm", "demo", "--repo", str(self.repo), "--json"],
+            ):
+                ro_calls.clear()
+                c, _, err = self._run_cli(argv)
+                self.assertEqual(c, 0, f"{argv}: {err}")
+                self.assertTrue(ro_calls and all(ro_calls), f"Expected readonly=True for {argv}, got {ro_calls}")
+
+    def test_migrate_db_subcommand_and_session_start_hook(self) -> None:
+        import sqlite3
+
+        # Absent .hive/ exits 0 cleanly (quiet stdout when non-JSON)
+        c, out, err = self._run_cli(["migrate-db", "--cwd", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(out.strip(), "")
+
+        # Seed a v3 DB, a busy v3 DB, and a corrupt DB
+        self._run_cli(["init", "--swarm", "s_ok", "--repo", str(self.repo)])
+        self._run_cli(["init", "--swarm", "s_busy", "--repo", str(self.repo)])
+        for sid in ("s_ok", "s_busy"):
+            conn = sqlite3.connect(str(self.repo / ".hive" / sid / "board.db"))
+            conn.execute("PRAGMA user_version = 3")
+            conn.commit()
+            conn.close()
+        corrupt_dir = self.repo / ".hive" / "s_bad"
+        corrupt_dir.mkdir(parents=True, exist_ok=True)
+        (corrupt_dir / "board.db").write_bytes(b"not a sqlite database")
+
+        # Hold write lock on s_busy so it is skipped_busy
+        busy_conn = sqlite3.connect(str(self.repo / ".hive" / "s_busy" / "board.db"), isolation_level=None)
+        busy_conn.execute("BEGIN EXCLUSIVE")
+        try:
+            c, out, err = self._run_cli(["migrate-db", "--cwd", str(self.repo), "--busy-timeout-ms", "50", "--json"])
+            self.assertEqual(c, 1)
+            res = json.loads(out)
+            self.assertEqual(res["migrated"], ["s_ok"])
+            self.assertEqual(res["skipped_busy"], ["s_busy"])
+            self.assertEqual([f["swarm"] for f in res["failed"]], ["s_bad"])
+            self.assertIn("s_bad", err)
+
+            # --best-effort exits 0 even with corrupt DB (for SessionStart hook)
+            c2, out2, err2 = self._run_cli(["migrate-db", "--cwd", str(self.repo), "--busy-timeout-ms", "50", "--best-effort", "--json"])
+            self.assertEqual(c2, 0)
+            self.assertEqual(json.loads(out2)["skipped_current"], ["s_ok"])
+            self.assertIn("s_bad", err2)
+        finally:
+            busy_conn.execute("ROLLBACK")
+            busy_conn.close()
+
+        # Verify hooks.json structure & command
+        hooks_path = Path(__file__).resolve().parents[2] / "hooks" / "hooks.json"
+        hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        entries = hooks_data["hooks"]["SessionStart"][0]["hooks"]
+        self.assertEqual(entries[0]["type"], "command")
+        self.assertIn('hivectl" migrate-db --cwd "$PWD" --busy-timeout-ms 1500', entries[0]["command"])
+        self.assertEqual(entries[0]["timeout"], 5)
+
+        # --best-effort exits 0 cleanly even under invalid --repo/--cwd or HIVE_WORKER_TOKEN
+        c_bad, _, _ = self._run_cli(["migrate-db", "--repo", str(self.repo / "no-such-dir"), "--best-effort"])
+        self.assertEqual(c_bad, 0)
+        c_wrk, _, _ = self._run_cli(
+            ["migrate-db", "--cwd", str(self.repo), "--best-effort"],
+            env={"HIVE_WORKER_TOKEN": "tok-dummy"},
+        )
+        self.assertEqual(c_wrk, 0)
+        c_wrk_strict, _, _ = self._run_cli(
+            ["migrate-db", "--cwd", str(self.repo)],
+            env={"HIVE_WORKER_TOKEN": "tok-dummy"},
+        )
+        self.assertEqual(c_wrk_strict, 1)
+
+    def test_preset_capacity_admission_inherit_branch_and_single_reaper_kill(self) -> None:
+        from hivectl.capacity import AdmissionResult, CapacityProfile, list_known_swarm_dbs
+
+        # 1. config --preset single-vendor / claude-only & host capacity in config --show + status
+        self._run_cli(["config", "--set", "runners.codex.enabled=true"])
+        c, out, err = self._run_cli(["config", "--preset", "claude-only", "--show", "--json", "--repo", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        cfg_shown = json.loads(out)
+        self.assertEqual(cfg_shown["review_policy"], "same-family-ok")
+        self.assertEqual(cfg_shown["default_runner"], "claude")
+        self.assertFalse(cfg_shown["runners"]["codex"]["enabled"])
+        self.assertIn("host_capacity", cfg_shown)
+        cfg_file = self.home / ".config" / "ai-plugins" / "config.json"
+        self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
+
+        c, out_h, err = self._run_cli(["config", "--show", "--repo", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        self.assertIn("Host capacity:", out_h)
+
+        # 2. init defaults --max-concurrent to profile.recommended and registers board.db
+        fake_prof = CapacityProfile(8, 12.0, 40.0, 1, 4, 3, 12)
+        with patch("hivectl.cli.profile_capacity", return_value=fake_prof):
+            c, out, err = self._run_cli(["init", "--repo", str(self.repo), "--json"])
+            self.assertEqual(c, 0, err)
+            self.assertEqual(json.loads(out)["max_concurrent"], 3)
+        self.assertIn(self.db_path.resolve(), list_known_swarm_dbs())
+
+        c, out_st, err = self._run_cli(["status", "--repo", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        self.assertIn("capacity: [1..", out_st)
+
+        # 3. add: soft warning, hard refusal pre-WT with --force-capacity hint, override, role_max_turns, inherit --branch base_sha
+        soft_adm = AdmissionResult(True, ("low available RAM: 3.50 GiB (< 4.0 GiB)",), "", fake_prof, 0, 4, 0, 12)
+        with patch("hivectl.cli.check_admission", return_value=soft_adm):
+            c, out, err = self._run_cli([
+                "add", "mgr1", "--role", "manager", "--brief", "lead", "--workspace", "inherit",
+                "--branch", "feat/demo", "--no-wake", "--repo", str(self.repo), "--json",
+            ])
+        self.assertEqual(c, 0, err)
+        self.assertIn("low available RAM", err)
+        w_mgr = json.loads(out)
+        self.assertEqual(w_mgr["max_turns"], 100)
+        self.assertEqual(w_mgr["branch_name"], "feat/demo")
+        head_sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(w_mgr["base_sha"], head_sha)
+
+        hard_adm = AdmissionResult(False, (), "available RAM 1.00 GiB < 2.0 GiB minimum (pass --force-capacity to override)", fake_prof, 0, 4, 0, 12)
+        with patch("hivectl.cli.check_admission", return_value=hard_adm):
+            c, _, err = self._run_cli(["add", "wblocked", "--brief", "b", "--workspace", "share", "--no-wake", "--repo", str(self.repo)])
+        self.assertEqual(c, 1)
+        self.assertIn("--force-capacity", err)
+        self.assertFalse((self.swarm_dir / "worktrees" / "wblocked").exists())
+
+        forced_adm = AdmissionResult(True, ("low available RAM: 1.00 GiB (< 4.0 GiB)",), "", fake_prof, 0, 4, 0, 12)
+        with patch("hivectl.cli.check_admission", return_value=forced_adm):
+            c, out, err = self._run_cli([
+                "add", "wforced", "--brief", "b", "--workspace", "share", "--force-capacity",
+                "--no-wake", "--repo", str(self.repo), "--json",
+            ])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out)["name"], "wforced")
+
+        # 4. kill --force persists kill_force=1 when locked, and reaps dead killing row via reap_killing_once when unlocked
+        lock_f = open(self.swarm_dir / "supervisor.lock", "a+", encoding="utf-8")
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with patch("hivectl.cli._safe_ensure_supervisor", return_value=None):
+                c, _, err = self._run_cli(["kill", "wforced", "--force", "--timeout", "0.05", "--repo", str(self.repo)])
+            self.assertEqual(c, 1)
+            with SwarmStore(self.db_path, readonly=True) as st:
+                w_row = st.get_worker("wforced")
+                assert w_row is not None
+                self.assertEqual(w_row["state"], "killing")
+                self.assertEqual(w_row["kill_force"], 1)
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            lock_f.close()
+
+        # Supervisor exited leaving wforced in killing -> unlocked kill reaps cleanly via reap_killing_once
+        c, out, err = self._run_cli(["kill", "wforced", "--force", "--repo", str(self.repo), "--json"])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out)["state"], "killed")
+        self.assertFalse((self.swarm_dir / "worktrees" / "wforced").exists())
 
 
 if __name__ == "__main__":
