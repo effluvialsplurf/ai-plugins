@@ -1231,9 +1231,11 @@ class TestSupervisor(unittest.TestCase):
         cbs = [a for a in alerts if a["body"].startswith("[circuit-breaker]") and "stalled" in a["body"]]
         self.assertEqual((len(warns), len(cbs)), (1, 1))
         self.assertEqual(warns[0]["mentions"], ["coordinator"])
-        self.assertEqual(self.store.get_worker("w-noise")["last_event_at"], "")  # type: ignore[index]
+        w_noise = self.store.get_worker("w-noise")
+        assert w_noise is not None
+        self.assertTrue(bool(w_noise["last_event_at"]))  # initialized at turn launch, never bumped by raw noise
 
-        # Throttled last_event_at (~5s): two rapid semantic events within 1s trigger only 1 last_event_at DB write
+        # Throttled last_event_at (~5s): 1 launch init + 1 semantic write across 3 rapid semantic events
         self.store.add_worker("w-sem", "semantic worker", stall_timeout_sec=60.0)
         fac_sem = self._stream_stub(
             "emit({'type':'system','subtype':'init','session_id':'s-sem'})\n"
@@ -1250,10 +1252,11 @@ class TestSupervisor(unittest.TestCase):
 
         with mock.patch.object(SwarmStore, "update_worker_session", autospec=True, side_effect=spy_update):
             run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac_sem)
-        self.assertEqual(len(ev_writes), 1)
+        self.assertEqual(len(ev_writes), 2)
         self.assertTrue(bool(self.store.get_worker("w-sem")["last_event_at"]))  # type: ignore[index]
 
-        # watch.py displays idle=<N>s and [STALLING] badge at >=50% stall_timeout_sec
+        # watch.py displays idle=<N>s and [STALLING] badge at >=50% stall_timeout_sec,
+        # and ignores stale last_event_at older than turn_started_at (turn N+1 regression)
         base_now = datetime(2026, 12, 4, 12, 2, 0, tzinfo=timezone.utc)
         snap = {
             "meta": {"swarm_id": "default", "title": "demo", "rate_limited_at": ""},
@@ -1265,6 +1268,9 @@ class TestSupervisor(unittest.TestCase):
                 {"name": "w-st", "state": "working", "runner": "claude", "model": "sonnet", "turn_count": 1,
                  "last_activity_at": "2026-12-04T12:01:55Z", "last_event_at": "2026-12-04T12:00:20Z",
                  "turn_started_at": "2026-12-04T12:00:00Z", "stall_timeout_sec": 180.0, "last_error": ""},
+                {"name": "w-next", "state": "working", "runner": "claude", "model": "sonnet", "turn_count": 2,
+                 "last_activity_at": "2026-12-04T12:01:50Z", "last_event_at": "2026-12-04T11:55:00Z",
+                 "turn_started_at": "2026-12-04T12:01:50Z", "stall_timeout_sec": 180.0, "last_error": ""},
             ],
             "usage_totals": {}, "log_tails": {}, "messages": [],
         }
@@ -1272,6 +1278,8 @@ class TestSupervisor(unittest.TestCase):
         self.assertIn("w-ok: working (claude/sonnet) turns=1 last_activity=2026-12-04T12:01:50Z idle=10s", rendered)
         self.assertNotIn("w-ok: working (claude/sonnet) turns=1 last_activity=2026-12-04T12:01:50Z idle=10s [STALLING]", rendered)
         self.assertIn("w-st: working (claude/sonnet) turns=1 last_activity=2026-12-04T12:01:55Z idle=100s [STALLING]", rendered)
+        self.assertIn("w-next: working (claude/sonnet) turns=2 last_activity=2026-12-04T12:01:50Z idle=10s", rendered)
+        self.assertNotIn("w-next: working (claude/sonnet) turns=2 last_activity=2026-12-04T12:01:50Z idle=10s [STALLING]", rendered)
 
 
 if __name__ == "__main__":

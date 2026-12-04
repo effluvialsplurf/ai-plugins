@@ -36,7 +36,9 @@ def _format_human_watch(snap: dict[str, Any], *, now: datetime | None = None) ->
         act, err = _clean(w.get("last_activity_at") or "-"), (f" error={_clean(w['last_error'])}" if w.get("last_error") else "")
         idle_str = ""
         if w.get("state") == "working":
-            ref_dt = _parse_iso_utc(w.get("last_event_at")) or _parse_iso_utc(w.get("turn_started_at")) or _parse_iso_utc(w.get("last_activity_at"))
+            ev_dt, ts_dt = _parse_iso_utc(w.get("last_event_at")), _parse_iso_utc(w.get("turn_started_at"))
+            cands = [dt for dt in (ev_dt, ts_dt) if dt is not None]
+            ref_dt = max(cands) if cands else _parse_iso_utc(w.get("last_activity_at"))
             if ref_dt is not None:
                 idle_s = max(0, int((now_utc - ref_dt).total_seconds()))
                 stall_lim = float(w.get("stall_timeout_sec") or 180.0)

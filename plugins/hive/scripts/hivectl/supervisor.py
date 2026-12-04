@@ -588,12 +588,14 @@ def run_supervisor_loop(
         stamp = f"{os.getpid()} v{SUPERVISOR_VERSION}\n".encode("utf-8")
         os.pwrite(lock_f.fileno(), stamp, 0)
         os.ftruncate(lock_f.fileno(), len(stamp))
-        log_handler, log_tokens = _attach_supervisor_log(sdir)
+        log_handler: _SecureRotatingFileHandler | None = None
+        log_tokens: set[str] = set()
         store: SwarmStore | None = None
         active: dict[str, _ActiveTurn] = {}
         orphan_killing_term_at: dict[str, float] = {}
         idle_since, ticks = None, 0
         try:
+            log_handler, log_tokens = _attach_supervisor_log(sdir)
             store, wm = SwarmStore(sdir / "board.db"), (workspace_manager or WorkspaceManager())
             with store._write_tx() as conn:
                 conn.execute("UPDATE meta SET supervisor_version = ?", (SUPERVISOR_VERSION,))
@@ -702,9 +704,9 @@ def run_supervisor_loop(
                         elif not cap_warned and _has_pending_work(store):
                             cap_warned = True
                             logger.warning("host capacity full (%d/%d); deferring runnable workers", adm.host_active, adm.host_max_concurrent)
-                except OSError as exc:
-                    logger.warning("host admission check failed (falling back to local claim): %s", exc)
-                    claimed = store.claim_runnable_workers()
+                except (OSError, ValueError, RuntimeError) as exc:
+                    logger.warning("host admission check failed (deferring claim): %s", exc)
+                    claimed = []
                 for w in claimed:
                     w_name, dmax, tok = w["name"], int(w["delivered_max_seq"]), str(w["worker_token"])
                     if tok:
@@ -730,6 +732,7 @@ def run_supervisor_loop(
                         adapter = adapter_factory(req.runner)
                         proc = adapter.start_turn(req)
                         store.set_worker_pid(w_name, proc.pid)
+                        store.update_worker_session(w_name, last_event_at=str(w.get("turn_started_at") or _now_iso()))
                         t0 = clock()
                         active[w_name] = turn = _ActiveTurn(
                             req=req, adapter=adapter, proc=proc, started_at=t0, before_turn_count=int(w["turn_count"]),
@@ -783,8 +786,9 @@ def run_supervisor_loop(
                 turn.adapter.cleanup_turn(turn.proc)
             if store is not None:
                 store.close()
-            logger.removeHandler(log_handler)
-            log_handler.close()
+            if log_handler is not None:
+                logger.removeHandler(log_handler)
+                log_handler.close()
     finally:
         lock_f.close()
 
