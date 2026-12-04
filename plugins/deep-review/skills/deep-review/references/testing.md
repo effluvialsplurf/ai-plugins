@@ -7,6 +7,11 @@ tier you reached (the orchestrator records it as `testing_tier`).
 You are given: the diff, the changed files, the repo root, and the discovered test
 command (may be empty). Emit findings per `output-schema.md`.
 
+**Mandatory premise (zero manual steps):** Deliverables and their verification gates must
+run end-to-end with zero manual steps; any skipped verification step by the change or
+test requiring an undocumented manual setup step is a `BLOCKER` / `HIGH` finding
+(`disposition: judgment`, never downgraded).
+
 ### Tier 1 — reason-only (ALWAYS run; zero side effects)
 For each changed branch / guard / boundary ask: is there a test that FAILS if I break
 this? Judge:

@@ -9,20 +9,20 @@ experiences the 3-doc suite exactly like a cold human engineer reading it for th
 
 ---
 
-## 1. Critic Seat Assignment (Mandatory Cross-Family Verification)
+## 1. Critic Seat Assignment (Review-Policy Aligned)
 
-Pick a dispatch tier (see `../../lean-runbook/SKILL.md`) and pin a model family different from `design-drafter`'s where available (models: your `harness-*.md`):
+Pick a dispatch tier (see `../../lean-runbook/SKILL.md`), honor `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`) from `~/.config/ai-plugins/config.json` or `.ai-plugins.json`, and pin a model family different from `design-drafter`'s when available (models: your `harness-*.md`):
 
 | Critic Seat | Name | Role & Model |
 |---|---|---|
 | **Lens 1: Clarity & Bloat Auditor** | `goldfish-clarity` | `reviewer`, fast model |
-| **Lens 2: Adversarial Architect & Risk Critic** | `goldfish-architect` | `reviewer`, strongest model, **different family from `design-drafter`** |
+| **Lens 2: Adversarial Architect & Risk Critic** | `goldfish-architect` | `reviewer`, strongest model, different family from `design-drafter` when available |
 | **Lens 3: Requirements & `lean-runbook` Handoff Auditor** | `goldfish-handoff` | `reviewer`, mid-to-strong model |
 
 - Always record the actual Drafter + Critic models (from worker status) as a receipt at
   the top of `.loop/designs/<slug>/goldfish-report.md`:
   `Drafter: <model> | Clarity: <model> | Architect: <model> | Handoff: <model>`
-- Never silently downgrade Lens 2 to the same vendor as `design-drafter`.
+- Under `review_policy: "same-family-ok"` (e.g. `hivectl config --preset single-vendor`) or when `"cross-vendor-if-available"` falls back because only one runner family is enabled, dispatch `goldfish-architect` in a fresh isolated context on the configured strongest model **without nagging** the user about missing vendors, record the honest same-family receipt, and never claim cross-family when both share a family. Under `"strict-cross-vendor"`, never silently downgrade Lens 2 to the same vendor as `design-drafter`.
 
 ---
 

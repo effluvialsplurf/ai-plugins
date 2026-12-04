@@ -106,6 +106,8 @@ code before it is built.
   attribute it.
 - **Cap review passes.** Reviews chase wording forever unless the rigor list in PROJECT.md says what counts. Only a
   functional finding earns another pass.
+- **Zero-manual-steps review premise:** Deliverables must run end-to-end with zero manual steps; any skipped verification
+  step or undocumented manual setup step is a `BLOCKER` / `HIGH` finding that requires a fix pass before advancing.
 - **Turn a repeating finding into a check.** A class an expensive reviewer catches every time is a missing test or
   script. Add it to `.loop/failure-classes.md` when it repeats or cost a fix round.
 - **Near a usage limit** (the version file says how to read each meter): stop starting new plans, finish the in-flight

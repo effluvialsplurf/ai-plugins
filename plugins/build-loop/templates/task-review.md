@@ -69,6 +69,11 @@ test you would run.
 Warnings or other noise in the implementer's reported test output are
 findings — test output should be pristine.
 
+**Zero-manual-steps premise:** Deliverables must run end-to-end with zero
+manual steps; any skipped verification step or undocumented manual setup
+step is a `BLOCKER` / `HIGH` (`Critical` / `Important`) finding — never
+wave through "verified manually" or hand-run post-merge setup.
+
 Evidence you cannot see is not evidence that doesn't exist. If the
 report or its test evidence looks truncated, or you cannot locate the
 results it claims, re-read the file at its stated path — and if it is
