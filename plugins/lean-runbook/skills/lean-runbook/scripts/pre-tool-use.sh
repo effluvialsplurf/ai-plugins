@@ -24,7 +24,7 @@ if [ -f "$DATA_ROOT/.active-index-v1" ] && [ -d "$DATA_ROOT/active-gates" ]; the
             fi
         done
         if [ "$harness" = "antigravity" ]; then
-            printf '{}\n'
+            printf '{"decision": "allow"}\n'
         fi
         exit 0
     fi

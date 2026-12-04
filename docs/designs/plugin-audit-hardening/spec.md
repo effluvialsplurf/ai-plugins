@@ -79,7 +79,7 @@ All slices `≤3 commits / ≤600 LOC` (incl. tests), disjoint files per wave. *
 | `EDGE-7` | `SLICE-2`, `SLICE-6`, `SLICE-8` | `avail_ram_gib<2` OR `free_disk_gib<2` (or cap full) | `add` (no override) | Fails closed pre-WT with `--force-capacity` hint. |
 | `CUJ-8` | `SLICE-2`, `SLICE-3`, `SLICE-6` | `--preset claude-only`, `orchestration_tool=hivectl` | Post-compaction `SessionStart` | Injects prefs; `test_install.py` passes. |
 | `EDGE-8` | `SLICE-2` | Invalid `orchestration_tool`/preset | `load_config`/`apply_preset` | Fails closed (`ConfigError`). |
-| `CUJ-9` | `SLICE-3`, `SLICE-7` | Backfilled `active-gates/` empty; PATH stripped | `pre-tool-use.sh` on benign Bash | Exits `0` (`{}` AGY / empty Claude), 0 Python/`git`; zero-manual-steps rubrics pass `gate.sh`. |
+| `CUJ-9` | `SLICE-3`, `SLICE-7` | Backfilled `active-gates/` empty; PATH stripped | `pre-tool-use.sh` on benign Bash | Exits `0` (`{"decision": "allow"}` AGY / empty Claude), 0 Python/`git`; zero-manual-steps rubrics pass `gate.sh`. |
 | `EDGE-9` | `SLICE-3` | Closed gate in Repo B (pre-backfill) | Tamper Bash from Repo A | Backfill populates `active-gates/`; `pre-tool-use.sh` runs `runbook.py` → `deny`. |
 
 **Launch (`lean-runbook` Epic Mode):** `Start lean runbook epic for plugin-audit-hardening using docs/designs/plugin-audit-hardening/spec.md` — runs Wave 0 bump, seeds `EPIC.md` from §§1, 3, 4, and dispatches Wave 1 (`SLICE-1`, `SLICE-3`) in parallel worktrees.

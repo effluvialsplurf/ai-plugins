@@ -318,7 +318,7 @@ class TestHooks(Base):
             stub.chmod(0o755)
         stripped_env = {**self.env, "PATH": str(fake_bin)}
 
-        for harness, expected_stdout in (("antigravity", "{}\n"), ("claude", "")):
+        for harness, expected_stdout in (("antigravity", '{"decision": "allow"}\n'), ("claude", "")):
             for flag in (["--harness", harness], [f"--harness={harness}"]):
                 r = subprocess.run(
                     [str(sh_hook), *flag],

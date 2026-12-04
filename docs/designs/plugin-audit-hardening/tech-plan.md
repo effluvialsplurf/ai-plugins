@@ -50,7 +50,7 @@
 - **Config & Hooks (`config.py`, `runbook.py`, `hooks/`, `ADR-2`, `ADR-6`, `ADR-7`):**
   - `config.json` adds `orchestration_tool` (`auto|native_swarm|hivectl|subagents|fresh`), `hive.role_max_turns` (`{"manager":100}`), `hive.capacity` (`ram_per_worker_gib`, `disk_per_worker_gib`, `override`). `--preset single-vendor` (alias `claude-only`) sets `review_policy="same-family-ok"`, enables only `default_runner` (`0600` atomic).
   - `plugins/hive/hooks/hooks.json` `SessionStart`: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/bin/hivectl" migrate-db --cwd "$PWD" --busy-timeout-ms 1500` (5s); scans `<repo_root>/.hive/*/board.db`, skips v4/busy DBs.
-  - `save_state` maintains `$DATA_ROOT/active-gates/<repo_hash>` (unlinked on `done goldfish`/`skip gate`/`finish`) and writes `.active-index-v1` ONLY after full backfill of `$DATA_ROOT/repos/*/state.json`. `pre-tool-use.sh` has zero grep: if `.active-index-v1` exists & `active-gates/` empty → exit 0 (`{}` AGY / empty Claude, 0 Python/`git`); else unconditionally `exec python3 runbook.py hook pre-tool-use ...`.
+  - `save_state` maintains `$DATA_ROOT/active-gates/<repo_hash>` (keyed on active runbook; unlinked on `finish`) and writes `.active-index-v1` ONLY after full backfill of `$DATA_ROOT/repos/*/state.json`. `pre-tool-use.sh` has zero grep: if `.active-index-v1` exists & `active-gates/` empty → exit 0 (`{"decision": "allow"}` AGY / empty Claude, 0 Python/`git`); else unconditionally `exec python3 runbook.py hook pre-tool-use ...`.
   - `format_session_start` appends `Prefs: orchestration_tool=<t> review_policy=<p>` when configured (keeping unconfigured Antigravity `{}`).
 
 ## 3. Core Flows, Invariants & Risk Verification
