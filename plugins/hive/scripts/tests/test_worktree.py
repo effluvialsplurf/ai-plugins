@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hivectl import WorkspaceManager
+from hivectl.worktree import count_hive_worktrees
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -323,11 +324,33 @@ class TestWorktreeHygieneBranches(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected failure for branch {bad!r}"):
                 self._create("w1", branch=bad)
 
-    def test_inherit_mode_rejects_branch_or_detach(self) -> None:
-        with self.assertRaises(ValueError):
-            self.mgr.create_v2(self.repo, self.swarm_dir, "w1", "inherit", branch="slice/foo")
+    def test_inherit_mode_validates_branch_and_rejects_detach(self) -> None:
+        wt, branch, owned = self.mgr.create_v2(self.repo, self.swarm_dir, "w1", "inherit", branch="slice/foo")
+        self.assertEqual((wt, branch, owned), (self.repo.resolve(), "slice/foo", False))
+        self.assertEqual(count_hive_worktrees(self.repo), 0)
+        for bad in ("-x", "HEAD", "@", "a..b", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                self.mgr.create_v2(self.repo, self.swarm_dir, "w1", "inherit", branch=bad)
         with self.assertRaises(ValueError):
             self.mgr.create_v2(self.repo, self.swarm_dir, "w1", "inherit", detach=True)
+        with self.assertRaises(ValueError):
+            self.mgr.create_v2(self.repo, self.swarm_dir, "w1", "inherit", branch="slice/foo", detach=True)
+
+    def test_count_hive_worktrees_tracks_default_external_and_non_git(self) -> None:
+        self.assertEqual(count_hive_worktrees(self.repo), 0)
+        wt1, b1, _ = self._create("w1")
+        self.assertEqual(count_hive_worktrees(self.repo), 1)
+        ext = Path(self.tmp.name) / "ext-count"
+        wt2, b2, _ = self._create("w2", worktree_root=ext)
+        self.assertEqual(count_hive_worktrees(self.repo), 1)
+        self.assertEqual(count_hive_worktrees(self.repo, worktree_root=ext), 2)
+        shutil.rmtree(wt1)
+        self.assertEqual(count_hive_worktrees(self.repo, worktree_root=ext), 1)
+        self.mgr.remove(self.repo, wt2, b2, "share", force=True, worktree_root=ext)
+        self.assertEqual(count_hive_worktrees(self.repo, worktree_root=ext), 0)
+        non_git = Path(self.tmp.name) / "plain"
+        non_git.mkdir()
+        self.assertEqual(count_hive_worktrees(non_git), 0)
 
     def test_intermediate_symlink_escape_rejected_in_create_and_remove(self) -> None:
         outside = Path(self.tmp.name) / "outside"

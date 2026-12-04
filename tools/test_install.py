@@ -414,7 +414,10 @@ class TestInstallConfigure(Sandbox):
         self.assertTrue(cfg_file.is_file())
         self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
         data = json.loads(cfg_file.read_text(encoding="utf-8"))
-        self.assertEqual(set(data.keys()), {"version", "default_runner", "review_policy", "runners", "roles", "hive"})
+        self.assertEqual(
+            set(data.keys()),
+            {"version", "default_runner", "review_policy", "orchestration_tool", "runners", "roles", "hive"},
+        )
         self.assertEqual(data["version"], 1)
         self.assertEqual(data["default_runner"], "claude")
         self.assertEqual(data["review_policy"], "cross-vendor-if-available")
