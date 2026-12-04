@@ -248,7 +248,9 @@ class TestReviewCapture(unittest.TestCase):
         self.assertEqual(snap["capture_source"], "branch_fallback")
         self.assertEqual(snap["commit_count"], 1)
         self.assertGreater(snap["diff_bytes"], 0)
-        self.assertEqual(snap["warning"], "")
+        self.assertIn("fell back to branch", snap["warning"])
+        msgs = self.store.read_board()["messages"]
+        self.assertTrue(any("[review-warning]" in m["body"] and "@coordinator" in m["body"] for m in msgs))
 
     def test_zero_byte_builder_warning_and_board_post(self) -> None:
         # 1. inherit builder with dirty tracked edit in repo_root (no branch_name)
@@ -266,6 +268,43 @@ class TestReviewCapture(unittest.TestCase):
         # 2. reviewer role in inherit mode with dirty repo_root does not warn
         self.store.add_worker("rev-1", "review", role="reviewer", workspace_mode="inherit", workspace_path=str(self.repo))
         self.assertIsNone(capture_worker_review(self.store, self.repo, self.hive_dir, "rev-1", 1))
+
+    def test_branch_arg_injection_rejected_and_missing_inherit_branch_none(self) -> None:
+        # 1. Leading '-' branch_name rejected cleanly without executing git flags
+        self.store.add_worker(
+            "inh-inj",
+            "inject",
+            role="builder",
+            workspace_mode="inherit",
+            workspace_path=str(self.repo),
+            branch_name="--upload-pack=evil",
+            base_sha=self.base_sha,
+        )
+        snap1 = capture_worker_review(self.store, self.repo, self.hive_dir, "inh-inj", 1)
+        self.assertIsNotNone(snap1)
+        assert snap1 is not None
+        self.assertEqual(snap1["capture_source"], "none")
+        self.assertEqual(snap1["diff_bytes"], 0)
+        self.assertEqual(snap1["warning"], "")
+
+        # 2. Missing branch_name in inherit mode + dirty repo_root -> capture_source='none' + [review-warning]
+        (self.repo / "app.py").write_text("print('dirty-missing-branch')\n", encoding="utf-8")
+        self.store.add_worker(
+            "inh-miss",
+            "missing branch",
+            role="builder",
+            workspace_mode="inherit",
+            workspace_path=str(self.repo),
+            branch_name="feat/does-not-exist",
+            base_sha=self.base_sha,
+        )
+        snap2 = capture_worker_review(self.store, self.repo, self.hive_dir, "inh-miss", 1)
+        self.assertIsNotNone(snap2)
+        assert snap2 is not None
+        self.assertEqual(snap2["capture_source"], "none")
+        self.assertIn("dirty tracked edits", snap2["warning"])
+        msgs = self.store.read_board()["messages"]
+        self.assertTrue(any("[review-warning]" in m["body"] and "inh-miss" in m["body"] and "@coordinator" in m["body"] for m in msgs))
 
 
 if __name__ == "__main__":
