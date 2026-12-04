@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping
 
 from . import capacity
-from .adapters import _PIPE_RESET_RE, _RATE_LIMIT_RE, BaseAdapter, StreamEvent, StreamParser, TurnRequest, format_prompt_delta, get_adapter
+from .adapters import _PIPE_RESET_RE, _RATE_LIMIT_RE, BaseAdapter, ClaudeAdapter, StreamEvent, StreamParser, TurnRequest, format_prompt_delta, get_adapter
 from .capacity import CapacityProfile
 from .config import ConfigError, load_config
 from .review_capture import capture_worker_review
@@ -23,6 +23,8 @@ SUPERVISOR_VERSION = 2
 KEEP_TURN_LOGS = 20
 SUPERVISOR_LOG_MAX_BYTES = 1 << 20
 SUPERVISOR_LOG_BACKUPS = 3
+_EVENT_PERSIST_INTERVAL_SEC = 5.0
+_SEMANTIC_EVENT_TYPES = frozenset({"init", "text", "tool_use", "tool_result", "result"})
 _LOG_CHUNK = 1 << 20
 _TICK_DRAIN_CAP = 256 << 10
 _TURN_LOG_RE = re.compile(r"\Aturn-([1-9][0-9]*)\.jsonl\Z")
@@ -86,6 +88,9 @@ class _ActiveTurn:
     parser: StreamParser = field(default_factory=StreamParser)
     read_off: int = 0
     last_byte_at: float = 0.0
+    last_event_at: float = 0.0
+    last_event_persisted_at: float | None = None
+    stall_warned: bool = False
     sid: str = ""
     last_text: str = ""
     result_ev: StreamEvent | None = None
@@ -123,32 +128,56 @@ def _close_log(t: _ActiveTurn) -> None:
         t.log = None
 
 
-def _fold_events(t: _ActiveTurn, evs: list[StreamEvent]) -> str:
-    sid = ""
+def _is_semantic_event(e: StreamEvent) -> bool:
+    if e.event_type in _SEMANTIC_EVENT_TYPES:
+        return True
+    if e.event_type == "raw" and isinstance(e.payload, dict) and e.payload.get("type") == "user":
+        msg = e.payload.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            return any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    return False
+
+
+def _fold_events(t: _ActiveTurn, evs: list[StreamEvent]) -> tuple[str, bool]:
+    sid, got_sem = "", False
     for e in evs:
+        if _is_semantic_event(e):
+            got_sem = True
         if e.event_type == "init" and e.session_id: sid = t.sid = e.session_id
         elif e.event_type == "text" and e.last_text: t.last_text = e.last_text
         elif e.event_type == "rate_limit" and e.rate_limited:
             t.rate_limited, t.rate_limit_reset = True, e.rate_limit_reset or t.rate_limit_reset
         elif e.event_type == "result": t.result_ev = e
-    return sid
+    return sid, got_sem
 
 
 def _drain(store: SwarmStore, name: str, t: _ActiveTurn, clock: Callable[[], float], *, final: bool = False) -> None:
     """Mirror new child stdout bytes via pread (capped per active tick) into the log + StreamParser."""
     files = getattr(t.proc, "_swarm_temp_files", ())
     if not files or t.log is None: return
-    start, sid, rem = t.read_off, "", (1 << 30 if final else _TICK_DRAIN_CAP)
+    start, sid, got_sem, rem = t.read_off, "", False, (1 << 30 if final else _TICK_DRAIN_CAP)
     try:
         while rem > 0 and (chunk := os.pread(files[0].fileno(), min(_LOG_CHUNK, rem), t.read_off)):
             t.log.write(chunk); t.read_off += len(chunk); rem -= len(chunk)
-            sid = _fold_events(t, t.parser.feed_chunk(chunk)) or sid
-        if final: sid = _fold_events(t, t.parser.finish()) or sid
+            s_ev, sem = _fold_events(t, t.parser.feed_chunk(chunk))
+            sid, got_sem = s_ev or sid, got_sem or sem
+        if final:
+            s_ev, sem = _fold_events(t, t.parser.finish())
+            sid, got_sem = s_ev or sid, got_sem or sem
     except (OSError, ValueError): pass
-    if t.read_off > start or sid:
+    if t.read_off > start or sid or got_sem:
         t.log.flush()
-        t.last_byte_at = clock() if t.read_off > start else t.last_byte_at
-        store.update_worker_session(name, sid, log_offset=t.read_off, last_activity_at=_now_iso())
+        now_ts = clock()
+        if t.read_off > start:
+            t.last_byte_at = now_ts
+        ev_iso: str | None = None
+        if got_sem if isinstance(t.adapter, ClaudeAdapter) else (t.read_off > start):
+            t.last_event_at = now_ts
+            if t.last_event_persisted_at is None or (now_ts - t.last_event_persisted_at) >= _EVENT_PERSIST_INTERVAL_SEC:
+                ev_iso = _now_iso()
+                t.last_event_persisted_at = now_ts
+        store.update_worker_session(name, sid, log_offset=t.read_off, last_activity_at=_now_iso(), last_event_at=ev_iso)
 
 
 def _alert(store: SwarmStore, tag: str, body: str, token: str = "") -> None:
@@ -637,10 +666,16 @@ def run_supervisor_loop(
                         )
                         continue
                     if not turn.reason:
+                        stall_lim = float(w_curr["stall_timeout_sec"])
+                        idle = now - (turn.last_event_at if isinstance(turn.adapter, ClaudeAdapter) else turn.last_byte_at)
                         if now - turn.started_at >= float(w_curr["timeout_sec"]):
                             turn.reason = f"turn exceeded timeout ({w_curr['timeout_sec']}s)"
-                        elif now - turn.last_byte_at >= float(w_curr["stall_timeout_sec"]):
-                            turn.reason = f"stalled: no output for {w_curr['stall_timeout_sec']}s"
+                        elif idle >= stall_lim:
+                            turn.reason = f"stalled: no semantic output for {w_curr['stall_timeout_sec']}s"
+                        elif not turn.stall_warned and stall_lim > 0 and idle >= 0.5 * stall_lim:
+                            turn.stall_warned = True
+                            logger.warning("worker %s stalling: idle %.1fs (>= 50%% of %ss)", name, idle, stall_lim)
+                            _alert(store, "stall-warning", f"worker {name} idle {int(idle)}s (>= 50% of {stall_lim:g}s stall timeout)", turn.req.worker_token)
                     if turn.reason:
                         dead, turn.term_sent_at = _reap_pgid_step(turn.proc.pid, turn.proc, turn.term_sent_at, now, kill_grace_sec)
                         if not dead:
@@ -698,7 +733,8 @@ def run_supervisor_loop(
                         t0 = clock()
                         active[w_name] = turn = _ActiveTurn(
                             req=req, adapter=adapter, proc=proc, started_at=t0, before_turn_count=int(w["turn_count"]),
-                            turn_no=int(w["turn_count"]) + 1, turn_start_seq=int(w["turn_start_seq"]), last_byte_at=t0,
+                            turn_no=int(w["turn_count"]) + 1, turn_start_seq=int(w["turn_start_seq"]),
+                            last_byte_at=t0, last_event_at=t0,
                         )
                         turn.log = _open_turn_log(sdir, w_name, turn.turn_no)
                     except (PermissionError, ValueError, OSError, BaseException) as exc:

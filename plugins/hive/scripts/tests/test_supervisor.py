@@ -28,16 +28,19 @@ from hivectl import (
     get_adapter,
     run_supervisor_loop,
 )
+from hivectl.adapters import StreamEvent
 from hivectl.capacity import CapacityProfile, register_swarm_db
 from hivectl.supervisor import (
     _SecureRotatingFileHandler,
     _has_pending_work,
     _is_pgid_alive,
     _is_pid_alive,
+    _is_semantic_event,
     _reap_pgid_step,
     logger as sup_logger,
     reap_killing_once,
 )
+from hivectl.watch import _format_human_watch
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -700,9 +703,12 @@ class TestSupervisor(unittest.TestCase):
         pid, w = self._hang_run(stall_timeout_sec=3.0)
         self.assertFalse(_is_pid_alive(pid))
         self.assertEqual(w["state"], "stopped")
-        (a,) = self._alerts()
-        self.assertTrue(a["body"].startswith("[circuit-breaker]") and "stalled" in a["body"])
-        self.assertEqual(a["mentions"], ["coordinator"])
+        alerts = self._alerts()
+        self.assertEqual(len(alerts), 2)
+        self.assertTrue(alerts[0]["body"].startswith("[stall-warning]"))
+        self.assertEqual(alerts[0]["mentions"], ["coordinator"])
+        self.assertTrue(alerts[1]["body"].startswith("[circuit-breaker]") and "stalled" in alerts[1]["body"])
+        self.assertEqual(alerts[1]["mentions"], ["coordinator"])
 
     def test_per_worker_timeout_no_900(self) -> None:
         pid, w = self._hang_run(timeout_sec=2.0)
@@ -1196,6 +1202,76 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(sorted(seen_states.values()), ["waiting", "working"])
         self.assertEqual(self.store.get_worker("w1")["turn_count"], 1)  # type: ignore[index]
         self.assertEqual(self.store.get_worker("w2")["turn_count"], 1)  # type: ignore[index]
+
+    def test_cuj6_semantic_stall_warning_throttle_fallback_and_watch_badge(self) -> None:
+        # Semantic classifier: raw noise=False; init/text/tool_use/tool_result/result + raw user tool_result=True
+        self.assertFalse(_is_semantic_event(StreamEvent("raw", {"type": "ping"})))
+        self.assertTrue(_is_semantic_event(StreamEvent("tool_result", {})))
+        self.assertTrue(_is_semantic_event(StreamEvent("raw", {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}})))
+
+        # Stream worker emitting only raw noise hits 50% [stall-warning] once then 100% stall kill
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("w-noise", "noisy hang", stall_timeout_sec=4.0)
+        pidf, now = self.root / "noise.pid", [10.0]
+        fac = self._stream_stub(
+            f"Path({str(pidf)!r}).write_text(str(os.getpid()))\n"
+            f"for _ in range(200):\n    emit({{'type':'ping'}})\n    time.sleep(0.01)\n"
+        )
+
+        def sleep_tick(_: float) -> None:
+            now[0] += 1.0 if pidf.exists() else 0.0
+            time.sleep(0.02)
+
+        run_supervisor_loop(
+            self.swarm_dir, idle_timeout_sec=0.5, tick_sec=0.01, kill_grace_sec=1.0,
+            adapter_factory=fac, clock=lambda: now[0], sleep=sleep_tick,
+        )
+        alerts = self._alerts()
+        warns = [a for a in alerts if a["body"].startswith("[stall-warning]")]
+        cbs = [a for a in alerts if a["body"].startswith("[circuit-breaker]") and "stalled" in a["body"]]
+        self.assertEqual((len(warns), len(cbs)), (1, 1))
+        self.assertEqual(warns[0]["mentions"], ["coordinator"])
+        self.assertEqual(self.store.get_worker("w-noise")["last_event_at"], "")  # type: ignore[index]
+
+        # Throttled last_event_at (~5s): two rapid semantic events within 1s trigger only 1 last_event_at DB write
+        self.store.add_worker("w-sem", "semantic worker", stall_timeout_sec=60.0)
+        fac_sem = self._stream_stub(
+            "emit({'type':'system','subtype':'init','session_id':'s-sem'})\n"
+            "emit({'type':'assistant','message':{'content':[{'type':'text','text':'hi'}]}})\n"
+            "emit({'type':'result','result':'ok'})\n"
+        )
+        orig_update = SwarmStore.update_worker_session
+        ev_writes: list[str] = []
+
+        def spy_update(st_self: SwarmStore, name: str, *a: object, **kw: object) -> dict:
+            if name == "w-sem" and kw.get("last_event_at"):
+                ev_writes.append(str(kw["last_event_at"]))
+            return orig_update(st_self, name, *a, **kw)  # type: ignore[arg-type]
+
+        with mock.patch.object(SwarmStore, "update_worker_session", autospec=True, side_effect=spy_update):
+            run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac_sem)
+        self.assertEqual(len(ev_writes), 1)
+        self.assertTrue(bool(self.store.get_worker("w-sem")["last_event_at"]))  # type: ignore[index]
+
+        # watch.py displays idle=<N>s and [STALLING] badge at >=50% stall_timeout_sec
+        base_now = datetime(2026, 12, 4, 12, 2, 0, tzinfo=timezone.utc)
+        snap = {
+            "meta": {"swarm_id": "default", "title": "demo", "rate_limited_at": ""},
+            "head_seq": 1,
+            "workers": [
+                {"name": "w-ok", "state": "working", "runner": "claude", "model": "sonnet", "turn_count": 1,
+                 "last_activity_at": "2026-12-04T12:01:50Z", "last_event_at": "2026-12-04T12:01:50Z",
+                 "turn_started_at": "2026-12-04T12:00:00Z", "stall_timeout_sec": 180.0, "last_error": ""},
+                {"name": "w-st", "state": "working", "runner": "claude", "model": "sonnet", "turn_count": 1,
+                 "last_activity_at": "2026-12-04T12:01:55Z", "last_event_at": "2026-12-04T12:00:20Z",
+                 "turn_started_at": "2026-12-04T12:00:00Z", "stall_timeout_sec": 180.0, "last_error": ""},
+            ],
+            "usage_totals": {}, "log_tails": {}, "messages": [],
+        }
+        rendered = _format_human_watch(snap, now=base_now)
+        self.assertIn("w-ok: working (claude/sonnet) turns=1 last_activity=2026-12-04T12:01:50Z idle=10s", rendered)
+        self.assertNotIn("w-ok: working (claude/sonnet) turns=1 last_activity=2026-12-04T12:01:50Z idle=10s [STALLING]", rendered)
+        self.assertIn("w-st: working (claude/sonnet) turns=1 last_activity=2026-12-04T12:01:55Z idle=100s [STALLING]", rendered)
 
 
 if __name__ == "__main__":
