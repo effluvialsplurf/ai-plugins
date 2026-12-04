@@ -1,0 +1,53 @@
+# Epic Ledger: Plugin Audit Hardening
+
+Read this file first after compaction or when dispatching/merging any slice. Keep total file ≤150 lines.
+
+- **Epic Slug:** `plugin-audit-hardening`
+- **Integration Branch:** `epic/plugin-audit-hardening` (branched from `main` @ `e73d5b7`)
+- **Design Suite:** `docs/designs/plugin-audit-hardening/{design.md,tech-plan.md,spec.md}` (Approved, ~19.5m read)
+- **Quiet Gate:** `tools/gate.sh` (fast: `tools/gate.sh --fast`)
+- **Project Rigor Rules:** Pure Python 3.9+ stdlib; additive backward-compatible CLI/MCP/schema (v3→v4); pass `tools/check_agnostic.py` & `tools/test_agnostic_skills.py`; zero `.swarm/` migration code; every slice ≤3 `feat` commits & ≤600 LOC (incl. tests); strict cross-vendor Stage 5 review (`Gemini` built → `claude-sub/claude-opus-5-5` reviewed).
+
+## 1. Epic Goal & Locked Design Rulings
+
+| ID | Ruling | Rationale |
+|---|---|---|
+| E1 | **Wave 0 prep:** Bump `hive` (0.5.0), `lean-runbook` (0.5.0), `deep-review` (0.3.3), `build-loop` (0.3.3) once on `epic/plugin-audit-hardening` before Wave 1 forks. | Prevents parallel Wave 1–4 manifest conflicts under `tools/gate.sh --fast`. |
+| E2 | Enforce `ADR-1`, `ADR-2`, `INV-1`, `INV-2`; drop `.swarm/` migration code completely. | Eliminates SQLite lock contention & stale schema errors without unneeded legacy migration. |
+| E3 | Enforce `ADR-3`, `INV-3`, `INV-4` (ref-based `[review-warning]`, never wall-clock `turn_started_at`; Review SPA hides 0-output & killed + priority sort selector). | Eliminates off-by-one cursor misses, silent 0-byte diffs, and noisy Review tab. |
+| E4 | Enforce `ADR-4`, `ADR-5`, `INV-5..8` (single `supervisor.lock` reaper; host `flock` at `add` & claim; single `workers.max_turns` in wake/claim/finish; `consecutive_crashes<2`; ~5s throttled `last_event_at`). | Prevents VM crashes, double-reap races, orphan crash loops, and unlogged stalls. |
+| E5 | Enforce `ADR-6`, `ADR-7`, `INV-9`, `INV-10` (core docs agnostic for `check_agnostic.py`; backfill-indexed `active-gates/` zero-Python hook with zero bash grep; zero-manual-steps rubrics). | Persists prefs across compactions with zero idle hook overhead and zero tamper-gate bypass. |
+
+## 2. Shared Contracts Registry (Already Merged into `epic/<epic-slug>`)
+*(Entries marked `(planned)` until the owning slice merges into `epic/plugin-audit-hardening`.)*
+
+- `(planned SLICE-1)` `plugins/hive/scripts/hivectl/store.py` — `CURRENT_SCHEMA_VERSION=4`; v4 cols (`kill_force`, `max_turns`, `consecutive_crashes`, `last_event_at`, `capture_source`, `warning`); `SwarmStore(readonly=)` (WAL `CANTOPEN` + v3 upgrade fallback); `migrate_all(busy_timeout_ms=1500)`; `mark_killing(force=)`; `mark_stopped(preserve_seq=, inc_crash=)`.
+- `(planned SLICE-1)` `plugins/hive/scripts/hivectl/ui.py` — `open_readonly_db` aligned to `CURRENT_SCHEMA_VERSION`; `build_reviews()` adds `updated_at`, `capture_source`, `warning`.
+- `(planned SLICE-3)` `plugins/lean-runbook/skills/lean-runbook/scripts/{pre-tool-use.sh,runbook.py}` — backfill-indexed `active-gates/<repo_hash>` zero-Python hook + `SessionStart` pref injection (`orchestration_tool`, `review_policy`).
+- `(planned SLICE-2)` `plugins/hive/scripts/hivectl/{capacity,config,worktree}.py` — `CapacityProfile`, `profile_capacity()`, `admission_lock()`, `check_admission()`, `apply_preset()`, `create_v2(..., mode="inherit", branch=b)`, `count_hive_worktrees()`.
+- `(planned SLICE-4)` `plugins/hive/scripts/hivectl/{supervisor,watch}.py` — rotating `0600` `O_NOFOLLOW` `supervisor.log`, single `supervisor.lock` reaper honoring `kill_force`, crash-loop cap, host-locked claim, throttled semantic stall + 50% `[stall-warning]`, `watch` `idle=` badge.
+- `(planned SLICE-5)` `plugins/hive/scripts/hivectl/{review_capture,ui_spa}.py` — branch fallback + deterministic ref `[review-warning]`, Review SPA `hasReviewOutput`, `S.showKilled`, `sortReviewWorkers` (`priority|recent|changes|name`).
+- `(planned SLICE-6)` `plugins/hive/scripts/hivectl/cli.py`, `plugins/hive/hooks/hooks.json` — dual parent parser, `--after-seq`/`next_since`, `migrate-db` `SessionStart` hook, `--preset`, admission, kill reap.
+- `(planned SLICE-8)` `plugins/hive/scripts/hivectl/mcp_server.py` — MCP `after_seq`/`next_since`/`head_seq`, admission, kill reap, `inherit --branch`.
+
+## 3. Slice Board (≤3 `feat` commits / ≤600 LOC per slice)
+
+| # | Slice Slug | Worker | Wave | Status | Est. Size | Depends On | Builder / Reviewer | Branch |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `hive-sqlite-v4-migrate` | `slice-sqlite-v4` | W1 | Queued | 2c / ~380 LOC | W0 | `gemini-4-neon-medium` / `claude-sub/opus` | `slice/hive-sqlite-v4-migrate` |
+| 3 | `runbook-hook-fastpath` | `slice-hook-fast` | W1 | Queued | 2c / ~300 LOC | W0 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/runbook-hook-fastpath` |
+| 2 | `hive-capacity-config-worktree` | `slice-cap-cfg` | W2 | Queued | 3c / ~460 LOC | #1 | `gemini-4-neon-medium` / `claude-sub/opus` | `slice/hive-capacity-config-worktree` |
+| 4 | `hive-supervisor-resilience` | `slice-sup-res` | W3 | Queued | 3c / ~480 LOC | #1, #2 | `gemini-4-neon-medium` / `claude-sub/opus` | `slice/hive-supervisor-resilience` |
+| 5 | `hive-review-capture-ui` | `slice-rev-ui` | W3 | Queued | 3c / ~440 LOC | #1, #2 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/hive-review-capture-ui` |
+| 7 | `skills-mcp-first-review-premise` | `slice-skills` | W3 | Queued | 2c / ~260 LOC | #2, #3 | `gemini-4-carbon-medium` / `claude-sub/opus` | `slice/skills-mcp-first-review-premise` |
+| 6 | `hive-cli-ergonomics-hooks` | `slice-cli-hooks` | W4 | Queued | 3c / ~420 LOC | #1,#2,#4,#5 | `gemini-4-neon-medium` / `claude-sub/opus` | `slice/hive-cli-ergonomics-hooks` |
+| 8 | `hive-mcp-ergonomics` | `slice-mcp` | W4 | Queued | 2c / ~340 LOC | #1,#2,#4,#5 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/hive-mcp-ergonomics` |
+
+## 4. Unforeseen Work / Discovery Inbox
+
+| ID | From Slice | Discovery / Unexpected Coupling | Disposition |
+|---|---|---|---|
+| — | — | *(none yet)* | — |
+
+## 5. Merge & Verification Log
+- `2026-12-04` initialized `epic/plugin-audit-hardening` from `main` (`e73d5b7`) with Wave 0 version bumps (`hive` 0.5.0, `lean-runbook` 0.5.0, `deep-review` 0.3.3, `build-loop` 0.3.3).
