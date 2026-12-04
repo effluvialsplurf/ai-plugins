@@ -21,9 +21,9 @@ Read this file first after compaction or when dispatching/merging any slice. Kee
 ## 2. Shared Contracts Registry (Already Merged into `epic/<epic-slug>`)
 *(Entries marked `(planned)` until the owning slice merges into `epic/plugin-audit-hardening`.)*
 
-- `(planned SLICE-1)` `plugins/hive/scripts/hivectl/store.py` — `CURRENT_SCHEMA_VERSION=4`; v4 cols (`kill_force`, `max_turns`, `consecutive_crashes`, `last_event_at`, `capture_source`, `warning`); `SwarmStore(readonly=)` (WAL `CANTOPEN` + v3 upgrade fallback); `migrate_all(busy_timeout_ms=1500)`; `mark_killing(force=)`; `mark_stopped(preserve_seq=, inc_crash=)`.
-- `(planned SLICE-1)` `plugins/hive/scripts/hivectl/ui.py` — `open_readonly_db` aligned to `CURRENT_SCHEMA_VERSION`; `build_reviews()` adds `updated_at`, `capture_source`, `warning`.
-- `(planned SLICE-3)` `plugins/lean-runbook/skills/lean-runbook/scripts/{pre-tool-use.sh,runbook.py}` — backfill-indexed `active-gates/<repo_hash>` zero-Python hook + `SessionStart` pref injection (`orchestration_tool`, `review_policy`).
+- `plugins/hive/scripts/hivectl/store.py` — `CURRENT_SCHEMA_VERSION=4`; `VALID_CAPTURE_SOURCES`; v4 cols (`kill_force`, `max_turns`, `consecutive_crashes`, `last_event_at`, `capture_source`, `warning`); `SwarmStore(readonly=, busy_timeout_ms=15000)` (WAL `CANTOPEN` + v3 upgrade fallback); `migrate_all(hive_root, busy_timeout_ms=1500)`; `add_worker(max_turns=)`; `mark_killing(force=)`; `mark_stopped(preserve_seq=, inc_crash=)`; `complete_turn` resets `consecutive_crashes=0`; `claim_runnable_workers` uses `COALESCE(NULLIF(w.max_turns,0), meta.max_turns)` (merged in `SLICE-1`).
+- `plugins/hive/scripts/hivectl/ui.py` — `open_readonly_db` aligned to `CURRENT_SCHEMA_VERSION=4` with WAL `CANTOPEN` fallback; `build_reviews()` adds `updated_at`, `capture_source`, `warning` (merged in `SLICE-1`).
+- `plugins/lean-runbook/skills/lean-runbook/scripts/{pre-tool-use.sh,runbook.py}` — backfill-indexed `active-gates/<repo_hash>` keyed on `state.get("active", True)` (fail-closed write order) + zero-grep `pre-tool-use.sh` + `SessionStart` validated pref injection (`VALID_ORCHESTRATION_TOOLS`, `VALID_REVIEW_POLICIES`) (merged in `SLICE-3`).
 - `(planned SLICE-2)` `plugins/hive/scripts/hivectl/{capacity,config,worktree}.py` — `CapacityProfile`, `profile_capacity()`, `admission_lock()`, `check_admission()`, `apply_preset()`, `create_v2(..., mode="inherit", branch=b)`, `count_hive_worktrees()`.
 - `(planned SLICE-4)` `plugins/hive/scripts/hivectl/{supervisor,watch}.py` — rotating `0600` `O_NOFOLLOW` `supervisor.log`, single `supervisor.lock` reaper honoring `kill_force`, crash-loop cap, host-locked claim, throttled semantic stall + 50% `[stall-warning]`, `watch` `idle=` badge.
 - `(planned SLICE-5)` `plugins/hive/scripts/hivectl/{review_capture,ui_spa}.py` — branch fallback + deterministic ref `[review-warning]`, Review SPA `hasReviewOutput`, `S.showKilled`, `sortReviewWorkers` (`priority|recent|changes|name`).
@@ -34,9 +34,9 @@ Read this file first after compaction or when dispatching/merging any slice. Kee
 
 | # | Slice Slug | Worker | Wave | Status | Est. Size | Depends On | Builder / Reviewer | Branch |
 |---|---|---|---|---|---|---|---|---|
-| 1 | `hive-sqlite-v4-migrate` | `slice-sqlite-v4` | W1 | Queued | 2c / ~380 LOC | W0 | `gemini-4-neon-medium` / `claude-sub/opus` | `slice/hive-sqlite-v4-migrate` |
-| 3 | `runbook-hook-fastpath` | `slice-hook-fast` | W1 | Queued | 2c / ~300 LOC | W0 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/runbook-hook-fastpath` |
-| 2 | `hive-capacity-config-worktree` | `slice-cap-cfg` | W2 | Queued | 3c / ~460 LOC | #1 | `gemini-4-neon-medium` / `claude-sub/opus` | `slice/hive-capacity-config-worktree` |
+| 1 | `hive-sqlite-v4-migrate` | `slice-sqlite-v4` | W1 | **Merged** | 2c / +467/-51 | W0 | `gemini-4-neon-medium` / `claude-sub/claude-sonnet-5-5` | `slice/hive-sqlite-v4-migrate` |
+| 3 | `runbook-hook-fastpath` | `slice-hook-fast` | W1 | **Merged** | 2c+fix / +318/-16 | W0 | `gemini-4-hydrogen-medium` / `claude-sub/claude-opus-5-5` | `slice/runbook-hook-fastpath` |
+| 2 | `hive-capacity-config-worktree` | `slice-cap-cfg` | W2 | **Building** | 3c / ~460 LOC | #1 | `gemini-4-neon-medium` / `claude-sub/claude-sonnet-5-5` | `slice/hive-capacity-config-worktree` |
 | 4 | `hive-supervisor-resilience` | `slice-sup-res` | W3 | Queued | 3c / ~480 LOC | #1, #2 | `gemini-4-neon-medium` / `claude-sub/opus` | `slice/hive-supervisor-resilience` |
 | 5 | `hive-review-capture-ui` | `slice-rev-ui` | W3 | Queued | 3c / ~440 LOC | #1, #2 | `gemini-4-hydrogen-medium` / `claude-sub/opus` | `slice/hive-review-capture-ui` |
 | 7 | `skills-mcp-first-review-premise` | `slice-skills` | W3 | Queued | 2c / ~260 LOC | #2, #3 | `gemini-4-carbon-medium` / `claude-sub/opus` | `slice/skills-mcp-first-review-premise` |
@@ -51,3 +51,5 @@ Read this file first after compaction or when dispatching/merging any slice. Kee
 
 ## 5. Merge & Verification Log
 - `2026-12-04` initialized `epic/plugin-audit-hardening` from `main` (`e73d5b7`) with Wave 0 version bumps (`hive` 0.5.0, `lean-runbook` 0.5.0, `deep-review` 0.3.3, `build-loop` 0.3.3).
+- `2026-12-04` `#3` `runbook-hook-fastpath` (`1414590`, `19147f2`, `bf5ebc8`) | Builder: `gemini-4-hydrogen-medium` | Reviewer: `claude-sub/claude-opus-5-5` | Gate: PASS (`295 tests`)
+- `2026-12-04` `#1` `hive-sqlite-v4-migrate` (`cc9c5af`, `fe83ed2`) | Builder: `gemini-4-neon-medium` | Reviewer: `claude-sub/claude-sonnet-5-5` | Gate: PASS (`295 tests`)
