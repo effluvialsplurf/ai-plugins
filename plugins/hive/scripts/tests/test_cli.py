@@ -1585,6 +1585,55 @@ class TestCli(unittest.TestCase):
                 self.assertEqual(c, 0, f"{argv}: {err}")
                 self.assertTrue(ro_calls and all(ro_calls), f"Expected readonly=True for {argv}, got {ro_calls}")
 
+    def test_migrate_db_subcommand_and_session_start_hook(self) -> None:
+        import sqlite3
+
+        # Absent .hive/ exits 0 cleanly (quiet stdout when non-JSON)
+        c, out, err = self._run_cli(["migrate-db", "--cwd", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(out.strip(), "")
+
+        # Seed a v3 DB, a busy v3 DB, and a corrupt DB
+        self._run_cli(["init", "--swarm", "s_ok", "--repo", str(self.repo)])
+        self._run_cli(["init", "--swarm", "s_busy", "--repo", str(self.repo)])
+        for sid in ("s_ok", "s_busy"):
+            conn = sqlite3.connect(str(self.repo / ".hive" / sid / "board.db"))
+            conn.execute("PRAGMA user_version = 3")
+            conn.commit()
+            conn.close()
+        corrupt_dir = self.repo / ".hive" / "s_bad"
+        corrupt_dir.mkdir(parents=True, exist_ok=True)
+        (corrupt_dir / "board.db").write_bytes(b"not a sqlite database")
+
+        # Hold write lock on s_busy so it is skipped_busy
+        busy_conn = sqlite3.connect(str(self.repo / ".hive" / "s_busy" / "board.db"), isolation_level=None)
+        busy_conn.execute("BEGIN EXCLUSIVE")
+        try:
+            c, out, err = self._run_cli(["migrate-db", "--cwd", str(self.repo), "--busy-timeout-ms", "50", "--json"])
+            self.assertEqual(c, 1)
+            res = json.loads(out)
+            self.assertEqual(res["migrated"], ["s_ok"])
+            self.assertEqual(res["skipped_busy"], ["s_busy"])
+            self.assertEqual([f["swarm"] for f in res["failed"]], ["s_bad"])
+            self.assertIn("s_bad", err)
+
+            # --best-effort exits 0 even with corrupt DB (for SessionStart hook)
+            c2, out2, err2 = self._run_cli(["migrate-db", "--cwd", str(self.repo), "--busy-timeout-ms", "50", "--best-effort", "--json"])
+            self.assertEqual(c2, 0)
+            self.assertEqual(json.loads(out2)["skipped_current"], ["s_ok"])
+            self.assertIn("s_bad", err2)
+        finally:
+            busy_conn.execute("ROLLBACK")
+            busy_conn.close()
+
+        # Verify hooks.json structure & command
+        hooks_path = Path(__file__).resolve().parents[2] / "hooks" / "hooks.json"
+        hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        entries = hooks_data["hooks"]["SessionStart"][0]["hooks"]
+        self.assertEqual(entries[0]["type"], "command")
+        self.assertIn('hivectl" migrate-db --cwd "$PWD" --busy-timeout-ms 1500', entries[0]["command"])
+        self.assertEqual(entries[0]["timeout"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

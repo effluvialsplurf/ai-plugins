@@ -11,7 +11,7 @@ from .config import (
     ROLES, _deep_merge, _normalize_layer, _read_layer, default_config, load_config, preflight_runner,
     resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
-from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, validate_ident
+from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, migrate_all, validate_ident
 from .supervisor import _capture_review_best_effort, _has_pending_work, _is_pid_alive, _kill_turn_no, _signal_pgid, ensure_supervisor, run_supervisor_loop
 from .ui import list_swarms, open_readonly_db, serve_ui
 from .watch import run_watch
@@ -280,6 +280,9 @@ def build_parser() -> argparse.ArgumentParser:
             ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),
             ("--kill-grace", {"type": float, "default": 3.0}))
     add_sub("mcp", ("--agent", {"default": None}), ("--role", {"choices": ["coordinator", "worker"], "default": None}))
+    add_sub("migrate-db", ("--cwd", {"default": None}),
+            ("--busy-timeout-ms", {"type": int, "default": 1500, "dest": "busy_timeout_ms"}),
+            ("--best-effort", {"action": "store_true", "default": False, "dest": "best_effort"}))
     return p
 
 
@@ -473,11 +476,29 @@ def _dispatch(args: argparse.Namespace) -> int:
     swarm_id = arg_swarm if arg_swarm is not None else (_env("SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
-    if worker_mode and cmd in ("init", "list", "model", "title", "supervise", "config", "resume", "ui", "watch", "wait"):
+    if worker_mode and cmd in ("init", "list", "model", "title", "supervise", "config", "resume", "ui", "watch", "wait", "migrate-db"):
         raise PermissionError(f"Worker role cannot execute `hivectl {cmd}`")
 
     if cmd == "config":
         return _handle_config(args, as_json)
+
+    if cmd == "migrate-db":
+        base_cwd = Path(args.cwd).expanduser() if args.cwd else None
+        repo_root = resolve_repo_root(arg_repo, cwd=base_cwd)
+        res = migrate_all(repo_root / ".hive", busy_timeout_ms=args.busy_timeout_ms)
+        _emit(
+            res, as_json,
+            lambda d: print(
+                f"migrated={len(d['migrated'])} skipped_current={len(d['skipped_current'])} "
+                f"skipped_busy={len(d['skipped_busy'])} failed={len(d['failed'])}",
+                flush=True,
+            ) if (d["migrated"] or d["skipped_busy"]) else None,
+        )
+        if res["failed"]:
+            for item in res["failed"]:
+                print(f"warning: migrate-db failed for {item['swarm']}: {item['error']}", file=sys.stderr)
+            return 0 if args.best_effort else 1
+        return 0
 
     if cmd == "models":
         if arg_repo is not None:
