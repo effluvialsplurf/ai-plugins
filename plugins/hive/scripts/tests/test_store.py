@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hivectl import SwarmStore, parse_mentions, validate_ident
+from hivectl.store import CURRENT_SCHEMA_VERSION, migrate_all
 
 
 class TestSwarmStore(unittest.TestCase):
@@ -391,7 +395,7 @@ class TestSwarmStore(unittest.TestCase):
 
         with SwarmStore(v1_db) as st:
             ver = st._conn().execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(ver, 3)
+            self.assertEqual(ver, CURRENT_SCHEMA_VERSION)
             self.assertEqual(st.get_meta()["supervisor_version"], 1)
             self.assertEqual(st.inspect_worker("old-w")["usage_totals"]["input_tokens"], 160)
             # Verify v1 CHECK constraints still enforced after additive migration
@@ -615,7 +619,7 @@ class TestSwarmStore(unittest.TestCase):
 
         with SwarmStore(v2_db) as st:
             c = st._conn()
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
             w_cols = {r["name"] for r in c.execute("PRAGMA table_info(workers)").fetchall()}
             self.assertTrue({"parent_worker", "role", "task_summary", "base_sha"}.issubset(w_cols))
             self.assertNotIn("team_id", w_cols)
@@ -731,6 +735,218 @@ class TestSwarmStore(unittest.TestCase):
             self.store.add_review_flag("bld-1", "rev-1", "warn", "bad range", line_start=10, line_end=5)
         with self.assertRaises(ValueError):
             self.store.add_review_flag("unknown-w", "rev-1", "warn", "missing worker")
+
+    def test_v4_schema_fields_max_turns_kill_force_crash_and_snapshot_meta(self) -> None:
+        self.assertEqual(CURRENT_SCHEMA_VERSION, 4)
+        self.store.init_swarm("default", str(self.root), max_turns=2)
+        mgr = self.store.add_worker("mgr-1", "manage epic", role="manager", max_turns=4)
+        bld = self.store.add_worker("bld-1", "build slice", max_turns=0)
+        self.assertEqual((mgr["max_turns"], bld["max_turns"]), (4, 0))
+        self.assertEqual((mgr["kill_force"], mgr["consecutive_crashes"], mgr["last_event_at"]), (0, 0, ""))
+        with self.assertRaises(ValueError):
+            self.store.add_worker("bad-mt", "task", max_turns=-1)
+        with self.assertRaises(ValueError):
+            self.store.add_worker("bad-mt-bool", "task", max_turns=True)  # type: ignore[arg-type]
+
+        # Per-worker max_turns=4 overrides meta.max_turns=2; max_turns=0 falls back to meta.max_turns=2
+        for turn in range(1, 5):
+            if turn > 1:
+                self.store.post_message("coordinator", f"@mgr-1 @bld-1 turn {turn}")
+            claimed = {w["name"]: w for w in self.store.claim_runnable_workers()}
+            if turn <= 2:
+                self.assertEqual(set(claimed), {"mgr-1", "bld-1"})
+            else:
+                self.assertEqual(set(claimed), {"mgr-1"})
+            for wn, cw in claimed.items():
+                self.store.complete_turn(wn, delivered_max_seq=cw["delivered_max_seq"])
+        self.store.post_message("coordinator", "@mgr-1 @bld-1 after caps")
+        self.assertEqual(self.store.claim_runnable_workers(), [])
+
+        # mark_stopped(preserve_seq, inc_crash) + complete_turn resets consecutive_crashes
+        w_cr = self.store.add_worker("crash-w", "may crash")
+        c1 = [w for w in self.store.claim_runnable_workers() if w["name"] == "crash-w"][0]
+        s1 = self.store.mark_stopped("crash-w", delivered_max_seq=c1["delivered_max_seq"], error="die1", preserve_seq=True, inc_crash=True)
+        self.assertEqual((s1["last_seen_seq"], s1["consecutive_crashes"]), (0, 1))
+        c2 = [w for w in self.store.claim_runnable_workers() if w["name"] == "crash-w"][0]
+        done = self.store.complete_turn("crash-w", delivered_max_seq=c2["delivered_max_seq"])
+        self.assertEqual(done["consecutive_crashes"], 0)
+        up = self.store.update_worker_session("crash-w", last_event_at="2026-12-04T12:00:00Z")
+        self.assertEqual(up["last_event_at"], "2026-12-04T12:00:00Z")
+
+        # kill_force is sticky (0 -> 1 -> stays 1 even if called with force=False)
+        self.assertEqual(self.store.mark_killing("crash-w", force=False)["kill_force"], 0)
+        self.assertEqual(self.store.mark_killing("crash-w", force=True)["kill_force"], 1)
+        self.assertEqual(self.store.mark_killing("crash-w", force=False)["kill_force"], 1)
+
+        # record_review_snapshot capture_source + warning validation
+        snap = self.store.record_review_snapshot("bld-1", 1, capture_source="branch_fallback", warning="0-byte diff")
+        self.assertEqual((snap["capture_source"], snap["warning"]), ("branch_fallback", "0-byte diff"))
+        with self.assertRaises(ValueError):
+            self.store.record_review_snapshot("bld-1", 2, capture_source="invalid_src")
+
+    def test_readonly_mode_closed_wal_v3_upgrade_and_ro_fs_degradation(self) -> None:
+        # 1. Fresh v4 DB: write-open skips _migrate; RO mode runs 0 write-tx and rejects writes
+        self.store.init_swarm("default", str(self.root), title="RO Test")
+        self.store.add_worker("w1", "task")
+        self.store.close()
+        from unittest.mock import patch
+        with patch.object(SwarmStore, "_migrate", side_effect=AssertionError("should skip _migrate on v4")):
+            with SwarmStore(self.db_path, readonly=False) as rw_v4:
+                self.assertEqual(rw_v4.get_meta()["title"], "RO Test")
+        # Simulate closed WAL (no -shm / -wal files) -> RO open must succeed without CANTOPEN
+        for ext in ("-shm", "-wal"):
+            p = Path(f"{self.db_path}{ext}")
+            if p.exists():
+                p.unlink()
+        with SwarmStore(self.db_path, readonly=True) as ro:
+            self.assertEqual(ro.get_meta()["title"], "RO Test")
+            self.assertEqual(ro.read_board()["head_seq"], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                ro.post_message("coordinator", "blocked write")
+
+        # 2. v3 DB opened readonly=True auto-upgrades when writable
+        v3_db = self.root / ".hive" / "v3auto" / "board.db"
+        v3_db.parent.mkdir(parents=True, exist_ok=True)
+        with SwarmStore(v3_db) as st:
+            st.init_swarm("v3auto", str(self.root))
+            st.add_worker("w-v3", "task")
+        c = sqlite3.connect(str(v3_db))
+        c.execute("PRAGMA user_version = 3"); c.commit(); c.close()
+        with SwarmStore(v3_db, readonly=True) as ro_v3:
+            self.assertEqual(ro_v3._conn().execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
+            self.assertEqual(ro_v3.list_workers()[0]["name"], "w-v3")
+
+        # 3. v3 DB on read-only file/dir degrades gracefully on readonly=True without crashing
+        ro_dir = self.root / ".hive" / "v3rofs"
+        ro_dir.mkdir(parents=True, exist_ok=True)
+        ro_db = ro_dir / "board.db"
+        c2 = sqlite3.connect(str(ro_db))
+        c2.executescript(
+            """
+            CREATE TABLE meta (id INTEGER PRIMARY KEY, swarm_id TEXT NOT NULL, title TEXT DEFAULT '', repo_root TEXT NOT NULL);
+            CREATE TABLE workers (name TEXT PRIMARY KEY, runner TEXT NOT NULL, state TEXT NOT NULL,
+              workspace_mode TEXT NOT NULL, workspace_path TEXT NOT NULL, permission_mode TEXT NOT NULL,
+              worker_token TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
+              body TEXT NOT NULL, mentions_json TEXT NOT NULL, created_at TEXT NOT NULL);
+            INSERT INTO meta VALUES (1, 'v3rofs', 'ROFS', '/tmp');
+            INSERT INTO workers VALUES ('w-ro', 'claude', 'waiting', 'inherit', '/tmp', 'readonly', 'tok', '2026-12-04T00:00:00Z');
+            PRAGMA user_version = 3;
+            """
+        )
+        c2.close()
+        os.chmod(ro_db, 0o444)
+        os.chmod(ro_dir, 0o555)
+        try:
+            with SwarmStore(ro_db, readonly=True) as ro_fs:
+                self.assertEqual(ro_fs.get_meta()["swarm_id"], "v3rofs")
+                self.assertEqual(ro_fs.list_workers()[0]["name"], "w-ro")
+        finally:
+            os.chmod(ro_dir, 0o755)
+            os.chmod(ro_db, 0o644)
+
+    def test_write_tx_jittered_retry_under_held_lock(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        blocker = sqlite3.connect(str(self.db_path), isolation_level=None, check_same_thread=False)
+        blocker.execute("BEGIN IMMEDIATE")
+        def release_soon() -> None:
+            time.sleep(0.18)
+            blocker.execute("COMMIT")
+            blocker.close()
+        t = threading.Thread(target=release_soon)
+        t.start()
+        try:
+            with SwarmStore(self.db_path, busy_timeout_ms=10) as st:
+                msg = st.post_message("coordinator", "retried post")
+                self.assertEqual(msg["body"], "retried post")
+        finally:
+            t.join(timeout=5.0)
+
+    def test_15_concurrent_processes_read_write_zero_lock_errors(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        self.store.add_worker("w1", "stress brief")
+        self.store.close()
+        pkg_parent = str(Path(__file__).resolve().parents[1])
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from hivectl.store import SwarmStore; "
+            "db, idx = sys.argv[2], int(sys.argv[3]); "
+            "ro = (idx % 3 != 0)\n"
+            "with SwarmStore(db, readonly=ro) as st:\n"
+            "  for j in range(3):\n"
+            "    if ro:\n"
+            "      b = st.read_board(limit=5)\n"
+            "      assert b['head_seq'] >= 1\n"
+            "    else:\n"
+            "      st.post_message('coordinator', f'p{idx}-{j}')\n"
+        )
+        procs = [
+            subprocess.Popen([sys.executable, "-c", script, pkg_parent, str(self.db_path), str(i)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for i in range(15)
+        ]
+        failures = []
+        for p in procs:
+            _, err = p.communicate(timeout=30)
+            if p.returncode != 0:
+                failures.append((p.returncode, err))
+        self.assertEqual(failures, [])
+        with SwarmStore(self.db_path, readonly=True) as ro:
+            # 1 brief + 5 writer processes * 3 messages = 16
+            self.assertEqual(ro.read_board()["head_seq"], 16)
+
+    def test_migrate_all_valid_v4_busy_and_corrupt_isolation(self) -> None:
+        hive_root = self.root / ".hive-mig"
+        # 1. Valid v3 DB
+        d_v3 = hive_root / "s-v3"
+        d_v3.mkdir(parents=True)
+        with SwarmStore(d_v3 / "board.db") as st:
+            st.init_swarm("s-v3", str(self.root))
+        c = sqlite3.connect(str(d_v3 / "board.db"))
+        c.execute("PRAGMA user_version = 3"); c.commit(); c.close()
+
+        # 2. Already v4 DB
+        d_v4 = hive_root / "s-v4"
+        d_v4.mkdir(parents=True)
+        with SwarmStore(d_v4 / "board.db") as st:
+            st.init_swarm("s-v4", str(self.root))
+
+        # 3. Busy v3 DB (held exclusive write lock)
+        d_busy = hive_root / "s-busy"
+        d_busy.mkdir(parents=True)
+        with SwarmStore(d_busy / "board.db") as st:
+            st.init_swarm("s-busy", str(self.root))
+        cb = sqlite3.connect(str(d_busy / "board.db"), isolation_level=None)
+        cb.execute("PRAGMA user_version = 3")
+        cb.execute("BEGIN IMMEDIATE")
+
+        # 4. Corrupt DB
+        d_bad = hive_root / "s-bad"
+        d_bad.mkdir(parents=True)
+        (d_bad / "board.db").write_bytes(b"not a valid sqlite database file!!!")
+
+        try:
+            res = migrate_all(hive_root, busy_timeout_ms=50)
+            self.assertEqual(res["migrated"], ["s-v3"])
+            self.assertEqual(res["skipped_current"], ["s-v4"])
+            self.assertEqual(res["skipped_busy"], ["s-busy"])
+            self.assertEqual([f["swarm"] for f in res["failed"]], ["s-bad"])
+        finally:
+            cb.execute("COMMIT")
+            cb.close()
+
+        # Repeat run on migrated s-v3 + s-v4 skips both fast (<50ms)
+        t0 = time.monotonic()
+        res2 = migrate_all(hive_root, busy_timeout_ms=50)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertIn("s-v3", res2["skipped_current"])
+        self.assertIn("s-v4", res2["skipped_current"])
+        self.assertEqual(res2["migrated"], ["s-busy"])
+        t1 = time.monotonic()
+        res3 = migrate_all(hive_root, busy_timeout_ms=50)
+        skip_ms = (time.monotonic() - t1) * 1000.0
+        self.assertEqual(res3["migrated"], [])
+        self.assertLess(skip_ms, 500.0)  # generous CI bound; locally <5ms
 
 
 if __name__ == "__main__":
