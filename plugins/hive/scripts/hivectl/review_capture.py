@@ -1,4 +1,4 @@
-"""Bounded, zero-token git diff and commit capture for `share` worker worktrees."""
+"""Bounded, zero-token git diff and commit capture for worker worktrees and branches."""
 from __future__ import annotations
 
 import logging
@@ -37,12 +37,45 @@ def _git_stdout(wt: Path, args: list[str]) -> str:
     return (res.stdout or "").strip()
 
 
-def _resolve_fallback_base(wt: Path, head_sha: str) -> str:
+def _validate_branch_name(repo: Path, branch_name: str) -> str:
+    b = (branch_name or "").strip()
+    if not b or b.startswith("-") or ".." in b or "\x00" in b or any(ch.isspace() for ch in b):
+        return ""
+    res = _run_git(repo, ["check-ref-format", "--branch", b], text=True)
+    return b if res.returncode == 0 else ""
+
+
+def _resolve_branch_commit(repo: Path, branch_name: str) -> str:
+    b = _validate_branch_name(repo, branch_name)
+    if not b or not repo.is_dir():
+        return ""
+    ref = f"{b}^{{commit}}" if b.startswith("refs/") else f"refs/heads/{b}^{{commit}}"
+    res = _run_git(repo, ["rev-parse", "--verify", "--end-of-options", ref], text=True)
+    if res.returncode != 0:
+        return ""
+    return (res.stdout or "").strip()
+
+
+def _resolve_fallback_base(wt: Path, head_sha: str, target_ref: str = "HEAD") -> str:
     for ref in ("origin/HEAD", "main", "master"):
-        res = _run_git(wt, ["merge-base", "HEAD", ref], text=True)
+        res = _run_git(wt, ["merge-base", target_ref, ref], text=True)
         if res.returncode == 0 and (res.stdout or "").strip():
             return res.stdout.strip()
     return head_sha
+
+
+def _branch_ahead_of_base(repo: Path, branch_name: str, base_sha: str) -> tuple[bool, str]:
+    head_sha = _resolve_branch_commit(repo, branch_name)
+    if not head_sha:
+        return False, ""
+    return (not base_sha or head_sha != base_sha), head_sha
+
+
+def _has_dirty_tracked(repo: Path) -> bool:
+    if not repo.is_dir():
+        return False
+    res = _run_git(repo, ["status", "--porcelain", "--untracked-files=no"], text=True)
+    return res.returncode == 0 and bool((res.stdout or "").strip())
 
 
 def _git_blob_size(wt: Path, rev_path: str) -> int:
@@ -129,9 +162,10 @@ def _collect_commits(wt: Path, base_sha: str, head_sha: str) -> list[dict[str, s
 
 
 def _collect_tracked(
-    wt: Path, base_sha: str, head_sha: str, remaining_budget: int
+    wt: Path, base_sha: str, head_sha: str, remaining_budget: int, *, use_head_ref: bool = False
 ) -> tuple[list[dict[str, Any]], list[bytes], int, bool]:
-    res = _run_git(wt, ["diff", "--numstat", "--no-renames", "-z", base_sha], text=False)
+    diff_range = [base_sha, head_sha] if use_head_ref else [base_sha]
+    res = _run_git(wt, ["diff", "--numstat", "--no-renames", "-z", *diff_range], text=False)
     if res.returncode != 0:
         raise subprocess.CalledProcessError(res.returncode, ["git", "diff", "--numstat"], res.stdout, res.stderr)
     files: list[dict[str, Any]] = []
@@ -160,7 +194,7 @@ def _collect_tracked(
             files.append({"path": rel_path, "added": added, "deleted": deleted, "binary": False, "untracked": False, "truncated": True})
             continue
 
-        wt_size = _regular_file_size(wt / rel_path) or 0
+        wt_size = 0 if use_head_ref else (_regular_file_size(wt / rel_path) or 0)
         head_size = _git_blob_size(wt, f"{head_sha}:{rel_path}")
         base_size = _git_blob_size(wt, f"{base_sha}:{rel_path}")
         if max(wt_size, head_size, base_size) > MAX_FILE_BYTES:
@@ -173,7 +207,7 @@ def _collect_tracked(
                 budget -= len(piece)
             continue
 
-        d_res = _run_git(wt, ["diff", "--no-ext-diff", "--no-color", base_sha, "--", rel_path], text=False)
+        d_res = _run_git(wt, ["diff", "--no-ext-diff", "--no-color", *diff_range, "--", rel_path], text=False)
         if d_res.returncode != 0:
             raise subprocess.CalledProcessError(d_res.returncode, ["git", "diff", rel_path], d_res.stdout, d_res.stderr)
         diff_data = d_res.stdout or b""
@@ -281,6 +315,35 @@ def _write_diff_atomic(hive_dir: Path, worker_name: str, turn_no: int, diff_byte
     return f"reviews/{worker_name}/turn-{turn_no}.diff"
 
 
+def _capture_branch_fallback(
+    repo: Path, branch_name: str, base_sha: str
+) -> tuple[str, str, list[dict[str, str]], list[dict[str, Any]], bytes, bool]:
+    head_sha = _resolve_branch_commit(repo, branch_name)
+    if not head_sha:
+        raise ValueError(f"Invalid or missing branch {branch_name!r}")
+    eff_base = base_sha.strip() or _resolve_fallback_base(repo, head_sha, target_ref=head_sha)
+    commits = _collect_commits(repo, eff_base, head_sha)
+    t_files, t_chunks, _, t_trunc = _collect_tracked(repo, eff_base, head_sha, MAX_SNAPSHOT_BYTES, use_head_ref=True)
+    return eff_base, head_sha, commits, t_files, b"".join(t_chunks), t_trunc
+
+
+def _build_zero_byte_warning(
+    repo: Path, worker_name: str, mode: str, branch_name: str, base_sha: str
+) -> str:
+    ahead, _ = _branch_ahead_of_base(repo, branch_name, base_sha)
+    dirty = mode == "inherit" and _has_dirty_tracked(repo)
+    if ahead and dirty:
+        return (
+            f"0-byte capture for builder {worker_name}: branch {branch_name!r} has commits "
+            f"ahead of base and repo_root has dirty tracked edits"
+        )
+    if ahead:
+        return f"0-byte capture for builder {worker_name}: branch {branch_name!r} has commits ahead of base"
+    if dirty:
+        return f"0-byte capture for builder {worker_name}: repo_root has dirty tracked edits in inherit mode"
+    return ""
+
+
 def capture_worker_review(
     store: SwarmStore,
     repo_root: Path | str,
@@ -288,44 +351,116 @@ def capture_worker_review(
     worker_name: str,
     turn_no: int,
 ) -> dict[str, Any] | None:
-    """Capture commits, file stats, and bounded 0600 diff for a `share` worker."""
-    _ = repo_root
+    """Capture commits, file stats, and bounded 0600 diff for a worker."""
     try:
         validate_ident(worker_name, "worker")
         t_no = int(turn_no)
         if t_no < 0:
             raise ValueError("turn_no must be >= 0")
         w = store.get_worker(worker_name)
-        if w is None or w.get("workspace_mode") != "share":
-            return None
-        wt = Path(str(w.get("workspace_path") or ""))
-        if not wt.is_dir():
-            logger.warning("review capture skipped for %s: worktree missing (%s)", worker_name, wt)
+        if w is None:
             return None
 
-        head_sha = _git_stdout(wt, ["rev-parse", "HEAD"])
-        branch_res = _run_git(wt, ["rev-parse", "--abbrev-ref", "HEAD"], text=True)
-        branch_name = (branch_res.stdout or "").strip() if branch_res.returncode == 0 else str(w.get("branch_name") or "")
-        base_sha = str(w.get("base_sha") or "").strip() or _resolve_fallback_base(wt, head_sha)
+        mode = str(w.get("workspace_mode") or "inherit")
+        role = str(w.get("role") or "builder")
+        branch_name = str(w.get("branch_name") or "").strip()
+        base_sha = str(w.get("base_sha") or "").strip()
+        repo = Path(repo_root)
 
-        commits = _collect_commits(wt, base_sha, head_sha)
-        t_files, t_chunks, budget, t_trunc = _collect_tracked(wt, base_sha, head_sha, MAX_SNAPSHOT_BYTES)
-        u_files, u_chunks, _, u_trunc = _collect_untracked(wt, budget)
+        capture_source = "worktree"
+        commits: list[dict[str, str]] = []
+        files: list[dict[str, Any]] = []
+        diff_bytes = b""
+        truncated = False
+        head_sha = ""
+        eff_base = base_sha
+        wt_empty_fallback = False
 
-        diff_bytes = b"".join(t_chunks + u_chunks)
+        if mode == "share":
+            wt = Path(str(w.get("workspace_path") or ""))
+            if wt.is_dir():
+                head_sha = _git_stdout(wt, ["rev-parse", "HEAD"])
+                branch_res = _run_git(wt, ["rev-parse", "--abbrev-ref", "HEAD"], text=True)
+                wt_branch = (branch_res.stdout or "").strip() if branch_res.returncode == 0 else ""
+                if not branch_name:
+                    branch_name = wt_branch
+                eff_base = base_sha or _resolve_fallback_base(wt, head_sha)
+                commits = _collect_commits(wt, eff_base, head_sha)
+                t_files, t_chunks, budget, t_trunc = _collect_tracked(wt, eff_base, head_sha, MAX_SNAPSHOT_BYTES)
+                u_files, u_chunks, _, u_trunc = _collect_untracked(wt, budget)
+                files = t_files + u_files
+                diff_bytes = b"".join(t_chunks + u_chunks)
+                truncated = bool(t_trunc or u_trunc)
+                if len(diff_bytes) == 0 and len(commits) == 0 and branch_name:
+                    ahead, _ = _branch_ahead_of_base(repo, branch_name, eff_base)
+                    if ahead:
+                        eff_base, head_sha, commits, files, diff_bytes, truncated = _capture_branch_fallback(
+                            repo, branch_name, eff_base
+                        )
+                        capture_source = "branch_fallback"
+                        wt_empty_fallback = True
+            elif branch_name and _branch_ahead_of_base(repo, branch_name, base_sha)[0]:
+                eff_base, head_sha, commits, files, diff_bytes, truncated = _capture_branch_fallback(
+                    repo, branch_name, base_sha
+                )
+                capture_source = "branch_fallback"
+                wt_empty_fallback = True
+            else:
+                logger.warning("review capture skipped for %s: worktree missing (%s)", worker_name, wt)
+                return None
+        elif mode == "inherit":
+            if branch_name:
+                if not repo.is_dir():
+                    logger.warning("review capture skipped for %s: repo_root missing (%s)", worker_name, repo)
+                    return None
+                ahead, resolved_head = _branch_ahead_of_base(repo, branch_name, base_sha)
+                if ahead:
+                    eff_base, head_sha, commits, files, diff_bytes, truncated = _capture_branch_fallback(
+                        repo, branch_name, base_sha
+                    )
+                    capture_source = "none" if (len(diff_bytes) == 0 and len(commits) == 0) else "branch_fallback"
+                else:
+                    head_sha = resolved_head
+                    capture_source = "none"
+            elif role == "builder" and _has_dirty_tracked(repo):
+                capture_source = "none"
+            else:
+                return None
+        else:
+            return None
+
+        warning = ""
+        if role == "builder":
+            if wt_empty_fallback:
+                warning = (
+                    f"0-byte worktree capture for builder {worker_name}: "
+                    f"fell back to branch {branch_name!r} in repo_root"
+                )
+            elif len(diff_bytes) == 0 and len(commits) == 0:
+                warning = _build_zero_byte_warning(repo, worker_name, mode, branch_name, eff_base)
+                if warning and capture_source != "branch_fallback":
+                    capture_source = "none"
+            if warning:
+                try:
+                    store.post_message("system", f"[review-warning] {warning} @coordinator")
+                except Exception as post_exc:
+                    logger.warning("failed to post review-warning for %s: %s", worker_name, post_exc)
+
         diff_relpath = _write_diff_atomic(Path(hive_dir), worker_name, t_no, diff_bytes)
         return store.record_review_snapshot(
             worker_name,
             t_no,
-            base_sha=base_sha,
+            base_sha=eff_base,
             head_sha=head_sha,
             branch_name=branch_name,
             commit_count=len(commits),
             commits=commits,
-            files=t_files + u_files,
+            files=files,
             diff_relpath=diff_relpath,
             diff_bytes=len(diff_bytes),
-            truncated=int(t_trunc or u_trunc),
+            truncated=int(truncated),
+            capture_source=capture_source,
+            warning=warning,
         )
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
         logger.warning("review capture failed for %s turn %s: %s", worker_name, turn_no, exc)
