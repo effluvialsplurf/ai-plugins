@@ -1252,7 +1252,7 @@ class TestCli(unittest.TestCase):
         for sub_argv in (["ui"], ["watch", "--once"]):
             code, _, err = self._run_cli(["--repo", str(self.repo), "--swarm", "v1", *sub_argv])
             self.assertEqual(code, 1)
-            self.assertIn("user_version=1 < 2", err)
+            self.assertIn("user_version=1 < 4", err)
         conn = sqlite3.connect(str(v1_db))
         self.assertEqual(int(conn.execute("PRAGMA user_version").fetchone()[0]), 1)
         conn.close()
