@@ -149,6 +149,10 @@ def apply_preset(cfg: Mapping[str, Any], preset: str) -> dict[str, Any]:
     out = copy.deepcopy(dict(cfg))
     validate_config(out)
     out["review_policy"] = "same-family-ok"
+    if preset == "claude-only":
+        out["default_runner"] = "claude"
+        if "claude" not in out["runners"]:
+            out["runners"]["claude"] = copy.deepcopy(default_config()["runners"]["claude"])
     default_runner = out["default_runner"]
     runners = out["runners"]
     runners.setdefault(default_runner, {})["enabled"] = True

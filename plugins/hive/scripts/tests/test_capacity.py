@@ -54,6 +54,15 @@ class TestCapacityProfile(unittest.TestCase):
         self.assertEqual((low.min_concurrent, low.max_concurrent, low.recommended, low.max_worktrees), (1, 1, 1, 2))
         with self.assertRaises(ValueError):
             cap.profile_capacity(".", ram_per_worker_gib=0)
+        for bad_kw in (
+            {"cpu_count": 0}, {"cpu_count": True}, {"avail_ram_gib": -1.0},
+            {"avail_ram_gib": float("nan")}, {"free_disk_gib": float("inf")}, {"free_disk_gib": True},
+        ):
+            with self.subTest(bad_kw=bad_kw), self.assertRaises(ValueError):
+                cap.profile_capacity(".", **bad_kw)
+        with mock.patch("shutil.disk_usage", side_effect=OSError("bad mount")):
+            fail_closed = cap.profile_capacity("/nonexistent", cpu_count=8, avail_ram_gib=16.0)
+            self.assertEqual(fail_closed.free_disk_gib, 0.0)
 
     def test_meminfo_parsing_prefers_available_and_falls_back_to_free(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -79,15 +88,46 @@ class TestKnownSwarmsAndLock(unittest.TestCase):
         cap.register_swarm_db(db2, cache_dir=self.cache)
         reg = self.cache / "known-swarms.json"
         self.assertEqual(os.stat(reg).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.cache).st_mode & 0o777, 0o700)
         self.assertEqual(len(cap.list_known_swarm_dbs(cache_dir=self.cache)), 2)
         db1.unlink()
+        before_text = reg.read_text(encoding="utf-8")
         self.assertEqual(cap.list_known_swarm_dbs(cache_dir=self.cache), [db2.resolve()])
+        self.assertEqual(reg.read_text(encoding="utf-8"), before_text)  # B2: default read is side-effect-free
+        self.assertEqual(cap.list_known_swarm_dbs(cache_dir=self.cache, prune=True), [db2.resolve()])
+        self.assertNotEqual(reg.read_text(encoding="utf-8"), before_text)
         reg.write_text("{corrupt", encoding="utf-8")
         self.assertEqual(cap.list_known_swarm_dbs(cache_dir=self.cache), [])
         with mock.patch.dict(os.environ, {"HIVE_CACHE_DIR": "/tmp/hc", "XDG_CACHE_HOME": "/tmp/xdg"}, clear=False):
             self.assertEqual(cap.default_cache_dir(), Path("/tmp/hc"))
         with mock.patch.dict(os.environ, {"HIVE_CACHE_DIR": "", "XDG_CACHE_HOME": "/tmp/xdg"}, clear=False):
             self.assertEqual(cap.default_cache_dir(), Path("/tmp/xdg/ai-plugins"))
+
+    def test_symlink_safety_and_reentrant_lock(self) -> None:  # B1, B2
+        real_dir = Path(self.tmp.name) / "real"
+        real_dir.mkdir()
+        sym_dir = Path(self.tmp.name) / "sym-cache"
+        sym_dir.symlink_to(real_dir)
+        with self.assertRaises(OSError):
+            with cap.admission_lock(cache_dir=sym_dir):
+                pass
+        self.cache.mkdir(mode=0o700)
+        victim = Path(self.tmp.name) / "victim"
+        victim.write_text("x", encoding="utf-8")
+        (self.cache / "hive-admission.lock").symlink_to(victim)
+        with self.assertRaises(OSError):
+            with cap.admission_lock(cache_dir=self.cache):
+                pass
+        (self.cache / "hive-admission.lock").unlink()
+        (self.cache / "known-swarms.json").symlink_to(victim)
+        with self.assertRaises(OSError):
+            cap.list_known_swarm_dbs(cache_dir=self.cache)
+        with self.assertRaises(OSError):
+            cap.register_swarm_db(victim, cache_dir=self.cache)
+        (self.cache / "known-swarms.json").unlink()
+        with cap.admission_lock(cache_dir=self.cache):
+            with cap.admission_lock(cache_dir=self.cache):
+                cap.register_swarm_db(victim, cache_dir=self.cache)
 
     def test_admission_lock_serializes_concurrent_callers(self) -> None:
         order: list[str] = []
@@ -128,6 +168,9 @@ class TestCheckAdmission(unittest.TestCase):
         over = cap.check_admission(self.repo_a, starting=2, profile=prof, cache_dir=self.cache, cfg={"hive": {"capacity": {"override": 6}}})
         self.assertTrue(over.allowed)
         self.assertEqual(over.host_max_concurrent, 6)
+        for bad_over in (0, -2, True, "4"):
+            with self.assertRaises(ValueError):
+                cap.check_admission(self.repo_a, profile=prof, cache_dir=self.cache, cfg={"hive": {"capacity": {"override": bad_over}}})
 
     def test_low_ram_disk_thresholds_and_force_capacity(self) -> None:  # EDGE-7
         r1 = cap.check_admission(self.repo_a, profile=cap.profile_capacity(self.repo_a, cpu_count=8, avail_ram_gib=3.5, free_disk_gib=20.0), cache_dir=self.cache)
@@ -154,6 +197,7 @@ class TestCheckAdmission(unittest.TestCase):
         self.assertIn("max_worktrees", refused.reason)
         self.assertIn("--force-capacity", refused.reason)
         self.assertTrue(cap.check_admission(self.repo_a, workspace_mode="inherit", profile=prof, cache_dir=self.cache).allowed)
+        self.assertTrue(cap.check_admission(self.repo_a, workspace_mode="share", starting=0, profile=prof, cache_dir=self.cache).allowed)
 
 
 if __name__ == "__main__":

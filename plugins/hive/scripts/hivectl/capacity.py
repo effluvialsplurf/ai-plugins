@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-import fcntl, json, math, os, shutil, sqlite3, subprocess, tempfile
+import fcntl, json, math, os, shutil, sqlite3, subprocess, tempfile, threading
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
@@ -12,6 +12,7 @@ from .worktree import count_hive_worktrees
 
 _GIB = float(1024 ** 3)
 _ACTIVE_STATES = frozenset({"working", "killing"})
+_LOCK_STATE = threading.local()
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,18 @@ def _pos_finite(val: Any, name: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
         raise ValueError(f"{name} must be a finite positive number")
     return float(val)
+
+
+def _nonneg_finite(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
+        raise ValueError(f"{name} must be a finite number >= 0")
+    return float(val)
+
+
+def _pos_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{name} must be an integer >= 1")
+    return int(val)
 
 
 def _read_meminfo_gib(meminfo_path: Path = Path("/proc/meminfo")) -> float | None:
@@ -78,9 +91,15 @@ def profile_capacity(
 ) -> CapacityProfile:
     ram_per = _pos_finite(ram_per_worker_gib, "ram_per_worker_gib")
     disk_per = _pos_finite(disk_per_worker_gib, "disk_per_worker_gib")
-    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
-    ram = max(0.0, float(avail_ram_gib if avail_ram_gib is not None else _detect_avail_ram_gib()))
-    disk = max(0.0, float(free_disk_gib if free_disk_gib is not None else (shutil.disk_usage(Path(path)).free / _GIB)))
+    cpus = _pos_int(cpu_count, "cpu_count") if cpu_count is not None else max(1, int(os.cpu_count() or 1))
+    ram = _nonneg_finite(avail_ram_gib, "avail_ram_gib") if avail_ram_gib is not None else max(0.0, _detect_avail_ram_gib())
+    if free_disk_gib is not None:
+        disk = _nonneg_finite(free_disk_gib, "free_disk_gib")
+    else:
+        try:
+            disk = max(0.0, shutil.disk_usage(Path(path)).free / _GIB)
+        except OSError:
+            disk = 0.0
     ram_cap = max(1, int((ram - 2.0) // ram_per))
     cpu_cap = max(1, cpus // 2)
     disk_cap = max(1, int((disk - 2.0) // disk_per))
@@ -101,21 +120,46 @@ def default_cache_dir(cache_dir: Path | str | None = None) -> Path:
     return Path.home() / ".cache" / "ai-plugins"
 
 
+def _ensure_safe_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    base = default_cache_dir(cache_dir)
+    if base.is_symlink():
+        raise OSError(f"Refusing symlinked cache directory: {base}")
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if base.is_symlink():
+        raise OSError(f"Refusing symlinked cache directory: {base}")
+    os.chmod(base, 0o700)
+    return base
+
+
 @contextmanager
 def admission_lock(cache_dir: Path | str | None = None) -> Iterator[Path]:
-    base = default_cache_dir(cache_dir)
-    base.mkdir(parents=True, exist_ok=True)
+    base = _ensure_safe_cache_dir(cache_dir)
     lock_path = base / "hive-admission.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        os.chmod(lock_path, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield lock_path
-    finally:
+    key = str(base.resolve() / "hive-admission.lock")
+    depths: dict[str, int] = getattr(_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _LOCK_STATE.depths = depths
+    if depths.get(key, 0) > 0:
+        depths[key] += 1
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            yield lock_path
         finally:
-            os.close(fd)
+            depths[key] -= 1
+        return
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        depths[key] = 1
+        try:
+            yield lock_path
+        finally:
+            depths.pop(key, None)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _known_swarms_path(cache_dir: Path | str | None = None) -> Path:
@@ -123,7 +167,9 @@ def _known_swarms_path(cache_dir: Path | str | None = None) -> Path:
 
 
 def _write_json_0600(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_cache_dir(path.parent)
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked registry file: {path}")
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".known-swarms-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -138,35 +184,47 @@ def _write_json_0600(path: Path, payload: Any) -> None:
 
 
 def _read_raw_known_dbs(path: Path) -> list[str]:
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked registry file: {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return []
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
     except (OSError, ValueError):
         return []
     return [str(x) for x in data if isinstance(x, str) and x] if isinstance(data, list) else []
 
 
 def register_swarm_db(db_path: Path | str, cache_dir: Path | str | None = None) -> list[str]:
-    reg_path = _known_swarms_path(cache_dir)
     target = str(Path(db_path).resolve())
-    pruned = [p for p in dict.fromkeys(_read_raw_known_dbs(reg_path)) if p == target or Path(p).is_file()]
-    if target not in pruned:
-        pruned.append(target)
-    _write_json_0600(reg_path, pruned)
-    return pruned
+    with admission_lock(cache_dir):
+        reg_path = _known_swarms_path(cache_dir)
+        pruned = [p for p in dict.fromkeys(_read_raw_known_dbs(reg_path)) if p == target or Path(p).is_file()]
+        if target not in pruned:
+            pruned.append(target)
+        _write_json_0600(reg_path, pruned)
+        return pruned
 
 
-def list_known_swarm_dbs(cache_dir: Path | str | None = None) -> list[Path]:
+def list_known_swarm_dbs(cache_dir: Path | str | None = None, *, prune: bool = False) -> list[Path]:
     reg_path = _known_swarms_path(cache_dir)
+    if prune:
+        with admission_lock(cache_dir):
+            raw = _read_raw_known_dbs(reg_path)
+            live = [p for p in dict.fromkeys(raw) if Path(p).is_file()]
+            if reg_path.exists() and len(live) != len(raw):
+                _write_json_0600(reg_path, live)
+            return [Path(p) for p in live]
     raw = _read_raw_known_dbs(reg_path)
-    live = [p for p in dict.fromkeys(raw) if Path(p).is_file()]
-    if reg_path.exists() and len(live) != len(raw):
-        _write_json_0600(reg_path, live)
-    return [Path(p) for p in live]
+    return [Path(p) for p in dict.fromkeys(raw) if Path(p).is_file()]
 
 
 def _collect_db_paths(repo_root: Path, cache_dir: Path | str | None, extra_db_paths: Iterable[Path | str]) -> list[Path]:
     seen: dict[str, Path] = {}
-    cands = list(list_known_swarm_dbs(cache_dir=cache_dir)) + [Path(p) for p in extra_db_paths]
+    cands = list(list_known_swarm_dbs(cache_dir=cache_dir, prune=False)) + [Path(p) for p in extra_db_paths]
     hive_dir = repo_root / ".hive"
     if hive_dir.is_dir() and not hive_dir.is_symlink():
         for entry in sorted(hive_dir.iterdir(), key=lambda p: p.name):
@@ -196,7 +254,7 @@ def check_admission(
         disk_per_worker_gib=float(cap_cfg.get("disk_per_worker_gib", 1.5)),
     )
     override = cap_cfg.get("override")
-    host_max = int(override) if override is not None else prof.max_concurrent
+    host_max = _pos_int(override, "hive.capacity.override") if override is not None else prof.max_concurrent
 
     host_active = 0
     for db in _collect_db_paths(repo_path, cache_dir, extra_db_paths):
@@ -214,7 +272,7 @@ def check_admission(
         warnings.append(f"low free disk: {prof.free_disk_gib:.2f} GiB (< 4.0 GiB)")
     if host_max > 0 and (host_active + starting) >= 0.8 * host_max:
         warnings.append(f"host concurrency near cap: {host_active + starting}/{host_max} (>= 80%)")
-    if workspace_mode == "share" and prof.max_worktrees > 0 and (worktrees + starting) >= 0.8 * prof.max_worktrees:
+    if workspace_mode == "share" and starting > 0 and prof.max_worktrees > 0 and (worktrees + starting) >= 0.8 * prof.max_worktrees:
         warnings.append(f"worktree count near cap: {worktrees + starting}/{prof.max_worktrees} (>= 80%)")
 
     reasons: list[str] = []
@@ -224,7 +282,7 @@ def check_admission(
         reasons.append(f"free disk {prof.free_disk_gib:.2f} GiB < 2.0 GiB minimum")
     if host_active + starting > host_max:
         reasons.append(f"host active ({host_active}) + starting ({starting}) exceeds cap ({host_max})")
-    if workspace_mode == "share" and (worktrees >= prof.max_worktrees or worktrees + starting > prof.max_worktrees):
+    if workspace_mode == "share" and starting > 0 and (worktrees + starting) > prof.max_worktrees:
         reasons.append(f"worktrees ({worktrees}) + starting ({starting}) exceeds max_worktrees ({prof.max_worktrees})")
 
     blocked = bool(reasons) and not force_capacity

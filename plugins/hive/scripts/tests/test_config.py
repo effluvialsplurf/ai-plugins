@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
@@ -341,19 +342,27 @@ class TestHardeningConfig(Base):
                 C.validate_config(cfg)
 
     def test_apply_preset_single_vendor_and_alias(self) -> None:
-        for preset in ("single-vendor", "claude-only"):
-            with self.subTest(preset=preset):
-                base = C.default_config()
-                base["default_runner"] = "codex"
-                base["runners"]["codex"] = {"enabled": True}
-                base["runners"]["gemini"] = {"enabled": True}
-                out = C.apply_preset(base, preset)
-                self.assertEqual(out["review_policy"], "same-family-ok")
-                self.assertTrue(out["runners"]["codex"]["enabled"])
-                self.assertFalse(out["runners"]["claude"]["enabled"])
-                self.assertFalse(out["runners"]["gemini"]["enabled"])
-                self.assertEqual(base["review_policy"], "cross-vendor-if-available")
-                self.assertTrue(base["runners"]["claude"]["enabled"])
+        base = C.default_config()
+        base["default_runner"] = "codex"
+        base["runners"]["codex"] = {"enabled": True}
+        base["runners"]["gemini"] = {"enabled": True}
+        sv = C.apply_preset(base, "single-vendor")
+        self.assertEqual(sv["review_policy"], "same-family-ok")
+        self.assertEqual(sv["default_runner"], "codex")
+        self.assertTrue(sv["runners"]["codex"]["enabled"])
+        self.assertFalse(sv["runners"]["claude"]["enabled"])
+        self.assertFalse(sv["runners"]["gemini"]["enabled"])
+        self.assertEqual(base["review_policy"], "cross-vendor-if-available")
+        self.assertTrue(base["runners"]["claude"]["enabled"])
+
+        co_base = copy.deepcopy(base)
+        co_base["runners"].pop("claude")
+        co = C.apply_preset(co_base, "claude-only")
+        self.assertEqual(co["review_policy"], "same-family-ok")
+        self.assertEqual(co["default_runner"], "claude")
+        self.assertTrue(co["runners"]["claude"]["enabled"])
+        self.assertFalse(co["runners"]["codex"]["enabled"])
+        self.assertFalse(co["runners"]["gemini"]["enabled"])
         with self.assertRaises(C.ConfigError):
             C.apply_preset(C.default_config(), "unknown-preset")
 
