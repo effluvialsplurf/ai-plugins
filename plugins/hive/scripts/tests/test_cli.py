@@ -69,7 +69,7 @@ class TestCli(unittest.TestCase):
         os.environ["HOME"] = str(self.home)
         os.environ["PATH"] = f"{self.fakebin}{os.pathsep}{os.environ.get('PATH', '')}"
         for k in (
-            "HIVE_SWARM", "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT", "HIVE_HOST",
+            "HIVE_SWARM", "HIVE_WORKER_TOKEN", "HIVE_ROLE", "HIVE_AGENT", "HIVE_HOST", "HIVE_CACHE_DIR", "XDG_CACHE_HOME",
             "SWARMCTL_SWARM", "SWARMCTL_WORKER_TOKEN", "SWARMCTL_ROLE", "SWARMCTL_AGENT", "SWARMCTL_HOST",
         ):
             os.environ.pop(k, None)
@@ -1399,9 +1399,9 @@ class TestCli(unittest.TestCase):
         orig_mark_killing = SwarmStore.mark_killing
         orig_mark_killed = SwarmStore.mark_killed
 
-        def _spy_killing(st_self: SwarmStore, name: str) -> dict[str, object]:
+        def _spy_killing(st_self: SwarmStore, name: str, force: bool = False) -> dict[str, object]:
             events.append(("killing", name))
-            return orig_mark_killing(st_self, name)
+            return orig_mark_killing(st_self, name, force=force)
 
         def _spy_killed(st_self: SwarmStore, name: str) -> dict[str, object]:
             events.append(("killed", name))
@@ -1520,8 +1520,8 @@ class TestCli(unittest.TestCase):
         # Live-supervisor --cascade: if mgr-a transitions to killed while children are killed, return cleanly
         orig_mark_killing = SwarmStore.mark_killing
 
-        def _reap_mgr_during_cascade(st_self: SwarmStore, name: str) -> dict[str, object]:
-            res = orig_mark_killing(st_self, name)
+        def _reap_mgr_during_cascade(st_self: SwarmStore, name: str, force: bool = False) -> dict[str, object]:
+            res = orig_mark_killing(st_self, name, force=force)
             if name == "mgr-a":
                 st_self.mark_killed("mgr-a")
             return res
@@ -1633,6 +1633,90 @@ class TestCli(unittest.TestCase):
         self.assertEqual(entries[0]["type"], "command")
         self.assertIn('hivectl" migrate-db --cwd "$PWD" --busy-timeout-ms 1500', entries[0]["command"])
         self.assertEqual(entries[0]["timeout"], 5)
+
+    def test_preset_capacity_admission_inherit_branch_and_single_reaper_kill(self) -> None:
+        from hivectl.capacity import AdmissionResult, CapacityProfile, list_known_swarm_dbs
+
+        # 1. config --preset single-vendor / claude-only & host capacity in config --show + status
+        self._run_cli(["config", "--set", "runners.codex.enabled=true"])
+        c, out, err = self._run_cli(["config", "--preset", "claude-only", "--show", "--json", "--repo", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        cfg_shown = json.loads(out)
+        self.assertEqual(cfg_shown["review_policy"], "same-family-ok")
+        self.assertEqual(cfg_shown["default_runner"], "claude")
+        self.assertFalse(cfg_shown["runners"]["codex"]["enabled"])
+        self.assertIn("host_capacity", cfg_shown)
+        cfg_file = self.home / ".config" / "ai-plugins" / "config.json"
+        self.assertEqual(cfg_file.stat().st_mode & 0o777, 0o600)
+
+        c, out_h, err = self._run_cli(["config", "--show", "--repo", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        self.assertIn("Host capacity:", out_h)
+
+        # 2. init defaults --max-concurrent to profile.recommended and registers board.db
+        fake_prof = CapacityProfile(8, 12.0, 40.0, 1, 4, 3, 12)
+        with patch("hivectl.cli.profile_capacity", return_value=fake_prof):
+            c, out, err = self._run_cli(["init", "--repo", str(self.repo), "--json"])
+            self.assertEqual(c, 0, err)
+            self.assertEqual(json.loads(out)["max_concurrent"], 3)
+        self.assertIn(self.db_path.resolve(), list_known_swarm_dbs())
+
+        c, out_st, err = self._run_cli(["status", "--repo", str(self.repo)])
+        self.assertEqual(c, 0, err)
+        self.assertIn("capacity: [1..", out_st)
+
+        # 3. add: soft warning, hard refusal pre-WT with --force-capacity hint, override, role_max_turns, inherit --branch base_sha
+        soft_adm = AdmissionResult(True, ("low available RAM: 3.50 GiB (< 4.0 GiB)",), "", fake_prof, 0, 4, 0, 12)
+        with patch("hivectl.cli.check_admission", return_value=soft_adm):
+            c, out, err = self._run_cli([
+                "add", "mgr1", "--role", "manager", "--brief", "lead", "--workspace", "inherit",
+                "--branch", "feat/demo", "--no-wake", "--repo", str(self.repo), "--json",
+            ])
+        self.assertEqual(c, 0, err)
+        self.assertIn("low available RAM", err)
+        w_mgr = json.loads(out)
+        self.assertEqual(w_mgr["max_turns"], 100)
+        self.assertEqual(w_mgr["branch_name"], "feat/demo")
+        head_sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(w_mgr["base_sha"], head_sha)
+
+        hard_adm = AdmissionResult(False, (), "available RAM 1.00 GiB < 2.0 GiB minimum (pass --force-capacity to override)", fake_prof, 0, 4, 0, 12)
+        with patch("hivectl.cli.check_admission", return_value=hard_adm):
+            c, _, err = self._run_cli(["add", "wblocked", "--brief", "b", "--workspace", "share", "--no-wake", "--repo", str(self.repo)])
+        self.assertEqual(c, 1)
+        self.assertIn("--force-capacity", err)
+        self.assertFalse((self.swarm_dir / "worktrees" / "wblocked").exists())
+
+        forced_adm = AdmissionResult(True, ("low available RAM: 1.00 GiB (< 4.0 GiB)",), "", fake_prof, 0, 4, 0, 12)
+        with patch("hivectl.cli.check_admission", return_value=forced_adm):
+            c, out, err = self._run_cli([
+                "add", "wforced", "--brief", "b", "--workspace", "share", "--force-capacity",
+                "--no-wake", "--repo", str(self.repo), "--json",
+            ])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out)["name"], "wforced")
+
+        # 4. kill --force persists kill_force=1 when locked, and reaps dead killing row via reap_killing_once when unlocked
+        lock_f = open(self.swarm_dir / "supervisor.lock", "a+", encoding="utf-8")
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with patch("hivectl.cli._safe_ensure_supervisor", return_value=None):
+                c, _, err = self._run_cli(["kill", "wforced", "--force", "--timeout", "0.05", "--repo", str(self.repo)])
+            self.assertEqual(c, 1)
+            with SwarmStore(self.db_path, readonly=True) as st:
+                w_row = st.get_worker("wforced")
+                assert w_row is not None
+                self.assertEqual(w_row["state"], "killing")
+                self.assertEqual(w_row["kill_force"], 1)
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            lock_f.close()
+
+        # Supervisor exited leaving wforced in killing -> unlocked kill reaps cleanly via reap_killing_once
+        c, out, err = self._run_cli(["kill", "wforced", "--force", "--repo", str(self.repo), "--json"])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out)["state"], "killed")
+        self.assertFalse((self.swarm_dir / "worktrees" / "wforced").exists())
 
 
 if __name__ == "__main__":

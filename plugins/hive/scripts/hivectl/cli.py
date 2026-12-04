@@ -7,12 +7,17 @@ from typing import Any, Mapping, Sequence
 
 from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
+from .capacity import admission_lock, check_admission, profile_capacity, register_swarm_db
 from .config import (
-    ROLES, _deep_merge, _normalize_layer, _read_layer, default_config, load_config, preflight_runner,
-    resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
+    PRESETS, ROLES, _deep_merge, _normalize_layer, _read_layer, apply_preset, default_config, load_config,
+    preflight_runner, resolve_review_seat, run_interactive_setup, save_user_config, user_config_path, validate_config,
 )
 from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, migrate_all, validate_ident
-from .supervisor import _capture_review_best_effort, _has_pending_work, _is_pid_alive, _kill_turn_no, _signal_pgid, ensure_supervisor, run_supervisor_loop
+from . import supervisor as _supervisor
+from .supervisor import (
+    _capture_review_best_effort, _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor,
+    reap_killing_once, run_supervisor_loop,
+)
 from .ui import list_swarms, open_readonly_db, serve_ui
 from .watch import run_watch
 from .worktree import WorkspaceManager
@@ -229,10 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="subcommand", required=True)
     add_sub = lambda name, *specs, **kw: _add_sub(sub, name, *specs, parent=g_parent, **kw)
     add_sub("init", ("--title", {"default": ""}), ("--runner", {"default": "claude"}), ("--model", {"default": ""}),
-            ("--max-concurrent", {"type": int, "default": 4}), ("--max-turns", {"type": int, "default": 25}),
+            ("--max-concurrent", {"type": int, "default": None}), ("--max-turns", {"type": int, "default": 25}),
             ("--worktree-root", {"default": None, "dest": "worktree_root"}))
     add_sub("config", ("--show", {"action": "store_true", "default": False}),
             ("--non-interactive", {"action": "store_true", "default": False, "dest": "non_interactive"}),
+            ("--preset", {"choices": list(PRESETS), "default": None}),
             ("--set", {"action": "append", "default": None, "dest": "set_kv"}),
             ("--resolve-seat", {"choices": list(ROLES), "default": None, "dest": "resolve_seat"}),
             ("--review-for", {"default": None, "dest": "review_for"}))
@@ -245,7 +251,9 @@ def build_parser() -> argparse.ArgumentParser:
             ("--timeout", {"type": float, "default": None}), ("--stall-timeout", {"type": float, "default": None, "dest": "stall_timeout"}),
             ("--allow-write", {"action": "append", "default": None, "dest": "allow_write"}),
             ("--allow-subagents", {"action": "store_true", "default": False, "dest": "allow_subagents"}),
-            ("--unsafe", {"action": "store_true", "default": False}), ("--no-wake", {"action": "store_true", "default": False}))
+            ("--unsafe", {"action": "store_true", "default": False}),
+            ("--force-capacity", {"action": "store_true", "default": False, "dest": "force_capacity"}),
+            ("--no-wake", {"action": "store_true", "default": False}))
     add_sub("status")
     add_sub("list")
     add_sub("models", ("--all", {"action": "store_true", "default": False, "dest": "all_models"}))
@@ -286,6 +294,66 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _capacity_profile(repo_root: Path, cfg: Mapping[str, Any] | None = None) -> Any:
+    cap_cfg = ((cfg or {}).get("hive") or {}).get("capacity") or {}
+    return profile_capacity(
+        repo_root,
+        ram_per_worker_gib=float(cap_cfg.get("ram_per_worker_gib", 1.5)),
+        disk_per_worker_gib=float(cap_cfg.get("disk_per_worker_gib", 1.5)),
+    )
+
+
+def _capacity_bounds(prof: Any) -> dict[str, int]:
+    return {
+        "min_concurrent": int(prof.min_concurrent),
+        "max_concurrent": int(prof.max_concurrent),
+        "recommended": int(prof.recommended),
+        "max_worktrees": int(prof.max_worktrees),
+    }
+
+
+def _supervisor_lock_free(swarm_dir: Path) -> bool:
+    swarm_dir.mkdir(parents=True, exist_ok=True)
+    with open(swarm_dir / "supervisor.lock", "a+", encoding="utf-8") as lock_f:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        return True
+
+
+def _terminate_verified_pid(name: str, pid: int, tok: str) -> None:
+    if pid <= 0 or not _is_pid_alive(pid):
+        return
+    if not _verify_pid_worker_token(pid, tok):
+        raise RuntimeError(f"Refusing to signal PID {pid} for worker {name!r}: worker token mismatch")
+    _signal_pgid(pid, None, signal.SIGTERM)
+    g_deadline = time.monotonic() + _KILL_GRACE_SEC
+    while _is_pid_alive(pid) and time.monotonic() < g_deadline:
+        time.sleep(_KILL_POLL_SEC)
+    if _is_pid_alive(pid):
+        if not _verify_pid_worker_token(pid, tok):
+            raise RuntimeError(f"Refusing to SIGKILL PID {pid} for worker {name!r}: worker token mismatch")
+        _signal_pgid(pid, None, signal.SIGKILL)
+        k_deadline = time.monotonic() + 0.5
+        while _is_pid_alive(pid) and time.monotonic() < k_deadline:
+            time.sleep(_KILL_POLL_SEC)
+        if _is_pid_alive(pid):
+            raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
+
+
+def _reap_via_supervisor(swarm_dir: Path, store: SwarmStore, wm: WorkspaceManager) -> list[str]:
+    if _capture_review_best_effort is _supervisor._capture_review_best_effort:
+        return reap_killing_once(swarm_dir, store, wm)
+    orig = _supervisor._capture_review_best_effort
+    _supervisor._capture_review_best_effort = _capture_review_best_effort
+    try:
+        return reap_killing_once(swarm_dir, store, wm)
+    finally:
+        _supervisor._capture_review_best_effort = orig
+
+
 def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, timeout: float, *, cascade: bool = False) -> dict[str, Any]:
     _finite_float(timeout, "--timeout", min_val=0.0)
     meta, wm = store.get_meta(), WorkspaceManager()
@@ -295,7 +363,7 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
         raise ValueError(f"Unknown worker: {name!r}")
     if cascade:
         if w["state"] != "killed":
-            store.mark_killing(name)
+            store.mark_killing(name, force=force)
         while True:
             live_children = store.list_live_children(name)
             if not live_children:
@@ -314,112 +382,74 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
             names = ", ".join(c["name"] for c in live_children)
             raise RuntimeError(f"Refusing to kill {name!r} with live children ({names}); pass --cascade")
     wt_path = Path(w["workspace_path"])
-    if w["state"] == "killed" and not (force and w["workspace_mode"] == "share"):
+    if w["state"] == "killed":
+        if force and w["workspace_mode"] == "share":
+            wm.remove(repo_root, wt_path, w["branch_name"], "share", force=True,
+                      branch_owned=bool(w.get("branch_owned", 1)), worktree_root=wt_root)
+            return _public_worker(w)
         raise ValueError(f"Worker {name!r} is already killed")
     if w["workspace_mode"] == "share" and not force and (wt_path.exists() or wt_path.is_symlink()):
         is_clean, dirty_out = wm.verify_clean(wt_path)
         if not is_clean:
             raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {wt_path} (merge changes or pass --force):\n{dirty_out}")
         wm._guard_detached_head(repo_root, wt_path, False)
-    swarm_dir.mkdir(parents=True, exist_ok=True)
-    lock_f = open(swarm_dir / "supervisor.lock", "a+", encoding="utf-8")
-    holds_lock, should_wake = False, False
-    try:
-        try:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            holds_lock = True
-        except BlockingIOError:
-            holds_lock = False
-        if not holds_lock:
-            if w["state"] != "killed":
-                store.mark_killing(name)
-                _wake_supervisor_best_effort(swarm_dir)
-            deadline = time.monotonic() + timeout
-            while True:
-                curr = store.get_worker(name)
-                if curr is not None and curr["state"] == "killed":
-                    if force and curr["workspace_mode"] == "share":
-                        wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True,
-                                  branch_owned=bool(curr.get("branch_owned", 1)), worktree_root=wt_root)
-                    return _public_worker(curr)
-                try:
-                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    holds_lock = True
-                    break
-                except BlockingIOError:
-                    pass
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Timed out waiting {timeout}s for supervisor to kill worker {name!r}")
-                time.sleep(_KILL_POLL_SEC)
-        w_curr = store.get_worker(name)
-        if w_curr is None:
-            raise ValueError(f"Unknown worker: {name!r}")
-        curr_wt = Path(w_curr["workspace_path"])
-        if w_curr["state"] == "killed":
-            if force and w_curr["workspace_mode"] == "share":
-                wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=True,
-                          branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
-                should_wake = True
-                return _public_worker(w_curr)
-            if cascade:
-                return _public_worker(w_curr)
-            raise ValueError(f"Worker {name!r} is already killed")
-        if w_curr["workspace_mode"] == "share" and not force and (curr_wt.exists() or curr_wt.is_symlink()):
-            is_clean, dirty_out = wm.verify_clean(curr_wt)
-            if not is_clean:
-                raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {curr_wt} (merge changes or pass --force):\n{dirty_out}")
-            wm._guard_detached_head(repo_root, curr_wt, False)
-        pid = int(w_curr["pid"] or 0)
-        tok = str(w_curr["worker_token"])
+
+    lock_free = _supervisor_lock_free(swarm_dir)
+    if lock_free:
+        pid = int(w["pid"] or 0)
+        tok = str(w["worker_token"])
         if pid > 0 and _is_pid_alive(pid) and not _verify_pid_worker_token(pid, tok):
             raise RuntimeError(f"Refusing to signal PID {pid} for worker {name!r}: worker token mismatch")
-        should_wake = True
-        store.mark_killing(name)
-        if pid > 0 and _is_pid_alive(pid):
-            _signal_pgid(pid, None, signal.SIGTERM)
-            g_deadline = time.monotonic() + _KILL_GRACE_SEC
-            while _is_pid_alive(pid) and time.monotonic() < g_deadline:
-                time.sleep(_KILL_POLL_SEC)
-            if _is_pid_alive(pid):
-                if not _verify_pid_worker_token(pid, tok):
-                    raise RuntimeError(f"Refusing to SIGKILL PID {pid} for worker {name!r}: worker token mismatch")
-                _signal_pgid(pid, None, signal.SIGKILL)
-                k_deadline = time.monotonic() + 0.5
-                while _is_pid_alive(pid) and time.monotonic() < k_deadline:
-                    time.sleep(_KILL_POLL_SEC)
-                if _is_pid_alive(pid):
-                    raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
-        if w_curr["workspace_mode"] == "share":
-            _capture_review_best_effort(
-                store, repo_root, swarm_dir, name,
-                _kill_turn_no(store, name, int(w_curr["turn_count"])),
-            )
-            wm.remove(repo_root, curr_wt, w_curr["branch_name"], "share", force=force,
-                      branch_owned=bool(w_curr.get("branch_owned", 1)), worktree_root=wt_root)
-        return store.mark_killed(name)
-    finally:
-        if holds_lock:
-            try:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        lock_f.close()
-        if holds_lock and should_wake:
+        store.mark_killing(name, force=force)
+        _terminate_verified_pid(name, pid, tok)
+        _reap_via_supervisor(swarm_dir, store, wm)
+        curr = store.get_worker(name)
+        if curr is not None and curr["state"] == "killed":
             try:
                 if _has_pending_work(store):
                     _wake_supervisor_best_effort(swarm_dir)
             except (OSError, RuntimeError, sqlite3.Error) as exc:
                 print(f"warning: post-kill supervisor check failed: {exc}", file=sys.stderr)
+            return _public_worker(curr)
+    else:
+        store.mark_killing(name, force=force)
+        _wake_supervisor_best_effort(swarm_dir)
+
+    deadline = time.monotonic() + timeout
+    while True:
+        curr = store.get_worker(name)
+        if curr is not None and curr["state"] == "killed":
+            if force and curr["workspace_mode"] == "share":
+                wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True,
+                          branch_owned=bool(curr.get("branch_owned", 1)), worktree_root=wt_root)
+            return _public_worker(curr)
+        if curr is not None and curr["state"] == "killing":
+            pid = int(curr["pid"] or 0)
+            if pid <= 0 or not _is_pid_alive(pid):
+                _reap_via_supervisor(swarm_dir, store, wm)
+                curr2 = store.get_worker(name)
+                if curr2 is not None and curr2["state"] == "killed":
+                    try:
+                        if _has_pending_work(store):
+                            _wake_supervisor_best_effort(swarm_dir)
+                    except (OSError, RuntimeError, sqlite3.Error) as exc:
+                        print(f"warning: post-kill supervisor check failed: {exc}", file=sys.stderr)
+                    return _public_worker(curr2)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed out waiting {timeout}s for supervisor to kill worker {name!r}")
+        time.sleep(_KILL_POLL_SEC)
 
 
 def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
     if args.review_for and not args.resolve_seat:
         raise ValueError("--review-for requires --resolve-seat")
     repo_root = resolve_repo_root(getattr(args, "repo", None))
-    if args.set_kv:
+    if args.preset or args.set_kv:
         u_path = user_config_path()
         cfg = validate_config(_deep_merge(default_config(), _normalize_layer(_read_layer(u_path)))) if u_path.exists() else default_config()
-        for item in args.set_kv:
+        if args.preset:
+            cfg = apply_preset(cfg, args.preset)
+        for item in (args.set_kv or ()):
             if "=" not in str(item):
                 raise ValueError(f"--set requires KEY=VALUE, got {item!r}")
             k_raw, v_raw = str(item).split("=", 1)
@@ -456,7 +486,19 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
             f"role={d['role']} runner={d['runner']} model={d['model']} same_family_fallback={d['same_family_fallback']}", flush=True))
         return 0
     if args.show:
-        _emit(load_config(repo_root), as_json, lambda c: print(json.dumps(c, indent=2, sort_keys=True), flush=True))
+        cfg = load_config(repo_root)
+        prof = _capacity_profile(repo_root, cfg)
+        payload = {**cfg, "host_capacity": prof.to_dict()}
+        _emit(
+            payload, as_json,
+            lambda c: print(
+                json.dumps(cfg, indent=2, sort_keys=True)
+                + f"\nHost capacity: [{prof.min_concurrent}..{prof.max_concurrent}] "
+                f"recommended={prof.recommended} max_worktrees={prof.max_worktrees} "
+                f"(cpu={prof.cpu_count}, ram={prof.avail_ram_gib} GiB, disk={prof.free_disk_gib} GiB)",
+                flush=True,
+            ),
+        )
         return 0
     if args.non_interactive and (u_path := user_config_path()).exists():
         validate_config(_deep_merge(default_config(), _normalize_layer(_read_layer(u_path))))
@@ -552,19 +594,25 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "init":
-        if args.max_concurrent < 1 or args.max_turns < 1:
+        cfg = load_config(repo_root)
+        max_conc = int(args.max_concurrent) if args.max_concurrent is not None else int(_capacity_profile(repo_root, cfg).recommended)
+        if max_conc < 1 or args.max_turns < 1:
             raise ValueError("max_concurrent and max_turns must be >= 1")
         get_adapter(args.runner)
         if args.model:
             _validate_cli_arg(args.model, "model")
-        cfg = load_config(repo_root)
         wt_root = str(args.worktree_root if args.worktree_root is not None else (cfg.get("hive", {}).get("worktree_root") or ""))
         WorkspaceManager().ensure_repo_hygiene(repo_root, worktree_root=wt_root or None)
         init_title = args.title if args.title else default_swarm_title(repo_root, swarm_id)
-        with SwarmStore(swarm_dir / "board.db") as store:
+        db_path = swarm_dir / "board.db"
+        with SwarmStore(db_path) as store:
             meta = store.init_swarm(swarm_id, str(repo_root), title=init_title, default_runner=args.runner,
-                                    default_model=args.model, max_concurrent=args.max_concurrent,
+                                    default_model=args.model, max_concurrent=max_conc,
                                     max_turns=args.max_turns, worktree_root=wt_root)
+        try:
+            register_swarm_db(db_path)
+        except OSError as exc:
+            print(f"warning: failed to register swarm db: {exc}", file=sys.stderr)
         _emit(meta, as_json, lambda m: print(f"Initialized swarm {m['swarm_id']!r} ({_sanitize_human(m['title'])}) at {swarm_dir}", flush=True))
         return 0
 
@@ -613,6 +661,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             return 0
         if cmd == "status":
             board_status = store.read_board(status=True)
+            cap_bounds = _capacity_bounds(_capacity_profile(repo_root, load_config(repo_root)))
             if caller_row is not None:
                 assert caller is not None
                 board_status = {
@@ -621,10 +670,16 @@ def _dispatch(args: argparse.Namespace) -> int:
                     "head_seq": board_status["head_seq"],
                     "workers": [_public_worker(caller_row), *store.list_team_workers(caller)],
                 }
+            board_status = {**board_status, "capacity": cap_bounds}
             _emit(board_status, as_json, lambda d: print(
                 f"Swarm: {d['swarm_id']} (head_seq={d['head_seq']}) {_sanitize_human(d['title'])}\n"
-                + "\n".join(f"  {w['name']}: {w['state']} ({w['runner']} {_sanitize_human(w['model'])})"
-                            + (f" error={_sanitize_human(w['last_error'])}" if w.get("last_error") else "") for w in d["workers"]), flush=True))
+                f"  capacity: [{d['capacity']['min_concurrent']}..{d['capacity']['max_concurrent']}] "
+                f"recommended={d['capacity']['recommended']} max_worktrees={d['capacity']['max_worktrees']}"
+                + ("\n" + "\n".join(
+                    f"  {w['name']}: {w['state']} ({w['runner']} {_sanitize_human(w['model'])})"
+                    + (f" error={_sanitize_human(w['last_error'])}" if w.get("last_error") else "")
+                    for w in d["workers"]
+                ) if d["workers"] else ""), flush=True))
             return 0
         if cmd == "model":
             _emit(store.switch_model(args.name, _validate_cli_arg(args.model, "model")), as_json,
@@ -681,32 +736,44 @@ def _dispatch(args: argparse.Namespace) -> int:
                 timeout_sec=t_sec, allow_write=allow_w, allow_subagents=bool(args.allow_subagents),
                 swarm_dir=str(swarm_dir), role=eff_role))
             wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or "") or None)
-            wt_path, branch, b_owned = wm.create_v2(
-                repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id,
-                branch=args.branch, detach=bool(args.detach), worktree_root=wt_root)
-            created_wt = args.workspace == "share"
-            try:
-                base_sha = ""
-                if created_wt:
-                    res_sha = subprocess.run(
-                        ["git", "-C", str(wt_path), "rev-parse", "HEAD"],
-                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
-                    )
-                    if res_sha.returncode == 0:
-                        base_sha = res_sha.stdout.strip()
-                raw_w = store.add_worker(
-                    args.name, args.brief, runner=resolved_runner, model=resolved_model,
-                    workspace_mode=args.workspace, workspace_path=str(wt_path), branch_name=branch,
-                    permission_mode=perm_mode, fork_from=args.fork, timeout_sec=t_sec, stall_timeout_sec=s_sec,
-                    branch_owned=int(b_owned), allow_write=allow_w, allow_subagents=int(bool(args.allow_subagents)),
-                    parent_worker=parent_worker, role=eff_role, base_sha=base_sha)
-            except Exception:
-                if created_wt:
-                    try:
-                        wm.remove(repo_root, wt_path, branch, "share", force=True, branch_owned=b_owned, worktree_root=wt_root)
-                    except Exception:
-                        pass
-                raise
+            role_max_turns = int((sw_cfg.get("role_max_turns") or {}).get(eff_role, 0) or 0)
+            with admission_lock():
+                adm = check_admission(
+                    repo_root, workspace_mode=args.workspace, starting=1,
+                    force_capacity=bool(args.force_capacity), cfg=cfg,
+                    extra_db_paths=(swarm_dir / "board.db",),
+                )
+                for warn in adm.warnings:
+                    print(f"warning: {warn}", file=sys.stderr)
+                if not adm.allowed:
+                    raise RuntimeError(adm.reason)
+                wt_path, branch, b_owned = wm.create_v2(
+                    repo_root, swarm_dir, args.name, args.workspace, swarm_id=swarm_id,
+                    branch=args.branch, detach=bool(args.detach), worktree_root=wt_root)
+                created_wt = args.workspace == "share"
+                try:
+                    base_sha = ""
+                    sha_dir = wt_path if created_wt else (repo_root if (branch or eff_role == "builder") else None)
+                    if sha_dir is not None:
+                        res_sha = subprocess.run(
+                            ["git", "-C", str(sha_dir), "rev-parse", "HEAD"],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+                        )
+                        if res_sha.returncode == 0:
+                            base_sha = res_sha.stdout.strip()
+                    raw_w = store.add_worker(
+                        args.name, args.brief, runner=resolved_runner, model=resolved_model,
+                        workspace_mode=args.workspace, workspace_path=str(wt_path), branch_name=branch,
+                        permission_mode=perm_mode, fork_from=args.fork, timeout_sec=t_sec, stall_timeout_sec=s_sec,
+                        branch_owned=int(b_owned), allow_write=allow_w, allow_subagents=int(bool(args.allow_subagents)),
+                        parent_worker=parent_worker, role=eff_role, base_sha=base_sha, max_turns=role_max_turns)
+                except Exception:
+                    if created_wt:
+                        try:
+                            wm.remove(repo_root, wt_path, branch, "share", force=True, branch_owned=b_owned, worktree_root=wt_root)
+                        except Exception:
+                            pass
+                    raise
             _emit({**_public_worker(raw_w), "brief_seq": int(raw_w["brief_seq"])}, as_json,
                   lambda w: print(f"Added worker {w['name']} ({w['workspace_mode']}, brief #{w['brief_seq']})", flush=True))
             if not args.no_wake:
@@ -772,6 +839,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 seq_list = [int(p) for p in parts]
             res = store.read_board(since=eff_since, limit=args.limit, seqs=seq_list, status=bool(args.status))
             if args.status:
+                cap_bounds = _capacity_bounds(_capacity_profile(repo_root, load_config(repo_root)))
                 if caller_row is not None:
                     assert caller is not None
                     res = {
@@ -780,6 +848,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                         "head_seq": res["head_seq"],
                         "workers": [_public_worker(caller_row), *store.list_team_workers(caller)],
                     }
+                res = {**res, "capacity": cap_bounds}
                 _emit(res, as_json, lambda d: print(f"Swarm: {d['swarm_id']} (head_seq={d['head_seq']}) {_sanitize_human(d['title'])}\n" + "\n".join(f"  {w['name']}: {w['state']}" for w in d["workers"]), flush=True))
             else:
                 res = {**res, "next_since": _compute_next_since(res["messages"], eff_since, int(res["head_seq"]))}
