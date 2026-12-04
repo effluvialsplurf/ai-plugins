@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json, math, re, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -16,13 +17,34 @@ def _clean(text: Any) -> str:
     return _CTRL_RE.sub(" ", _ANSI_RE.sub("", str(text)).replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
 
 
-def _format_human_watch(snap: dict[str, Any]) -> str:
-    meta = snap["meta"]
+def _parse_iso_utc(ts: Any) -> datetime | None:
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _format_human_watch(snap: dict[str, Any], *, now: datetime | None = None) -> str:
+    meta, now_utc = snap["meta"], (now if now is not None else datetime.now(timezone.utc))
     rl = f" [RATE-LIMITED: {_clean(meta.get('rate_limit_reason') or '')}]" if meta.get("rate_limited_at") else ""
     lines = [f"Swarm: {_clean(meta['swarm_id'])} (head_seq={snap['head_seq']}) {_clean(meta.get('title') or '')}{rl}".rstrip(), "Workers:"]
     for w in snap["workers"]:
         act, err = _clean(w.get("last_activity_at") or "-"), (f" error={_clean(w['last_error'])}" if w.get("last_error") else "")
-        lines.append(f"  {_clean(w['name'])}: {_clean(w['state'])} ({_clean(w['runner'])}/{_clean(w['model'])}) turns={w['turn_count']} last_activity={act}{err}")
+        idle_str = ""
+        if w.get("state") == "working":
+            ev_dt, ts_dt = _parse_iso_utc(w.get("last_event_at")), _parse_iso_utc(w.get("turn_started_at"))
+            cands = [dt for dt in (ev_dt, ts_dt) if dt is not None]
+            ref_dt = max(cands) if cands else _parse_iso_utc(w.get("last_activity_at"))
+            if ref_dt is not None:
+                idle_s = max(0, int((now_utc - ref_dt).total_seconds()))
+                stall_lim = float(w.get("stall_timeout_sec") or 180.0)
+                badge = " [STALLING]" if stall_lim > 0 and idle_s >= 0.5 * stall_lim else ""
+                idle_str = f" idle={idle_s}s{badge}"
+        lines.append(f"  {_clean(w['name'])}: {_clean(w['state'])} ({_clean(w['runner'])}/{_clean(w['model'])}) turns={w['turn_count']} last_activity={act}{idle_str}{err}")
     lines.append("Usage Totals:")
     for u in snap["usage_totals"].values():
         lines.append(f"  {_clean(u['worker_name'])}: turns={u['turns']} in={u['input_tokens']} out={u['output_tokens']} cache={u['cache_read_tokens']}/{u['cache_write_tokens']} cost=${float(u['cost_usd']):.4f} duration_ms={u['duration_ms']}")
