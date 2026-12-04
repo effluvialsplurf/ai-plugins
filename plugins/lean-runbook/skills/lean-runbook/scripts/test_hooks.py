@@ -228,6 +228,68 @@ class TestHooks(Base):
                                   env=cl_env, text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(r_cl_pre.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_active_gates_sentinel_lifecycle_and_backfill(self):
+        repo_state = next(self.data.glob("repos/*/state.json"))
+        repo_hash = repo_state.parent.name
+        sentinel = self.data / "active-gates" / repo_hash
+        index_marker = self.data / ".active-index-v1"
+        self.assertTrue(sentinel.is_file())
+        self.assertTrue(index_marker.is_file())
+
+        # Unlink on done goldfish
+        self.rb("--cwd", str(self.repo), "done", "goldfish")
+        self.assertFalse(sentinel.exists())
+
+        # Re-open with new feature, unlink on skip gate
+        self.rb("--cwd", str(self.repo), "start", "feat2", "--force")
+        self.assertTrue(sentinel.is_file())
+        self.rb("--cwd", str(self.repo), "skip", "gate", "--reason", "ok")
+        self.assertFalse(sentinel.exists())
+
+        # Re-open with new feature, unlink on finish
+        self.rb("--cwd", str(self.repo), "start", "feat3", "--force")
+        self.assertTrue(sentinel.is_file())
+        self.rb("--cwd", str(self.repo), "finish")
+        self.assertFalse(sentinel.exists())
+
+        # Pre-backfill closed gate in another repo is indexed on hook_main
+        other = self.tmp / "other_backfill"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], env=self.env, check=True)
+        self.rb("--cwd", str(other), "start", "other-feat")
+        other_hash = next(p.parent.name for p in self.data.glob("repos/*/state.json") if p.parent.name != repo_hash)
+        other_sentinel = self.data / "active-gates" / other_hash
+        other_sentinel.unlink()
+        index_marker.unlink()
+
+        self.hook("pre-tool-use", self.payloads("cmd", "ls", "")["claude"], "--harness", "claude")
+        self.assertTrue(index_marker.is_file())
+        self.assertTrue(other_sentinel.is_file())
+        self.assertFalse(sentinel.exists())
+
+    def test_session_start_prefs_injection_and_unconfigured_antigravity(self):
+        self.rb("--cwd", str(self.repo), "finish")
+        # Unconfigured Antigravity inactive session strictly preserves {}
+        self.assertEqual(self.hook("session-start", {"cwd": str(self.repo)}, "--harness", "antigravity"), {})
+
+        # Global config ~/.config/ai-plugins/config.json
+        cfg_dir = Path(self.env["HOME"]) / ".config" / "ai-plugins"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "config.json").write_text(json.dumps({
+            "orchestration_tool": "hivectl",
+            "review_policy": "cross-vendor-if-available",
+        }))
+        cl_out = self.hook("session-start", {"cwd": str(self.repo)}, "--harness", "claude")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Prefs: orchestration_tool=hivectl review_policy=cross-vendor-if-available", cl_out)
+        agy_out = self.hook("session-start", {"cwd": str(self.repo)}, "--harness", "antigravity")["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Prefs: orchestration_tool=hivectl review_policy=cross-vendor-if-available", agy_out)
+
+        # Repo-local .ai-plugins.json overrides global config
+        (self.repo / ".ai-plugins.json").write_text(json.dumps({"review_policy": "same-family-ok"}))
+        self.rb("--cwd", str(self.repo), "start", "feat-prefs")
+        active_out = self.hook("session-start", {"cwd": str(self.repo)}, "--harness", "antigravity")["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("Prefs: orchestration_tool=hivectl review_policy=same-family-ok", active_out)
+
 
 class TestPreCommit(Base):
     def stage(self, name):

@@ -75,9 +75,60 @@ def repo_root_for(cwd: str | None) -> Path:
     return base
 
 
+def repo_hash(repo: Path) -> str:
+    return hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:16]
+
+
+def active_gates_dir() -> Path:
+    return data_root() / "active-gates"
+
+
+def active_index_marker() -> Path:
+    return data_root() / ".active-index-v1"
+
+
 def state_path_for(repo: Path) -> Path:
-    h = hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:16]
-    return data_root() / "repos" / h / "state.json"
+    return data_root() / "repos" / repo_hash(repo) / "state.json"
+
+
+def sync_active_gate(repo: Path, state: dict[str, Any] | None) -> None:
+    gates_dir = active_gates_dir()
+    gates_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = gates_dir / repo_hash(repo)
+    if isinstance(state, dict) and gate_is_closed(state):
+        sentinel.write_text("", encoding="utf-8")
+    else:
+        try:
+            sentinel.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def ensure_active_index() -> None:
+    marker = active_index_marker()
+    if marker.is_file():
+        return
+    root = data_root()
+    gates_dir = active_gates_dir()
+    gates_dir.mkdir(parents=True, exist_ok=True)
+    repos_dir = root / "repos"
+    if repos_dir.is_dir():
+        for state_file in repos_dir.glob("*/state.json"):
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(st, dict) and gate_is_closed(st):
+                (gates_dir / state_file.parent.name).write_text("", encoding="utf-8")
+    fd, tmp = tempfile.mkstemp(dir=str(root), prefix=".active-index-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("1\n")
+        os.replace(tmp, marker)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 def load_state(repo: Path) -> dict[str, Any] | None:
@@ -103,6 +154,8 @@ def save_state(repo: Path, state: dict[str, Any]) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    ensure_active_index()
+    sync_active_gate(repo, state)
 
 
 def current_stage(state: dict[str, Any]) -> tuple[int, str]:
@@ -759,14 +812,37 @@ def decide_cmd(state: dict[str, Any], cmd: str) -> Decision:
     return ALLOW
 
 
-def format_session_start(state: dict[str, Any], script_paths: dict[str, str]) -> str:
+def load_ai_plugins_prefs(repo: Path) -> dict[str, str]:
+    prefs: dict[str, str] = {}
+    for cfg_path in (Path.home() / ".config" / "ai-plugins" / "config.json", repo / ".ai-plugins.json"):
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            for key in ("orchestration_tool", "review_policy"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    prefs[key] = val.strip()
+    return prefs
+
+
+def format_session_start(
+    state: dict[str, Any],
+    script_paths: dict[str, str],
+    prefs: dict[str, str] | None = None,
+) -> str:
     scripts = " ".join(f"{k}={v}" for k, v in script_paths.items())
+    pref_parts = [f"{k}={prefs[k]}" for k in ("orchestration_tool", "review_policy") if prefs and prefs.get(k)]
+    pref_suffix = f" | Prefs: {' '.join(pref_parts)}" if pref_parts else ""
     if not state.get("active"):
-        return f"lean-runbook scripts (fallback if shims not on PATH): {scripts}"
+        return f"lean-runbook scripts (fallback if shims not on PATH): {scripts}{pref_suffix}"
     idx, st = current_stage(state)
     epic_tag = f" [epic: {state['epic']}]" if state.get("epic") else ""
     return (f"lean-runbook active: {state['slug']}{epic_tag} | Stage {idx}/{len(STAGES)} ({st}) | Gate: {'CLOSED' if gate_is_closed(state) else 'OPEN'} "
-            f"| Next: {next_guidance(state)} | Scripts: {scripts}")
+            f"| Next: {next_guidance(state)} | Scripts: {scripts}{pref_suffix}")
 
 
 def tool_action(harness: str, payload: dict[str, Any]) -> tuple[str, Any, Any, bool]:
@@ -796,6 +872,7 @@ def tool_action(harness: str, payload: dict[str, Any]) -> tuple[str, Any, Any, b
 
 def hook_main(event: str, harness: str) -> int:
     try:
+        ensure_active_index()
         payload = read_hook_stdin()
         if harness == "auto":  # protocol is chosen by payload keys
             harness = "claude" if {"tool_input", "hook_event_name"} & payload.keys() else "antigravity" if {"toolCall", "workspacePaths"} & payload.keys() else "unknown"
@@ -803,11 +880,12 @@ def hook_main(event: str, harness: str) -> int:
         state = load_state(repo)
         if not isinstance(state, dict) or not state.get("active"):
             state = {"active": False, "repo": str(repo)}  # inactive: only the state-dir protection applies
-        if harness == "unknown" or (event == "session-start" and not state["active"] and harness != "claude"):
+        prefs = load_ai_plugins_prefs(repo) if event == "session-start" else {}
+        if harness == "unknown" or (event == "session-start" and not state["active"] and harness != "claude" and not prefs):
             print(json.dumps({"decision": "allow"} if harness == "antigravity" and event == "pre-tool-use" else {}))
         elif event == "session-start":
             here = Path(__file__).resolve()
-            msg = format_session_start(state, {"runbook.py": str(here), "design_check.py": str(here.parents[2] / "lean-design/scripts/design_check.py")})
+            msg = format_session_start(state, {"runbook.py": str(here), "design_check.py": str(here.parents[2] / "lean-design/scripts/design_check.py")}, prefs=prefs)
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}} if harness == "claude"
                              else {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}))
         else:
