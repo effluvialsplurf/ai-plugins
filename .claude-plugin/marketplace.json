@@ -25,7 +25,7 @@
     },
     {
       "name": "lean-runbook",
-      "version": "0.4.3",
+      "version": "0.4.4",
       "description": "Token-efficient design and build workflow: lean-design (budgeted design docs, 3-doc handoff) and lean-runbook (vertical-slice TDD build loop).",
       "source": "./plugins/lean-runbook",
       "category": "development",
@@ -33,7 +33,7 @@
     },
     {
       "name": "hive",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "description": "Minimal local multi-agent swarm: spawn background workers on Claude or other CLIs, coordinate through a shared board via MCP tools or a UNIX CLI.",
       "source": "./plugins/hive",
       "category": "development",

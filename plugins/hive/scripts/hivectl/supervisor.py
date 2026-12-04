@@ -168,7 +168,19 @@ def _finish_turn(
         return _alert(store, "worker-error", f"worker {name} exit {res.exit_code}: {err[:200]}", tok)
     if result is not None and result.usage:
         u = {k: max(0, int(v or 0)) for k, v in result.usage.items()}
-        try: store.record_turn_usage(name, n, model=model, cost_usd=max(0.0, float(result.cost_usd or 0.0)), duration_ms=max(0, int(result.duration_ms or 0)), exit_code=0, **u)
+        raw_cost = max(0.0, float(result.cost_usd or 0.0))
+        turn_cost = raw_cost
+        if result.cost_is_cumulative and t.req.session_id:
+            with store._read_tx() as conn:
+                prev_cost = float(
+                    conn.execute(
+                        "SELECT COALESCE(SUM(cost_usd), 0.0) FROM turn_usage WHERE worker_name = ? AND turn_no < ?",
+                        (name, n),
+                    ).fetchone()[0]
+                )
+            if prev_cost > 0.0 and raw_cost >= prev_cost:
+                turn_cost = raw_cost - prev_cost
+        try: store.record_turn_usage(name, n, model=model, cost_usd=turn_cost, duration_ms=max(0, int(result.duration_ms or 0)), exit_code=0, **u)
         except ValueError: pass
     if n >= max_turns:
         store.mark_stopped(name, dmax, error=f"Reached max_turns ({max_turns})")

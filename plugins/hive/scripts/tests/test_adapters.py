@@ -323,6 +323,17 @@ class TestAdapters(unittest.TestCase):
         self.assertIn("foreground", d)
         self.assertIn("lean-runbook done", d)
         self.assertIn("coordinator", d)
+        self.assertIn('hivectl post --as w1 "@coordinator ..."', d)
+        d_mgr = format_prompt_delta({"name": "leaf1", "parent_worker": "mgr1"}, [])
+        self.assertIn('hivectl post --as leaf1 "@mgr1 ..."', d_mgr)
+        self.assertIn("report results to @mgr1", d_mgr)
+
+    def test_stream_parser_marks_cumulative_vs_per_turn_cost(self) -> None:
+        p = StreamParser()
+        ev_cum = p.feed_chunk(_line({"type": "result", "total_cost_usd": 1.25}))[0]
+        self.assertEqual((ev_cum.cost_usd, ev_cum.cost_is_cumulative), (1.25, True))
+        ev_turn = p.feed_chunk(_line({"type": "result", "cost_usd": 0.40}))[0]
+        self.assertEqual((ev_turn.cost_usd, ev_turn.cost_is_cumulative), (0.40, False))
 
     def test_template_adapter_guardrails_and_custom_cmd(self) -> None:
         # Codex supports readonly, edit, unsafe

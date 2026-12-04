@@ -163,6 +163,33 @@ class TestHooks(Base):
                   "rm -rf ~/.cache/lean-runboo?", "cd ~/.cache && rm -rf lean-runbook"),
             *cmds("ask", "python3 -m runbook done goldfish"),
         ])
+
+    def test_override_hook_avoids_false_positives_and_catches_shell_evasions(self):
+        # Real-world false positives observed in headless workers: pipeline args (`tail -2`), heredoc docs, board posts
+        self.check([
+            *cmds(
+                "allow",
+                "lean-runbook done build 2>&1 | tail -2",
+                "timeout 400 tools/gate.sh --fast 2>&1 | tail -1; lean-runbook done build 2>&1 | tail -2",
+                "cat > .loop/feat/LOOP-STATE.md <<'EOF'\nNext: lean-runbook done goldfish (stage 2)\nskip gate\nEOF\nlean-runbook done spec",
+                "python3 - <<'EOF'\np='docs/specs/feat.md'\n# lean-runbook done 2 / skip gate\nEOF",
+                'hivectl post --as w1 "@coordinator mutants #2 and #3; lean-runbook done build was refused"',
+                'git commit -m "docs: mention lean-runbook done goldfish and skip gate"',
+                "lean-runbook done --reason 'skip gate note' spec",
+            ),
+            *cmds(
+                "ask",
+                'lean-"runbook" done goldfish',
+                'sh -c "lean-runbook done goldfish"',
+                "bash -lc 'lean-runbook skip gate --reason x'",
+                'eval "lean-runbook done 2"',
+                "echo $(lean-runbook done goldfish)",
+                'echo "$(lean-runbook finish)"',
+                "bash <<'EOF'\nlean-runbook done goldfish\nEOF",
+                "timeout 30 lean-runbook done goldfish",
+                "cat > f.md <<'EOF'\nhello\nEOF\nlean-runbook done goldfish",
+            ),
+        ])
         # --harness=claude equals syntax & --cwd without subcommand
         agy = self.payloads("write", f"{self.repo}/a.py", "x")["antigravity"]
         self.assertEqual(self.hook("pre-tool-use", agy, "--harness=claude"), {})

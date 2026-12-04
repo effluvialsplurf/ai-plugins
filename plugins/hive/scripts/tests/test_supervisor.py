@@ -970,6 +970,38 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(snaps[0]["turn_no"], 1)
         self.assertIn("max1", (self.swarm_dir / snaps[0]["diff_relpath"]).read_text(encoding="utf-8"))
 
+    def test_resumed_cumulative_total_cost_usd_records_incremental_deltas(self) -> None:
+        self.store.init_swarm("default", str(self.root), max_concurrent=2, max_turns=10)
+        self.store.add_worker("w-cum", "turn 1")
+        self.store.add_worker("w-per", "turn 1")
+        cnt_dir = self.root / "cost_cnt"
+        cnt_dir.mkdir()
+        fac = self._stream_stub(
+            f"cfile = Path({str(cnt_dir)!r}) / f'{{agent}}.n'\n"
+            f"n = int(cfile.read_text()) + 1 if cfile.exists() else 1\n"
+            f"cfile.write_text(str(n))\n"
+            f"emit({{'type':'system','subtype':'init','session_id':f'sid-{{agent}}'}})\n"
+            f"if agent == 'w-cum':\n"
+            f"    totals = [1.25, 2.50, 4.25]\n"
+            f"    emit({{'type':'result','result':'ok','usage':{{'input_tokens':10,'output_tokens':5}},'total_cost_usd':totals[n-1],'duration_ms':100}})\n"
+            f"else:\n"
+            f"    per = [1.00, 0.50]\n"
+            f"    emit({{'type':'result','result':'ok','usage':{{'input_tokens':10,'output_tokens':5}},'cost_usd':per[n-1],'duration_ms':100}})\n"
+        )
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        self.store.post_message("coordinator", "@w-cum @w-per turn 2")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+        self.store.post_message("coordinator", "@w-cum turn 3")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.03, tick_sec=0.01, adapter_factory=fac)
+
+        insp_cum = self.store.inspect_worker("w-cum")
+        self.assertEqual([round(t["cost_usd"], 4) for t in insp_cum["turn_usage"]], [1.25, 1.25, 1.75])
+        self.assertAlmostEqual(insp_cum["usage_totals"]["cost_usd"], 4.25, places=6)
+
+        insp_per = self.store.inspect_worker("w-per")
+        self.assertEqual([round(t["cost_usd"], 4) for t in insp_per["turn_usage"]], [1.00, 0.50])
+        self.assertAlmostEqual(insp_per["usage_totals"]["cost_usd"], 1.50, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

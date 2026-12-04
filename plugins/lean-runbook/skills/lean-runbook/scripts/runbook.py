@@ -470,9 +470,14 @@ def decide_write(state: dict[str, Any], path: Any, content: Any, is_edit: bool) 
 STATE_DIR = ".cache/lean-runbook"
 STATE_GLOB_RE = re.compile(r"\.cache/[^\s;|&]*lean-runboo[k*?\[\]]")
 STATE_CD_RE = re.compile(r"\bcd\b[^\n;|&]*\.cache\b[^\n]*\blean-runboo[k*?\[\]]")
-CLI_RE = re.compile(r"runbook\.py|(?<![\w.-])lean-runbook(?![\w./-])|\bpython3?\s+-m\s+runbook\b")  # may follow "/": shim invoked by path
-OVERRIDE_RE = re.compile(r"\b(skip\b.*\bgate|done\b.*\b(goldfish|0*2(?![>\w]))|start\b.*--force)\b", re.I | re.S)
 EVASION_RE = re.compile(r"[\"'\\{}]")  # defeats quote/brace evasion such as lean-"runbook"
+_HEREDOC_RE = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_.-]*)\2")
+_SHELL_HEREDOC_RE = re.compile(r"(?:^|[;&|(\s])(?:[^\s;&|(]*/)?(?:sh|bash|zsh|dash|ksh|eval)\b")
+_REDIR_RE = re.compile(r"^\d*(?:>>?|<<?|&>|<>)(.*)$")
+_RUNBOOK_CMD_RE = re.compile(r"(?:.*/)?(?:lean-runbook|runbook\.py)$")
+_INTERP_CMD_RE = re.compile(r"(?:.*/)?(?:python3?|sh|bash)$")
+_SHELL_CMD_RE = re.compile(r"(?:.*/)?(?:sh|bash|zsh|dash|ksh)$")
+_VALUE_FLAGS = frozenset({"--cwd", "--reason", "--epic"})
 
 
 def _normalize_cmd_paths(plain: str) -> str:
@@ -483,17 +488,220 @@ def _normalize_cmd_paths(plain: str) -> str:
     return re.sub(r"[^\s;|&()<>#]+", norm_tok, plain)
 
 
-def _extract_cmd_cwd(cmd: str) -> str | None:
-    try:
-        words = shlex.split(cmd)
-    except ValueError:
-        return None
-    for idx, tok in enumerate(words):
-        if tok == "--cwd" and idx + 1 < len(words):
-            return words[idx + 1]
+def _strip_data_heredocs(script: str) -> str:
+    """Drop heredoc bodies for non-shell commands (e.g. cat/python3 writing specs) so doc text isn't parsed as CLI args."""
+    out: list[str] = []
+    lines = script.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        m = _HEREDOC_RE.search(line)
+        if m and not _SHELL_HEREDOC_RE.search(line[: m.start()]):
+            strip_tabs, delim = bool(m.group(1)), m.group(3)
+            while i < len(lines):
+                cand = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                i += 1
+                if cand == delim:
+                    break
+    return "\n".join(out)
+
+
+def _split_shell_segments(script: str) -> list[str]:
+    """Split a shell script into simple command segments, also extracting `$(...)` and backtick substitutions."""
+    segs: list[str] = []
+    buf: list[str] = []
+    n, i = len(script), 0
+    in_sq = in_dq = False
+
+    def flush() -> None:
+        s = "".join(buf).strip()
+        buf.clear()
+        if s:
+            segs.append(s)
+
+    while i < n:
+        ch = script[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+        elif in_dq:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(script[i + 1])
+                i += 2
+            elif ch == '"':
+                buf.append(ch)
+                in_dq = False
+                i += 1
+            elif ch == "$" and i + 1 < n and script[i + 1] == "(":
+                depth, j = 1, i + 2
+                while j < n and depth > 0:
+                    if script[j] == "(":
+                        depth += 1
+                    elif script[j] == ")":
+                        depth -= 1
+                    j += 1
+                inner = script[i + 2 : j - 1] if depth == 0 else script[i + 2 :]
+                segs.extend(_split_shell_segments(inner))
+                buf.append(script[i:j])
+                i = j
+            elif ch == "`":
+                j = script.find("`", i + 1)
+                inner = script[i + 1 : j] if j != -1 else script[i + 1 :]
+                segs.extend(_split_shell_segments(inner))
+                end = j + 1 if j != -1 else n
+                buf.append(script[i:end])
+                i = end
+            else:
+                buf.append(ch)
+                i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(script[i + 1])
+                i += 2
+            elif ch == "'":
+                in_sq = True
+                buf.append(ch)
+                i += 1
+            elif ch == '"':
+                in_dq = True
+                buf.append(ch)
+                i += 1
+            elif ch == "#" and (not buf or buf[-1].isspace()):
+                flush()
+                nl = script.find("\n", i)
+                i = n if nl == -1 else nl + 1
+            elif ch in ";|&\n()":
+                flush()
+                i += 1
+            elif ch == "$" and i + 1 < n and script[i + 1] == "(":
+                flush()
+                i += 2
+            elif ch == "`":
+                flush()
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+    flush()
+    return segs
+
+
+def _strip_redirections(words: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    i = 0
+    while i < len(words):
+        m = _REDIR_RE.match(words[i])
+        if m:
+            if not m.group(1) and i + 1 < len(words):
+                i += 2
+            else:
+                i += 1
+            continue
+        cleaned.append(words[i])
+        i += 1
+    return cleaned
+
+
+def _extract_runbook_invocations(script: str, depth: int = 0) -> list[list[str]]:
+    """Return the argument list for every actual `lean-runbook` / `runbook.py` / `python -m runbook` invocation."""
+    if depth > 4:
+        return []
+    joined = script.replace("\\\n", "")
+    stripped = _strip_data_heredocs(joined)
+    invocations: list[list[str]] = []
+    for seg in _split_shell_segments(stripped):
+        try:
+            words = shlex.split(seg, comments=True)
+        except ValueError:
+            words = EVASION_RE.sub("", seg).split()
+        words = _strip_redirections(words)
+        while words and re.fullmatch(r"\w+=.*", words[0]):
+            words.pop(0)
+        # Peel common shell wrappers (`command`, `exec`, `env`, `nohup`, `time`, `timeout N`)
+        while words:
+            head = words[0].replace("{", "").replace("}", "")
+            if head in ("command", "exec", "nohup", "time", "env"):
+                words.pop(0)
+                while words and (words[0].startswith("-") or re.fullmatch(r"\w+=.*", words[0])):
+                    words.pop(0)
+            elif head == "timeout" and len(words) >= 2:
+                words.pop(0)
+                while words and words[0].startswith("-"):
+                    if words[0] in ("-k", "-s", "--kill-after", "--signal") and len(words) >= 2:
+                        words.pop(0)
+                    words.pop(0)
+                if words:
+                    words.pop(0)  # duration
+            else:
+                break
+        if not words:
+            continue
+        cmd0 = words[0].replace("{", "").replace("}", "")
+        if cmd0 == "eval" and len(words) > 1:
+            invocations.extend(_extract_runbook_invocations(" ".join(words[1:]), depth + 1))
+            continue
+        if _SHELL_CMD_RE.fullmatch(cmd0):
+            # Inspect `sh -c "..."` / `bash -lc "..."`
+            for idx in range(1, len(words) - 1):
+                if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", words[idx]):
+                    invocations.extend(_extract_runbook_invocations(words[idx + 1], depth + 1))
+                    break
+        if _RUNBOOK_CMD_RE.fullmatch(cmd0):
+            invocations.append(words[1:])
+        elif _INTERP_CMD_RE.fullmatch(cmd0) and len(words) >= 2:
+            if len(words) >= 3 and words[1] == "-m" and words[2].replace("{", "").replace("}", "") == "runbook":
+                invocations.append(words[3:])
+            elif _RUNBOOK_CMD_RE.fullmatch(words[1].replace("{", "").replace("}", "")):
+                invocations.append(words[2:])
+    return invocations
+
+
+def _extract_args_cwd(args: list[str]) -> str | None:
+    for idx, tok in enumerate(args):
+        if tok == "--cwd" and idx + 1 < len(args):
+            return args[idx + 1]
         if tok.startswith("--cwd="):
             return tok.split("=", 1)[1]
     return None
+
+
+def _is_override_invocation(args: list[str], gate_closed: bool) -> bool:
+    pos: list[str] = []
+    flags: set[str] = set()
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in _VALUE_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _VALUE_FLAGS):
+            i += 1
+            continue
+        if tok.startswith("--"):
+            flags.add(tok.lower())
+            i += 1
+            continue
+        pos.append(tok)
+        i += 1
+    if not pos:
+        return False
+    sub = pos[0].lower()
+    rest = [p.lower() for p in pos[1:]]
+    if sub == "done" and any(p == "goldfish" or re.fullmatch(r"0*2", p) for p in rest):
+        return True
+    if sub == "skip" and "gate" in rest:
+        return True
+    if sub == "start" and "--force" in flags:
+        return True
+    if sub == "finish" and gate_closed:
+        return True
+    return False
 
 
 def _state_for_path(target_path: Path, fallback: dict[str, Any]) -> dict[str, Any]:
@@ -539,14 +747,14 @@ def decide_cmd(state: dict[str, Any], cmd: str) -> Decision:
     )
     if hits_state and not is_cli_call(cmd):
         return Decision("deny", "Direct access to the lean-runbook state directory is blocked. Use the lean-runbook CLI.")
-    if CLI_RE.search(plain):
+    for inv_args in _extract_runbook_invocations(cmd):
         active_state = state if state.get("active") else None
-        cmd_cwd = _extract_cmd_cwd(cmd)
+        cmd_cwd = _extract_args_cwd(inv_args)
         if cmd_cwd:
             target_st = load_state(repo_root_for(cmd_cwd))
             if isinstance(target_st, dict) and target_st.get("active"):
                 active_state = target_st
-        if active_state and (OVERRIDE_RE.search(plain) or (gate_is_closed(active_state) and re.search(r"\bfinish\b", plain))):
+        if active_state and _is_override_invocation(inv_args, gate_is_closed(active_state)):
             return Decision("ask", f"lean-runbook: opening, bypassing, resetting or abandoning the spec gate for '{active_state['slug']}' needs explicit user approval.")
     return ALLOW
 

@@ -157,7 +157,9 @@ def parse_jsonl_activity(line: str) -> dict[str, Any]:
             full = "\n---\n".join(tr_parts)
             return {"kind": "tool_result", "summary": full[:200], "text": full[:_MAX_EVENT_TEXT]}
     if t == "result":
-        raw_c = obj.get("cost_usd")
+        raw_c = obj.get("total_cost_usd")
+        if raw_c is None:
+            raw_c = obj.get("cost_usd")
         try:
             cost = 0.0 if isinstance(raw_c, bool) or raw_c is None else float(raw_c)
             cost = cost if math.isfinite(cost) and cost >= 0.0 else 0.0

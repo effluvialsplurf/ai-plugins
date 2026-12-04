@@ -114,6 +114,32 @@ class TestReviewUISPA(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_widget_container_fill_and_worker_conveniences(self) -> None:
+        # Declarative flex-fill layout rules so widgets always fill their grid containers cleanly
+        for css_rule in (
+            ".wgrid > .card{height:100%}",
+            ".fill-col{display:flex;flex-direction:column;",
+            ".scroll-fill{flex:1;min-height:0;overflow:auto;",
+            ".ev-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:nowrap;",
+        ):
+            self.assertIn(css_rule, SPA_HTML)
+        # Worker presentation, team grouping, priority selection, copy & cross-tab conveniences
+        for marker in (
+            "function rolePill(",
+            "function groupWorkersByTeam(",
+            "function priorityWorkers(",
+            "function sortReviewWorkers(",
+            "data-toggle-team",
+            "data-role-filter",
+            "data-copy=",
+            "data-jump-review=",
+            "data-review-diffs-toggle",
+            "fmtRelTime",
+            "renderEventBody",
+            '<details class="ev-details">',
+        ):
+            self.assertIn(marker, SPA_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

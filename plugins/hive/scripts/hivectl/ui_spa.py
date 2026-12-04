@@ -1,4 +1,4 @@
-"""Zero-dependency single-file HTML/CSS/JS SPA for `hivectl ui` (v3 hybrid layout)."""
+"""Zero-dependency single-file HTML/CSS/JS SPA for `hivectl ui` (v4 declarative modern layout)."""
 from __future__ import annotations
 
 SPA_HTML = r"""<!doctype html>
@@ -9,137 +9,217 @@ SPA_HTML = r"""<!doctype html>
 <title>Hive UI</title>
 <style>
 :root{
-  --bg:#0d1117;--surface:#161b22;--surface2:#1c2128;--border:#30363d;--border-soft:#21262d;
-  --fg:#e6edf3;--muted:#8b949e;--primary:#58a6ff;--primary-fg:#0d1117;
-  --success:#3fb950;--warning:#d29922;--error:#f85149;--accent:#21262d;
-  --c1:#58a6ff;--c2:#3fb950;--c3:#d29922;--c4:#bc8cff;--c5:#f778ba;
+  --bg:#0b0f17;--surface:#111722;--surface2:#171f2e;--border:#242f42;--border-soft:#1b2434;
+  --fg:#e7edf6;--muted:#8a99ad;--primary:#58a6ff;--primary-fg:#0b0f17;
+  --success:#3fb950;--warning:#e3a029;--error:#f85149;--accent:#1f2a3d;
+  --purple:#bc8cff;--teal:#39c5cf;--pink:#f778ba;
+  --c1:#58a6ff;--c2:#3fb950;--c3:#e3a029;--c4:#bc8cff;--c5:#39c5cf;
+  --shadow:0 1px 2px rgba(0,0,0,.28),0 4px 14px rgba(0,0,0,.16);
   --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
 }
 [data-theme="light"]{
-  --bg:#f6f8fa;--surface:#ffffff;--surface2:#f0f3f6;--border:#d0d7de;--border-soft:#e5e9ee;
-  --fg:#1f2328;--muted:#59636e;--primary:#0969da;--primary-fg:#ffffff;
-  --success:#1a7f37;--warning:#9a6700;--error:#cf222e;--accent:#eaeef2;
-  --c1:#0969da;--c2:#1a7f37;--c3:#9a6700;--c4:#8250df;--c5:#bf3989;
+  --bg:#f4f6fa;--surface:#ffffff;--surface2:#f0f3f8;--border:#d5dce6;--border-soft:#e6ebf2;
+  --fg:#17202e;--muted:#5b6778;--primary:#0969da;--primary-fg:#ffffff;
+  --success:#1a7f37;--warning:#9a6700;--error:#cf222e;--accent:#e8eef6;
+  --purple:#8250df;--teal:#0e7c86;--pink:#bf3989;
+  --c1:#0969da;--c2:#1a7f37;--c3:#9a6700;--c4:#8250df;--c5:#0e7c86;
+  --shadow:0 1px 2px rgba(15,23,42,.05),0 2px 8px rgba(15,23,42,.03);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 var(--sans);min-height:100vh;display:flex;flex-direction:column}
+html{color-scheme:dark}
+[data-theme="light"]{color-scheme:light}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.48 var(--sans);min-height:100vh;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
 button,select,input{font:inherit;color:inherit}
 button{cursor:pointer}
+*{scrollbar-width:thin;scrollbar-color:var(--border) transparent}
 .mono{font-family:var(--mono)}
 .muted{color:var(--muted)}
 .num{font-variant-numeric:tabular-nums}
-.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.nowrap{white-space:nowrap;flex-shrink:0}
+.clamp2{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap;word-break:break-word}
 .clamp3{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap;word-break:break-word}
-header{position:sticky;top:0;z-index:20;background:var(--surface);border-bottom:1px solid var(--border);padding:10px 16px}
-.bar{max-width:1440px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
-.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex-shrink:0}
-.dot-live{background:var(--success);box-shadow:0 0 0 3px color-mix(in srgb,var(--success) 25%,transparent)}
+
+@keyframes hive-pulse{
+  0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--success) 55%,transparent)}
+  70%{box-shadow:0 0 0 6px transparent}
+  100%{box-shadow:0 0 0 0 transparent}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+header{position:sticky;top:0;z-index:25;background:color-mix(in srgb,var(--surface) 90%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:9px 18px}
+.bar{max-width:1460px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.row-nowrap{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;min-width:0}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.dot-live{background:var(--success);animation:hive-pulse 2s infinite}
 .dot-idle{background:var(--primary)}
 .dot-warn{background:var(--warning)}
 .dot-muted{background:var(--muted)}
-.brand{font-weight:700;font-size:14px;letter-spacing:-0.01em}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--surface2);color:var(--muted)}
-.pill-success{color:var(--success);border-color:color-mix(in srgb,var(--success) 40%,transparent);background:color-mix(in srgb,var(--success) 13%,transparent)}
-.pill-primary{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 40%,transparent);background:color-mix(in srgb,var(--primary) 13%,transparent)}
-.pill-warning{color:var(--warning);border-color:color-mix(in srgb,var(--warning) 40%,transparent);background:color-mix(in srgb,var(--warning) 13%,transparent)}
-.pill-error{color:var(--error);border-color:color-mix(in srgb,var(--error) 40%,transparent);background:color-mix(in srgb,var(--error) 13%,transparent)}
-.btn{background:var(--surface2);border:1px solid var(--border);color:var(--fg);padding:5px 10px;border-radius:6px;font-size:12px;display:inline-flex;align-items:center;gap:5px}
-.btn:hover:not(:disabled){background:var(--accent)}
-.btn:disabled{opacity:.42;cursor:not-allowed}
-.btn-primary{background:var(--primary);color:var(--primary-fg);border-color:var(--primary);font-weight:600}
-.btn-primary:hover:not(:disabled){filter:brightness(1.08);background:var(--primary)}
-.btn-danger{color:var(--error);border-color:color-mix(in srgb,var(--error) 45%,transparent);background:color-mix(in srgb,var(--error) 10%,transparent)}
-.btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--error) 20%,transparent)}
-.btn-sm{padding:3px 7px;font-size:11px}
-select,input[type=text]{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:12px}
-select:focus,input[type=text]:focus{outline:none;border-color:var(--primary)}
-.subbar{background:var(--surface2);border-bottom:1px solid var(--border);padding:0 16px}
-.tabs{max-width:1440px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;overflow-x:auto}
-.tab-list{display:flex;gap:4px}
-.tab{background:none;border:0;border-bottom:2px solid transparent;padding:10px 14px;font-size:12px;font-weight:500;color:var(--muted);white-space:nowrap}
-.tab:hover{color:var(--fg)}
-.tab.active{color:var(--fg);border-bottom-color:var(--primary);font-weight:600}
-main{max-width:1440px;width:100%;margin:0 auto;padding:16px;flex:1}
-.banner{padding:10px 14px;border-radius:8px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px}
-.card{background:var(--surface);border:1px solid var(--border);border-radius:8px;display:flex;flex-direction:column;min-width:0}
-.card-hdr{padding:10px 14px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.card-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0}
-.card-body{padding:12px 14px;flex:1;min-width:0}
-.kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
-.kpi{background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:10px 12px}
-.kpi-val{font-size:20px;font-weight:700;margin-top:3px}
-.wgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
-.span-1{grid-column:span 1}.span-2{grid-column:span 2}.span-3{grid-column:span 3}
-@media(max-width:1050px){.wgrid{grid-template-columns:1fr}.span-1,.span-2,.span-3{grid-column:span 1}}
-.w-drag{opacity:.45;outline:2px dashed var(--primary)}
-.w-over{outline:2px solid var(--primary)}
-.drag-hdr{cursor:move;background:var(--surface2)}
-.tbl-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:7px}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--border-soft);white-space:nowrap}
-th{background:var(--surface2);color:var(--muted);font-weight:600;user-select:none}
-th.sort{cursor:pointer}th.sort:hover{color:var(--fg)}
-td.r,th.r{text-align:right}
-tbody tr:last-child td{border-bottom:0}
-tbody tr.clickable{cursor:pointer}
-tbody tr.clickable:hover{background:color-mix(in srgb,var(--accent) 70%,transparent)}
-tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
-.split{display:grid;grid-template-columns:280px minmax(0,1fr);gap:14px;align-items:start}
-@media(max-width:960px){.split{grid-template-columns:1fr}}
-.compare-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
-@media(max-width:1100px){.compare-grid{grid-template-columns:1fr}}
-.agent-btn{width:100%;text-align:left;background:transparent;border:1px solid transparent;border-radius:7px;padding:8px 10px;display:flex;flex-direction:column;gap:3px}
-.agent-btn:hover{background:var(--accent)}
-.agent-btn.sel{background:color-mix(in srgb,var(--primary) 13%,transparent);border-color:color-mix(in srgb,var(--primary) 50%,transparent)}
-.stream{display:flex;flex-direction:column;gap:7px;max-height:390px;overflow:auto;padding-right:3px}
-.ev{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-size:12px}
-.ev-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
-.ev-body{white-space:pre-wrap;word-break:break-word;line-height:1.45}
-.lanes{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
-.lane{background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:10px;display:flex;flex-direction:column;gap:7px}
-.bar-row{display:flex;flex-direction:column;gap:4px;margin-bottom:9px}
-.bar-track{height:7px;background:var(--bg);border:1px solid var(--border);border-radius:999px;overflow:hidden}
-.bar-fill{height:100%;border-radius:999px}
-.kv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:9px}
-.kv{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
-.kv-k{font-size:11px;color:var(--muted)}
-.kv-v{font-size:12px;font-weight:600;margin-top:2px;word-break:break-all}
-.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:50;display:flex;align-items:center;justify-content:center;padding:16px}
-.modal{background:var(--surface);border:1px solid var(--border);border-radius:10px;max-width:460px;width:100%;padding:18px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
-.empty{padding:28px 16px;text-align:center;color:var(--muted);font-size:12px}
-.space-y{display:flex;flex-direction:column;gap:12px}
-.diff-box{background:var(--bg);border:1px solid var(--border);border-radius:7px;overflow:auto;max-height:560px;font-family:var(--mono);font-size:12px;line-height:1.45}
-.diff-line{padding:0 10px;white-space:pre;min-width:max-content}
-.diff-add{background:color-mix(in srgb,var(--success) 15%,transparent);color:var(--success)}
-.diff-del{background:color-mix(in srgb,var(--error) 15%,transparent);color:var(--error)}
-.diff-hunk{background:color-mix(in srgb,var(--primary) 12%,transparent);color:var(--primary);font-weight:600}
-.diff-hdr{background:var(--surface2);color:var(--fg);font-weight:700}
+.brand{font-weight:750;font-size:15px;letter-spacing:-0.02em}
+
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border);background:var(--surface2);color:var(--muted);white-space:nowrap;flex-shrink:0;line-height:1.35}
+.pill-success{color:var(--success);border-color:color-mix(in srgb,var(--success) 38%,transparent);background:color-mix(in srgb,var(--success) 13%,transparent)}
+.pill-primary{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 38%,transparent);background:color-mix(in srgb,var(--primary) 13%,transparent)}
+.pill-warning{color:var(--warning);border-color:color-mix(in srgb,var(--warning) 42%,transparent);background:color-mix(in srgb,var(--warning) 13%,transparent)}
+.pill-error{color:var(--error);border-color:color-mix(in srgb,var(--error) 42%,transparent);background:color-mix(in srgb,var(--error) 13%,transparent)}
+.role-manager{color:var(--purple);border-color:color-mix(in srgb,var(--purple) 40%,transparent);background:color-mix(in srgb,var(--purple) 14%,transparent)}
+.role-builder{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 38%,transparent);background:color-mix(in srgb,var(--primary) 12%,transparent)}
+.role-reviewer{color:var(--warning);border-color:color-mix(in srgb,var(--warning) 40%,transparent);background:color-mix(in srgb,var(--warning) 12%,transparent)}
+.role-planner{color:var(--teal);border-color:color-mix(in srgb,var(--teal) 40%,transparent);background:color-mix(in srgb,var(--teal) 12%,transparent)}
+.role-explorer{color:var(--success);border-color:color-mix(in srgb,var(--success) 38%,transparent);background:color-mix(in srgb,var(--success) 12%,transparent)}
 .sev-blocker{color:var(--error);border-color:color-mix(in srgb,var(--error) 45%,transparent);background:color-mix(in srgb,var(--error) 14%,transparent)}
 .sev-warn{color:var(--warning);border-color:color-mix(in srgb,var(--warning) 45%,transparent);background:color-mix(in srgb,var(--warning) 14%,transparent)}
 .sev-note{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 45%,transparent);background:color-mix(in srgb,var(--primary) 14%,transparent)}
+
+.btn{background:var(--surface2);border:1px solid var(--border);color:var(--fg);padding:5px 10px;border-radius:7px;font-size:12px;display:inline-flex;align-items:center;gap:5px;transition:background-color .14s ease,border-color .14s ease,color .14s ease,opacity .14s ease;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--accent);border-color:color-mix(in srgb,var(--primary) 40%,var(--border))}
+.btn:disabled{opacity:.42;cursor:not-allowed}
+.btn-primary{background:var(--primary);color:var(--primary-fg);border-color:var(--primary);font-weight:600}
+.btn-primary:hover:not(:disabled){filter:brightness(1.08);background:var(--primary);border-color:var(--primary)}
+.btn-danger{color:var(--error);border-color:color-mix(in srgb,var(--error) 45%,transparent);background:color-mix(in srgb,var(--error) 10%,transparent)}
+.btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--error) 20%,transparent)}
+.btn-ghost{background:transparent;border-color:transparent;color:var(--muted)}
+.btn-ghost:hover:not(:disabled){background:var(--accent);color:var(--fg);border-color:transparent}
+.btn-sm{padding:3px 8px;font-size:11px;border-radius:6px}
+.btn-xs{padding:2px 6px;font-size:10.5px;border-radius:5px}
+
+select,input[type=text]{background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:5px 9px;font-size:12px;transition:border-color .14s ease,box-shadow .14s ease}
+select:focus,input[type=text]:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 2px color-mix(in srgb,var(--primary) 20%,transparent)}
+
+.subbar{position:sticky;top:49px;z-index:20;background:color-mix(in srgb,var(--surface2) 92%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--border);padding:0 18px}
+.tabs{max-width:1460px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;overflow-x:auto}
+.tab-list{display:flex;gap:2px}
+.tab{background:none;border:0;border-bottom:2px solid transparent;padding:10px 14px;font-size:12.5px;font-weight:500;color:var(--muted);white-space:nowrap;transition:color .14s ease,border-color .14s ease}
+.tab:hover{color:var(--fg)}
+.tab.active{color:var(--fg);border-bottom-color:var(--primary);font-weight:600}
+
+main{max-width:1460px;width:100%;margin:0 auto;padding:16px 18px 28px;flex:1}
+.banner{padding:10px 14px;border-radius:9px;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;flex-wrap:wrap}
+
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;display:flex;flex-direction:column;min-width:0;min-height:0;box-shadow:var(--shadow);transition:border-color .15s ease,box-shadow .15s ease}
+.card-hdr{padding:10px 14px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;flex-shrink:0}
+.card-title{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0}
+.card-body{padding:12px 14px;flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+.fill-col{display:flex;flex-direction:column;gap:10px;flex:1;min-width:0;min-height:0}
+.scroll-fill{flex:1;min-height:0;overflow:auto;padding:0 2px 4px 0}
+
+.kpi-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;width:100%}
+@media(max-width:1080px){.kpi-grid{grid-template-columns:repeat(auto-fit,minmax(175px,1fr))}}
+.kpi{background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:10px 13px;display:flex;flex-direction:column;justify-content:space-between;gap:4px;min-width:0}
+.kpi-lbl{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.02em}
+.kpi-val{font-size:21px;font-weight:750;letter-spacing:-0.02em;line-height:1.2}
+.kpi-sub{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Widget Grid: cards stretch to row height and fill 100% of their container */
+.wgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:stretch}
+.wgrid > .card{height:100%}
+.wgrid > .card[data-wcard="roster"],
+.wgrid > .card[data-wcard="costs"],
+.wgrid > .card[data-wcard="agent_focus"],
+.wgrid > .card[data-wcard="board"],
+.wgrid > .card[data-wcard="swarms"]{max-height:480px}
+.wgrid > .card[data-wcard="board-main"],
+.wgrid > .card[data-wcard="board-edges"]{max-height:680px}
+.wgrid > .card[data-wcard="storage-costs"],
+.wgrid > .card[data-wcard="storage-usage"]{max-height:460px}
+.span-1{grid-column:span 1}.span-2{grid-column:span 2}.span-3{grid-column:span 3}
+@media(max-width:1050px){.wgrid{grid-template-columns:1fr}.span-1,.span-2,.span-3{grid-column:span 1}}
+.w-drag{opacity:.45;outline:2px dashed var(--primary)}
+.w-over{outline:2px solid var(--primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 18%,transparent)}
+.drag-hdr{cursor:move;background:var(--surface2);border-radius:9px 9px 0 0}
+
+.tbl-wrap{flex:1;min-height:0;overflow:auto;border:1px solid var(--border-soft);border-radius:8px;background:var(--bg)}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--border-soft);white-space:nowrap}
+thead th{position:sticky;top:0;z-index:2;background:var(--surface2);color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.03em;user-select:none}
+th.sort{cursor:pointer}th.sort:hover{color:var(--fg)}
+td.r,th.r{text-align:right}
+tbody tr:last-child td{border-bottom:0}
+tbody tr.clickable{cursor:pointer;transition:background-color .1s ease}
+tbody tr.clickable:hover{background:color-mix(in srgb,var(--accent) 70%,transparent)}
+tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
+
+.split{display:grid;grid-template-columns:300px minmax(0,1fr);gap:14px;align-items:start}
+.split > aside.card{position:sticky;top:106px;max-height:calc(100vh - 124px)}
+@media(max-width:960px){.split{grid-template-columns:1fr}.split > aside.card{position:static;max-height:420px}}
+.compare-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:stretch}
+@media(max-width:1100px){.compare-grid{grid-template-columns:1fr}}
+
+.agent-btn{width:100%;text-align:left;background:transparent;border:1px solid transparent;border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:4px;transition:background-color .12s ease,border-color .12s ease}
+.agent-btn:hover{background:var(--accent)}
+.agent-btn.sel{background:color-mix(in srgb,var(--primary) 12%,transparent);border-color:color-mix(in srgb,var(--primary) 48%,transparent)}
+.team-child{margin-left:12px;padding-left:8px;border-left:2px solid var(--border)}
+.team-hdr{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding:6px 4px 2px;display:flex;align-items:center;justify-content:space-between}
+
+.stream{display:flex;flex-direction:column;gap:7px;flex:1;min-height:140px;overflow:auto;padding-right:3px}
+.ev{background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px 10px;font-size:12px;transition:border-color .12s ease}
+.ev:hover{border-color:var(--border)}
+.ev-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:nowrap;min-width:0}
+.ev-body{white-space:pre-wrap;word-break:break-word;line-height:1.48}
+.ev-details{margin-top:4px}
+.ev-details summary{cursor:pointer;font-size:11px;color:var(--primary);user-select:none;list-style:none}
+.ev-details summary::-webkit-details-marker{display:none}
+.ev-details[open] summary{margin-bottom:5px}
+
+.lanes{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px;align-items:stretch}
+.lane{background:var(--bg);border:1px solid var(--border-soft);border-radius:9px;padding:11px;display:flex;flex-direction:column;gap:7px;min-width:0;transition:border-color .14s ease}
+.lane:hover{border-color:color-mix(in srgb,var(--primary) 45%,var(--border))}
+.lane-working{border-color:color-mix(in srgb,var(--success) 40%,var(--border))}
+.lane-stopped{border-color:color-mix(in srgb,var(--warning) 45%,var(--border))}
+.lane-body{flex:1;display:flex;flex-direction:column;gap:5px;min-height:0}
+.lane-foot{padding-top:6px;border-top:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px}
+
+.bar-row{display:flex;flex-direction:column;gap:4px;padding:5px 7px;border-radius:7px;cursor:pointer;transition:background-color .12s ease}
+.bar-row:hover{background:var(--accent)}
+.bar-track{height:7px;background:var(--bg);border:1px solid var(--border-soft);border-radius:999px;overflow:hidden}
+.bar-fill{height:100%;border-radius:999px;transition:width .26s ease}
+
+.kv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:9px}
+.kv{background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px 11px;display:flex;flex-direction:column;gap:3px;min-width:0}
+.kv-k{font-size:11px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;gap:6px}
+.kv-v{font-size:12px;font-weight:600;word-break:break-all}
+
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.62);backdrop-filter:blur(3px);z-index:50;display:flex;align-items:center;justify-content:center;padding:16px}
+.modal{background:var(--surface);border:1px solid var(--border);border-radius:12px;max-width:460px;width:100%;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.5)}
+.empty{flex:1;display:flex;align-items:center;justify-content:center;padding:28px 16px;text-align:center;color:var(--muted);font-size:12px;min-height:90px}
+.space-y{display:flex;flex-direction:column;gap:12px;min-width:0}
+
+.diff-box{background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;overflow:auto;max-height:560px;font-family:var(--mono);font-size:12px;line-height:1.48}
+.diff-line{padding:0 10px;white-space:pre;min-width:max-content;border-left:3px solid transparent}
+.diff-add{background:color-mix(in srgb,var(--success) 13%,transparent);color:var(--success);border-left-color:var(--success)}
+.diff-del{background:color-mix(in srgb,var(--error) 13%,transparent);color:var(--error);border-left-color:var(--error)}
+.diff-hunk{background:color-mix(in srgb,var(--primary) 11%,transparent);color:var(--primary);font-weight:600}
+.diff-hdr{background:var(--surface2);color:var(--fg);font-weight:700;padding-top:3px;padding-bottom:3px}
+.flag-blocker{border-left:3px solid var(--error)}
+.flag-warn{border-left:3px solid var(--warning)}
+.flag-note{border-left:3px solid var(--primary)}
+
+.toast{position:fixed;right:18px;bottom:18px;z-index:60;background:var(--surface);border:1px solid var(--primary);color:var(--fg);padding:8px 14px;border-radius:8px;font-size:12px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.35);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .18s ease,transform .18s ease}
+.toast.show{opacity:1;transform:translateY(0)}
+.kbd{font-family:var(--mono);font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid var(--border);background:var(--surface2);color:var(--muted)}
 </style>
 </head>
 <body>
 <header>
   <div class="bar">
-    <div class="row">
+    <div class="row-nowrap">
       <span id="live-dot" class="dot dot-live"></span>
       <span class="brand">Hive</span>
       <span id="hdr-ver" class="pill mono"></span>
-      <span id="hdr-title" class="muted truncate" style="max-width:260px"></span>
+      <span id="hdr-title" class="muted truncate" style="max-width:300px"></span>
       <span id="hdr-hygiene" class="pill"></span>
     </div>
     <div class="row">
-      <label class="row" style="gap:5px">
+      <label class="row-nowrap" style="gap:6px">
         <span class="muted">Swarm:</span>
         <select id="swarm-sel" aria-label="Select swarm"></select>
       </label>
       <label class="btn btn-sm" style="user-select:none">
         <input id="chk-killed" type="checkbox"> Show killed
       </label>
-      <button id="btn-poll" class="btn btn-sm">Pause</button>
+      <button id="btn-poll" class="btn btn-sm" title="Pause/resume live polling (p)">Pause</button>
       <button id="btn-theme" class="btn btn-sm" title="Toggle light/dark theme">Theme</button>
     </div>
   </div>
@@ -154,12 +234,13 @@ tbody tr.sel{background:color-mix(in srgb,var(--primary) 13%,transparent)}
       <button class="tab" data-tab="storage">Costs &amp; Storage</button>
       <button class="tab" data-tab="review">Review</button>
     </div>
-    <div id="tab-meta" class="row muted mono" style="font-size:11px"></div>
+    <div id="tab-meta" class="row-nowrap muted mono" style="font-size:11px"></div>
   </div>
 </div>
 
 <main id="root"></main>
 <div id="modal-root"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
@@ -167,12 +248,23 @@ const LAYOUT_KEY = "hive_ui_layout_v3";
 const THEME_KEY = "hive_ui_theme_v3";
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtTok = n => { n = Number(n||0); return n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"k" : String(n); };
-const fmtUsd = n => "$" + Number(n||0).toFixed(4);
+const fmtUsd = n => { n = Number(n||0); return n === 0 ? "$0.00" : n >= 0.01 ? "$"+n.toFixed(2) : "$"+n.toFixed(4); };
 const fmtBytes = b => { b = Number(b||0); return b >= 1048576 ? (b/1048576).toFixed(1)+" MB" : b >= 1024 ? (b/1024).toFixed(1)+" KB" : b+" B"; };
 const fmtElapsed = iso => {
   if(!iso) return "-";
   const sec = Math.max(0, Math.round((Date.now() - Date.parse(iso))/1000));
   return sec >= 3600 ? Math.floor(sec/3600)+"h "+Math.floor((sec%3600)/60)+"m" : sec >= 60 ? Math.floor(sec/60)+"m "+(sec%60)+"s" : sec+"s";
+};
+const fmtRelTime = iso => {
+  if(!iso) return "-";
+  const ms = Date.parse(iso);
+  if(Number.isNaN(ms)) return String(iso);
+  const sec = Math.max(0, Math.round((Date.now() - ms)/1000));
+  if(sec < 5) return "just now";
+  if(sec < 60) return sec + "s ago";
+  if(sec < 3600) return Math.floor(sec/60) + "m ago";
+  if(sec < 86400) return Math.floor(sec/3600) + "h ago";
+  return Math.floor(sec/86400) + "d ago";
 };
 
 const PRESETS = {
@@ -222,7 +314,7 @@ function loadWidgets(){
 }
 
 let since = 0, logOffset = 0, logOffsets = {}, lastRenderSig = "", lastSwarmOptsHtml = "";
-let reviewsReqSeq = 0, reviewDiffReqSeq = 0;
+let reviewsReqSeq = 0, reviewDiffReqSeq = 0, toastTimer = null;
 const S = {
   tab: "overview",
   polling: true,
@@ -245,6 +337,8 @@ const S = {
   sortDir: "asc",
   search: "",
   stateFilter: "all",
+  roleFilter: "all",
+  groupByTeam: true,
   kindFilter: "all",
   boardFilter: "all",
   boardSearch: "",
@@ -252,7 +346,7 @@ const S = {
   editWidgets: false,
   widgets: loadWidgets(),
   dragId: null,
-  deleteModal: null, // swarm object
+  deleteModal: null,
   deleteBusy: false,
   deleteErr: "",
   pollTicks: 0,
@@ -260,6 +354,7 @@ const S = {
   reviewData: null,
   reviewError: "",
   reviewFlaggedOnly: false,
+  reviewWithDiffsOnly: false,
   reviewSelectedWorker: "",
   reviewSelectedTurn: {},
   reviewDiffCache: {},
@@ -267,6 +362,32 @@ const S = {
   reviewDiffError: "",
   reviewSearch: ""
 };
+
+function showToast(msg){
+  const el = document.getElementById("toast");
+  if(!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  if(toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 1900);
+}
+
+function copyText(text, label){
+  const done = () => showToast(label ? `Copied ${label}` : "Copied to clipboard");
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, cb){
+  try{
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select(); document.execCommand("copy");
+    document.body.removeChild(ta); cb();
+  }catch(_){ showToast("Copy unavailable"); }
+}
 
 function applyTheme(t){
   document.documentElement.setAttribute("data-theme", t);
@@ -280,10 +401,22 @@ try{
 
 function saveWidgets(){ try{ localStorage.setItem(LAYOUT_KEY, JSON.stringify(S.widgets)); }catch(_){} }
 
+function activePresetName(){
+  for(const [k, arr] of Object.entries(PRESETS)){
+    if(arr.length === S.widgets.length && arr.every((p,i) => S.widgets[i].id === p.id && S.widgets[i].span === p.span && S.widgets[i].visible === p.visible)) return k;
+  }
+  return "";
+}
+
 function statePill(st){
   const cls = st === "working" ? "pill-success" : st === "waiting" ? "pill-primary" : st === "stopped" || st === "killing" ? "pill-warning" : "";
   const dot = st === "working" ? '<span class="dot dot-live" style="width:6px;height:6px"></span>' : "";
   return `<span class="pill ${cls}">${dot}${esc(st)}</span>`;
+}
+function rolePill(role){
+  const r = String(role || "builder").toLowerCase();
+  const cls = ["manager","builder","reviewer","planner","explorer"].includes(r) ? "role-" + r : "";
+  return `<span class="pill ${cls}">${esc(r)}</span>`;
 }
 function statusPill(st){
   const cls = st === "active" ? "pill-success" : st === "idle" ? "pill-warning" : st === "v1_unmigrated" ? "pill-error" : "";
@@ -295,46 +428,13 @@ function kindPill(ev){
   return `<span class="pill mono ${cls}">${esc(ev.tool || k)}</span>`;
 }
 
-function visibleWorkers(){
+const STATE_ORD = {working:0, killing:1, stopped:2, waiting:3, killed:4};
+
+function visibleWorkers(includeKilledOverride = false){
   const ws = (S.snap && S.snap.workers) || [];
   const swObj = S.swarmsInfo.swarms.find(x => x.swarm_id === S.swarmId);
-  const showK = S.showKilled || (swObj && swObj.status === "archived");
+  const showK = includeKilledOverride || S.showKilled || S.stateFilter === "killed" || (swObj && swObj.status === "archived");
   return ws.filter(w => showK || w.state !== "killed");
-}
-
-function ensureAgents(){
-  const vis = visibleWorkers();
-  if(!vis.length){ S.selectedAgent = ""; S.focusWidgetAgent = ""; S.secondAgent = ""; return; }
-  if(!vis.some(w => w.name === S.selectedAgent)) S.selectedAgent = vis[0].name;
-  if(!vis.some(w => w.name === S.focusWidgetAgent)) S.focusWidgetAgent = vis[0].name;
-  if(!vis.some(w => w.name === S.secondAgent)) S.secondAgent = (vis[1] || vis[0]).name;
-}
-
-function getUsage(name){
-  return (S.snap && S.snap.usage_totals && S.snap.usage_totals[name]) ||
-    {worker_name:name, turns:0, input_tokens:0, output_tokens:0, cache_read_tokens:0, cache_write_tokens:0, cost_usd:0, duration_ms:0};
-}
-
-function sortedWorkers(list){
-  const ord = {working:0, killing:1, waiting:2, stopped:3, killed:4};
-  const q = S.search.trim().toLowerCase();
-  const f = list.filter(w => {
-    if(S.stateFilter !== "all" && w.state !== S.stateFilter) return false;
-    if(q && !(w.name.toLowerCase().includes(q) || (w.model||"").toLowerCase().includes(q) || (w.runner||"").toLowerCase().includes(q) || (w.branch_name||"").toLowerCase().includes(q))) return false;
-    return true;
-  });
-  const dir = S.sortDir === "asc" ? 1 : -1;
-  return f.sort((a,b) => {
-    const ua = getUsage(a.name), ub = getUsage(b.name);
-    if(S.sortBy === "name") return a.name.localeCompare(b.name) * dir;
-    if(S.sortBy === "state") return ((ord[a.state]??9) - (ord[b.state]??9)) * dir || a.name.localeCompare(b.name);
-    if(S.sortBy === "model") return ((a.runner+"/"+a.model).localeCompare(b.runner+"/"+b.model)) * dir;
-    if(S.sortBy === "turns") return (Number(a.turn_count||0) - Number(b.turn_count||0)) * dir;
-    if(S.sortBy === "tokens") return ((ua.input_tokens+ua.output_tokens) - (ub.input_tokens+ub.output_tokens)) * dir;
-    if(S.sortBy === "cost") return (Number(ua.cost_usd||0) - Number(ub.cost_usd||0)) * dir;
-    if(S.sortBy === "activity") return String(a.last_activity_at||"").localeCompare(String(b.last_activity_at||"")) * dir;
-    return 0;
-  });
 }
 
 function getAvailTurns(name){
@@ -354,6 +454,87 @@ function getTurnEvents(name, turn){
   const k = `${S.swarmId}:${name}:${turn}`;
   if(S.loadedTurns[k]) return S.loadedTurns[k];
   return (S.workerLogs[name] && S.workerLogs[name][turn]) || [];
+}
+
+function priorityRank(w){
+  const st = STATE_ORD[w.state] ?? 9;
+  const hasLogs = getAvailTurns(w.name).length > 0 ? 0 : 1;
+  return st * 10 + hasLogs;
+}
+
+function priorityWorkers(list){
+  return list.slice().sort((a,b) => priorityRank(a) - priorityRank(b) || String(b.last_activity_at||"").localeCompare(String(a.last_activity_at||"")) || a.name.localeCompare(b.name));
+}
+
+function ensureAgents(){
+  const vis = priorityWorkers(visibleWorkers());
+  if(!vis.length){ S.selectedAgent = ""; S.focusWidgetAgent = ""; S.secondAgent = ""; return; }
+  if(!vis.some(w => w.name === S.selectedAgent)) S.selectedAgent = vis[0].name;
+  if(!vis.some(w => w.name === S.focusWidgetAgent)) S.focusWidgetAgent = vis[0].name;
+  if(!vis.some(w => w.name === S.secondAgent)) S.secondAgent = (vis[1] || vis[0]).name;
+}
+
+function getUsage(name){
+  return (S.snap && S.snap.usage_totals && S.snap.usage_totals[name]) ||
+    {worker_name:name, turns:0, input_tokens:0, output_tokens:0, cache_read_tokens:0, cache_write_tokens:0, cost_usd:0, duration_ms:0};
+}
+
+function hasTeams(list){
+  return list.some(w => (w.role === "manager") || Boolean(w.parent_worker));
+}
+
+function sortedWorkers(list){
+  const q = S.search.trim().toLowerCase();
+  const f = list.filter(w => {
+    if(S.stateFilter !== "all" && w.state !== S.stateFilter) return false;
+    if(S.roleFilter !== "all" && (w.role || "builder") !== S.roleFilter) return false;
+    if(q && ![w.name, w.model, w.runner, w.branch_name, w.role, w.parent_worker, w.task_summary].some(v => String(v||"").toLowerCase().includes(q))) return false;
+    return true;
+  });
+  const dir = S.sortDir === "asc" ? 1 : -1;
+  return f.sort((a,b) => {
+    const ua = getUsage(a.name), ub = getUsage(b.name);
+    if(S.sortBy === "name") return a.name.localeCompare(b.name) * dir;
+    if(S.sortBy === "state") return ((STATE_ORD[a.state]??9) - (STATE_ORD[b.state]??9)) * dir || a.name.localeCompare(b.name);
+    if(S.sortBy === "role") return String(a.role||"builder").localeCompare(String(b.role||"builder")) * dir || a.name.localeCompare(b.name);
+    if(S.sortBy === "model") return ((a.runner+"/"+a.model).localeCompare(b.runner+"/"+b.model)) * dir;
+    if(S.sortBy === "turns") return (Number(a.turn_count||0) - Number(b.turn_count||0)) * dir;
+    if(S.sortBy === "tokens") return ((ua.input_tokens+ua.output_tokens) - (ub.input_tokens+ub.output_tokens)) * dir;
+    if(S.sortBy === "cost") return (Number(ua.cost_usd||0) - Number(ub.cost_usd||0)) * dir;
+    if(S.sortBy === "activity") return String(a.last_activity_at||"").localeCompare(String(b.last_activity_at||"")) * dir;
+    return 0;
+  });
+}
+
+function groupWorkersByTeam(list){
+  const byName = new Map(list.map(w => [w.name, w]));
+  const children = new Map();
+  const roots = [];
+  for(const w of list){
+    const p = w.parent_worker || "";
+    if(p && byName.has(p)){
+      if(!children.has(p)) children.set(p, []);
+      children.get(p).push(w);
+    } else {
+      roots.push(w);
+    }
+  }
+  const out = [];
+  for(const r of roots){
+    out.push({w: r, nested: false, childCount: (children.get(r.name) || []).length});
+    for(const ch of (children.get(r.name) || [])){
+      out.push({w: ch, nested: true, childCount: 0});
+    }
+  }
+  return out;
+}
+
+function workerMsgCount(name){
+  let c = 0;
+  for(const m of S.messages){
+    if(m.sender === name || (m.mentions||[]).includes(name) || (m.mentions||[]).includes("all")) c++;
+  }
+  return c;
 }
 
 async function fetchTurnLogs(name, turn){
@@ -391,7 +572,7 @@ async function fetchSwarms(){
 function resetSwarmCursors(){
   since = 0; logOffset = 0; logOffsets = {}; lastRenderSig = "";
   S.snap = null; S.snapError = ""; S.messages = []; S.workerLogs = {};
-  S.selectedTurn = {}; S.boardFilter = "all";
+  S.selectedTurn = {}; S.boardFilter = "all"; S.roleFilter = "all"; S.stateFilter = "all";
   S.reviewData = null; S.reviewError = ""; S.reviewSelectedWorker = "";
   S.reviewSelectedTurn = {}; S.reviewDiffCache = {}; S.reviewDiffLoading = "";
   S.reviewDiffError = "";
@@ -408,6 +589,16 @@ function reviewFlagSig(w){
 
 function reviewDiffKey(swarmId, worker, turn, flaggedOnly, snapSig, flagSig){
   return `${swarmId}|${worker}|${turn ?? "latest"}|${flaggedOnly?1:0}|${snapSig}|${flaggedOnly?(flagSig||""):""}`;
+}
+
+function sortReviewWorkers(list){
+  const score = w => {
+    const fc = w.flag_counts || {};
+    const flagScore = (fc.blocker||0)*1000 + (fc.warn||0)*100 + (fc.note||0)*10;
+    const snapScore = w.snapshot ? 5 : 0;
+    return flagScore + snapScore;
+  };
+  return list.slice().sort((a,b) => score(b) - score(a) || a.name.localeCompare(b.name));
 }
 
 async function fetchReviews(fromPoll = false){
@@ -427,7 +618,7 @@ async function fetchReviews(fromPoll = false){
     }
     S.reviewError = "";
     S.reviewData = d;
-    const ws = d.workers || [];
+    const ws = sortReviewWorkers(d.workers || []);
     if(!ws.some(x => x.name === S.reviewSelectedWorker)){
       S.reviewSelectedWorker = ws.length ? ws[0].name : "";
     }
@@ -480,9 +671,15 @@ async function fetchReviewDiffIfNeeded(){
   }
 }
 
+function sevBadge(sev, count){
+  const cls = sev === "blocker" ? "sev-blocker" : sev === "warn" ? "sev-warn" : "sev-note";
+  const lbl = count === undefined ? sev : `${count} ${sev}`;
+  return `<span class="pill ${cls}">${esc(lbl)}</span>`;
+}
+
 function computeDataSig(){
   const swSig = (S.swarmsInfo.swarms || []).map(s => `${s.swarm_id}:${s.status}:${s.head_seq}:${s.can_delete}:${s.total_cost_usd}`).join("|");
-  const wSig = ((S.snap && S.snap.workers) || []).map(w => `${w.name}:${w.state}:${w.turn_count}:${w.last_activity_at}:${w.last_error}`).join("|");
+  const wSig = ((S.snap && S.snap.workers) || []).map(w => `${w.name}:${w.state}:${w.turn_count}:${w.last_activity_at}:${w.last_error}:${w.role||""}:${w.parent_worker||""}`).join("|");
   const uSig = Object.values((S.snap && S.snap.usage_totals) || {}).map(u => `${u.worker_name}:${u.turns}:${u.output_tokens}:${u.cost_usd}`).join("|");
   const lSig = Object.entries(S.workerLogs).map(([w,ts]) => `${w}:${Object.entries(ts).map(([t,a]) => `${t}=${a.length}`).join(",")}`).join("|");
   const aSig = JSON.stringify((S.snap && S.snap.available_turns) || {});
@@ -505,6 +702,9 @@ function userInteractingInRoot(){
 function updateElapsedInPlace(){
   document.querySelectorAll("[data-elapsed-iso]").forEach(el => {
     el.textContent = fmtElapsed(el.dataset.elapsedIso);
+  });
+  document.querySelectorAll("[data-rel-iso]").forEach(el => {
+    el.textContent = fmtRelTime(el.dataset.relIso);
   });
 }
 
@@ -578,6 +778,7 @@ async function confirmDeleteSwarm(){
     }
     S.deleteModal = null; S.deleteBusy = false; S.deleteErr = "";
     if(S.swarmId === sid){ S.swarmId = ""; resetSwarmCursors(); }
+    showToast(`Deleted swarm ${sid}`);
     await fetchSwarms();
     await poll();
   }catch(e){
@@ -590,61 +791,110 @@ function renderKPIs(){
   const ws = (S.snap && S.snap.workers) || [];
   const active = ws.filter(w => w.state === "working").length;
   const waiting = ws.filter(w => w.state === "waiting").length;
+  const stopped = ws.filter(w => w.state === "stopped").length;
   const killed = ws.filter(w => w.state === "killed").length;
+  const mgrs = ws.filter(w => w.role === "manager").length;
   const totals = Object.values((S.snap && S.snap.usage_totals) || {});
   const cost = totals.reduce((a,u) => a + Number(u.cost_usd||0), 0);
+  const turns = totals.reduce((a,u) => a + Number(u.turns||0), 0);
   const inT = totals.reduce((a,u) => a + Number(u.input_tokens||0), 0);
   const outT = totals.reduce((a,u) => a + Number(u.output_tokens||0), 0);
   const cRead = totals.reduce((a,u) => a + Number(u.cache_read_tokens||0), 0);
-  const cPct = (inT + cRead) ? Math.round((cRead / (inT + cRead)) * 100) : 0;
+  const cWrite = totals.reduce((a,u) => a + Number(u.cache_write_tokens||0), 0);
+  const cPct = (inT + cRead + cWrite) ? Math.round((cRead / (inT + cRead + cWrite)) * 100) : 0;
   const alerts = S.messages.filter(m => m.sender === "system").length;
   return `<div class="kpi-grid">
-    <div class="kpi"><div class="muted">Active / Waiting</div><div class="kpi-val num" style="color:var(--success)">${active} <span class="muted" style="font-size:12px;font-weight:400">/ ${waiting} parked · ${killed} killed</span></div></div>
-    <div class="kpi"><div class="muted">Total Spend</div><div class="kpi-val num">${fmtUsd(cost)}</div></div>
-    <div class="kpi"><div class="muted">Tokens (In / Out)</div><div class="kpi-val num">${fmtTok(inT)} <span class="muted" style="font-size:12px;font-weight:400">/ ${fmtTok(outT)}</span></div></div>
-    <div class="kpi"><div class="muted">Cache Reuse</div><div class="kpi-val num" style="color:var(--primary)">${cPct}% <span class="muted" style="font-size:12px;font-weight:400">${fmtTok(cRead)}</span></div></div>
-    <div class="kpi"><div class="muted">Board / Alerts</div><div class="kpi-val num">#${S.snap ? S.snap.head_seq : 0} <span class="muted" style="font-size:12px;font-weight:400">${alerts} alert${alerts===1?"":"s"}</span></div></div>
+    <div class="kpi">
+      <div class="kpi-lbl">Active Workers</div>
+      <div class="kpi-val num" style="color:${active?"var(--success)":"var(--fg)"}">${active} <span class="muted" style="font-size:13px;font-weight:500">/ ${ws.length}</span></div>
+      <div class="kpi-sub">${waiting} waiting${stopped?` · <span style="color:var(--warning)">${stopped} stopped</span>`:""} · ${killed} killed${mgrs?` · ${mgrs} mgr`:""}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Total Spend</div>
+      <div class="kpi-val num">${fmtUsd(cost)}</div>
+      <div class="kpi-sub">${turns} recorded turn${turns===1?"":"s"}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Output Tokens</div>
+      <div class="kpi-val num">${fmtTok(outT)}</div>
+      <div class="kpi-sub">${fmtTok(inT)} uncached in · ${fmtTok(cWrite)} cache write</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Cache Reuse</div>
+      <div class="kpi-val num" style="color:var(--primary)">${cPct}%</div>
+      <div class="kpi-sub">${fmtTok(cRead)} read from cache</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Board &amp; Alerts</div>
+      <div class="kpi-val num">#${S.snap ? S.snap.head_seq : 0}</div>
+      <div class="kpi-sub" style="${alerts?"color:var(--warning)":""}">${alerts} system alert${alerts===1?"":"s"}</div>
+    </div>
   </div>`;
 }
 
 function renderRoster(list, selName, selectAttr, compact){
+  const allWs = (S.snap && S.snap.workers) || [];
+  const counts = {
+    all: visibleWorkers().length,
+    working: allWs.filter(w => w.state === "working").length,
+    waiting: allWs.filter(w => w.state === "waiting").length,
+    stopped: allWs.filter(w => w.state === "stopped").length,
+    killed: allWs.filter(w => w.state === "killed").length
+  };
+  const baseList = S.stateFilter === "killed" ? allWs : list;
+  const rows = sortedWorkers(baseList);
+  const teamed = S.groupByTeam && S.sortBy === "state" && hasTeams(rows);
+  const displayRows = teamed ? groupWorkersByTeam(rows) : rows.map(w => ({w, nested:false, childCount:0}));
   const arrow = c => S.sortBy === c ? (S.sortDir === "asc" ? " ▲" : " ▼") : "";
-  const rows = sortedWorkers(list);
-  return `<div class="space-y">
-    <div class="row" style="justify-content:space-between">
-      <div class="row">
-        <input type="text" data-roster-search value="${esc(S.search)}" placeholder="Filter agent, model, branch..." style="width:190px">
+  const roles = [...new Set(allWs.map(w => w.role || "builder"))].sort();
+  return `<div class="fill-col">
+    <div class="row" style="justify-content:space-between;flex-shrink:0">
+      <div class="row" style="gap:5px">
+        <input type="text" data-roster-search value="${esc(S.search)}" placeholder="Filter agent, role, task..." style="width:175px">
         ${["all","working","waiting","stopped","killed"].map(st =>
-          `<button class="btn btn-sm ${S.stateFilter===st?"btn-primary":""}" data-st-filter="${st}">${st}</button>`
+          `<button class="btn btn-xs ${S.stateFilter===st?"btn-primary":""}" data-st-filter="${st}">${st}${counts[st]?` <span class="num" style="opacity:.75">${counts[st]}</span>`:""}</button>`
         ).join("")}
+        ${roles.length > 1 ? `<select data-role-filter style="padding:2px 6px;font-size:11px">
+          <option value="all" ${S.roleFilter==="all"?"selected":""}>All roles</option>
+          ${roles.map(r => `<option value="${esc(r)}" ${S.roleFilter===r?"selected":""}>${esc(r)}</option>`).join("")}
+        </select>` : ""}
+        ${hasTeams(allWs) ? `<button class="btn btn-xs ${S.groupByTeam?"btn-primary":""}" data-toggle-team title="Group workers under their manager">${S.groupByTeam?"Teams":"Flat"}</button>` : ""}
       </div>
-      <span class="muted" style="font-size:11px">${rows.length} agent${rows.length===1?"":"s"}</span>
+      <span class="muted num" style="font-size:11px">${rows.length} shown</span>
     </div>
     <div class="tbl-wrap" data-scroll-id="tbl:roster:${compact?1:0}"><table>
       <thead><tr>
         <th class="sort" data-sort="name">Agent${arrow("name")}</th>
+        <th class="sort" data-sort="role">Role${arrow("role")}</th>
         <th class="sort" data-sort="state">State${arrow("state")}</th>
         <th class="sort" data-sort="model">Seat${arrow("model")}</th>
-        ${compact?"":"<th>Workspace / Branch</th>"}
-        <th class="sort r" data-sort="turns">Turns${arrow("turns")}</th>
-        <th class="sort r" data-sort="tokens">Tokens${arrow("tokens")}</th>
+        ${compact?"":"<th>Branch / Task</th>"}
+        <th class="sort r" data-sort="turns">T${arrow("turns")}</th>
         <th class="sort r" data-sort="cost">Cost${arrow("cost")}</th>
         <th class="sort r" data-sort="activity">Activity${arrow("activity")}</th>
+        ${compact?'<th class="r"></th>':""}
       </tr></thead>
       <tbody>
-        ${rows.length ? rows.map(w => {
+        ${displayRows.length ? displayRows.map(({w, nested}) => {
           const u = getUsage(w.name);
-          return `<tr class="clickable ${w.name===selName?"sel":""}" data-${selectAttr}="${esc(w.name)}">
-            <td class="mono" style="font-weight:600">${esc(w.name)}${w.last_error?' <span class="pill pill-warning" title="'+esc(w.last_error)+'">!</span>':""}</td>
+          const taskTip = w.task_summary ? ` title="${esc(w.task_summary)}"` : "";
+          return `<tr class="clickable ${w.name===selName?"sel":""}" data-${selectAttr}="${esc(w.name)}"${taskTip}>
+            <td class="mono" style="font-weight:600;${nested?"padding-left:22px":""}">
+              ${nested?'<span class="muted" style="margin-right:4px">↳</span>':""}${esc(w.name)}${w.last_error?' <span class="pill pill-warning" title="'+esc(w.last_error)+'">!</span>':""}
+              ${!nested && w.parent_worker ? ` <span class="muted" style="font-size:10.5px;font-weight:400">(${esc(w.parent_worker)})</span>` : ""}
+            </td>
+            <td>${rolePill(w.role)}</td>
             <td>${statePill(w.state)}</td>
-            <td class="mono muted">${esc(w.runner)}/${esc(w.model||"-")}</td>
-            ${compact?"":`<td class="mono muted truncate" style="max-width:190px">${esc(w.branch_name || (w.workspace_mode+" ("+w.permission_mode+")"))}</td>`}
+            <td class="mono muted">${esc(w.model||w.runner||"-")}</td>
+            ${compact?"":`<td class="muted truncate" style="max-width:240px">${w.branch_name?`<span class="mono">${esc(w.branch_name)}</span>`:""}${w.branch_name&&w.task_summary?" · ":""}${esc(w.task_summary||(!w.branch_name?w.workspace_mode:""))}</td>`}
             <td class="r num">${Number(w.turn_count||0)}</td>
-            <td class="r num muted">${fmtTok(u.input_tokens+u.output_tokens)}</td>
             <td class="r num">${fmtUsd(u.cost_usd)}</td>
-            <td class="r muted">${w.state==="working" ? `<span style="color:var(--success)" data-elapsed-iso="${esc(w.turn_started_at||"")}">${fmtElapsed(w.turn_started_at)}</span>` : esc(w.last_activity_at||"-")}</td>
+            <td class="r muted">${w.state==="working"
+              ? `<span style="color:var(--success)" data-elapsed-iso="${esc(w.turn_started_at||"")}">${fmtElapsed(w.turn_started_at)}</span>`
+              : `<span data-rel-iso="${esc(w.last_activity_at||"")}" title="${esc(w.last_activity_at||"")}">${fmtRelTime(w.last_activity_at)}</span>`}</td>
+            ${compact?`<td class="r"><button class="btn btn-xs btn-ghost" data-jump-agent="${esc(w.name)}" title="Open in Agents & Output">→</button></td>`:""}
           </tr>`;
-        }).join("") : `<tr><td colspan="8" class="empty">No agents match current filters.</td></tr>`}
+        }).join("") : `<tr><td colspan="9"><div class="empty">No agents match current filters.</div></td></tr>`}
       </tbody>
     </table></div>
   </div>`;
@@ -663,51 +913,84 @@ function collapseThinking(events){
   return out;
 }
 
+function renderEventBody(ev){
+  const body = S.rawMode && ev.raw ? ev.raw : (ev.text || ev.summary);
+  const monoCls = (S.rawMode || ev.kind === "tool_use" || ev.kind === "tool_result") ? "mono" : "";
+  const textStr = String(body || "");
+  const lineCount = textStr.split("\n").length;
+  if(!S.rawMode && (ev.kind === "tool_result" || ev.kind === "raw") && (textStr.length > 360 || lineCount > 6)){
+    const preview = textStr.slice(0, 220).replace(/\s+/g, " ");
+    return `<div class="ev-body ${monoCls} muted" style="font-size:11.5px">${esc(preview)}…</div>
+      <details class="ev-details"><summary>Show full ${esc(ev.kind)} (${lineCount} lines)</summary><div class="ev-body ${monoCls}">${esc(textStr)}</div></details>`;
+  }
+  return `<div class="ev-body ${monoCls}">${esc(textStr)}</div>`;
+}
+
 function renderAgentOutput(w, maxH){
   if(!w) return `<div class="empty">Select an agent to inspect its isolated turn output.</div>`;
   const turns = getAvailTurns(w.name);
   const curTurn = getActiveTurn(w.name);
   const allEvs = collapseThinking(getTurnEvents(w.name, curTurn));
   const evs = S.kindFilter === "all" ? allEvs : allEvs.filter(e => e.kind === S.kindFilter);
-  return `<div class="space-y">
-    <div class="row" style="justify-content:space-between">
-      <div class="row">
+  const styleH = maxH ? `style="max-height:${maxH}"` : "";
+  return `<div class="fill-col">
+    <div class="row" style="justify-content:space-between;flex-shrink:0">
+      <div class="row" style="gap:6px">
         <span class="muted" style="font-size:11px">Turn:</span>
-        ${turns.length ? `<select data-turn-sel="${esc(w.name)}">${turns.map(t => `<option value="${t}" ${t===curTurn?"selected":""}>Turn #${t}${t===turns[0]?" (latest)":""}</option>`).join("")}</select>` : `<span class="muted" style="font-size:11px">no turn logs yet</span>`}
-        <button class="btn btn-sm ${S.rawMode?"btn-primary":""}" data-toggle-raw>Raw JSON</button>
+        ${turns.length ? `<select data-turn-sel="${esc(w.name)}">${turns.map(t => `<option value="${t}" ${t===curTurn?"selected":""}>Turn #${t}${t===turns[0]?" (latest)":""}</option>`).join("")}</select>` : `<span class="muted" style="font-size:11px">no logs yet</span>`}
+        <button class="btn btn-xs ${S.rawMode?"btn-primary":""}" data-toggle-raw>Raw JSON</button>
       </div>
-      <div class="row">
+      <div class="row" style="gap:4px">
         ${["all","tool_use","tool_result","text","thinking","result","init"].map(k =>
-          `<button class="btn btn-sm ${S.kindFilter===k?"btn-primary":""}" data-kind="${k}">${k}</button>`
+          `<button class="btn btn-xs ${S.kindFilter===k?"btn-primary":""}" data-kind="${k}">${k}</button>`
         ).join("")}
       </div>
     </div>
-    <div class="stream" data-scroll-id="stream:agent:${esc(w.name)}:${curTurn}" data-scroll-mode="bottom" style="max-height:${maxH||"360px"}">
+    <div class="stream" data-scroll-id="stream:agent:${esc(w.name)}:${curTurn}" data-scroll-mode="bottom" ${styleH}>
       ${evs.length ? evs.map(ev => `<div class="ev">
-        <div class="ev-hdr">${kindPill(ev)}<span class="mono muted" style="font-size:11px">${esc(w.name)} · turn-${curTurn}.jsonl</span></div>
-        <div class="ev-body ${S.rawMode||ev.kind==="tool_use"||ev.kind==="tool_result"?"mono":""}">${esc(S.rawMode && ev.raw ? ev.raw : (ev.text || ev.summary))}</div>
+        <div class="ev-hdr">
+          <div class="row-nowrap" style="gap:6px">${kindPill(ev)}<span class="mono muted truncate" style="font-size:11px">${esc(w.name)} · T${curTurn}</span></div>
+          <button class="btn btn-xs btn-ghost nowrap" data-copy="${esc(ev.text || ev.summary || "")}" data-copy-lbl="event">Copy</button>
+        </div>
+        ${renderEventBody(ev)}
       </div>`).join("") : `<div class="empty">${curTurn ? `No "${esc(S.kindFilter)}" events in turn #${curTurn}.` : "Waiting for turn output..."}</div>`}
     </div>
-    ${w.last_error ? `<div class="banner pill-warning" style="margin:0"><span>Last error: ${esc(w.last_error)}</span></div>` : ""}
+    ${w.last_error ? `<div class="banner pill-warning" style="margin:0;flex-shrink:0"><span>Last error: ${esc(w.last_error)}</span></div>` : ""}
   </div>`;
 }
 
 function renderCostBars(){
   const ws = ((S.snap && S.snap.workers) || []).slice().sort((a,b) => getUsage(b.name).cost_usd - getUsage(a.name).cost_usd);
   if(!ws.length) return `<div class="empty">No usage recorded yet.</div>`;
+  const totalCost = ws.reduce((s,w) => s + Number(getUsage(w.name).cost_usd||0), 0);
   const maxC = Math.max(0.0001, ...ws.map(w => Number(getUsage(w.name).cost_usd||0)));
+  const byModel = {};
+  for(const w of ws){
+    const m = w.model || w.runner || "default";
+    byModel[m] = (byModel[m] || 0) + Number(getUsage(w.name).cost_usd || 0);
+  }
   const cols = ["var(--c1)","var(--c2)","var(--c3)","var(--c4)","var(--c5)"];
-  return ws.map((w,i) => {
-    const u = getUsage(w.name);
-    const pct = Math.max(3, Math.round((Number(u.cost_usd||0)/maxC)*100));
-    return `<div class="bar-row">
-      <div class="row" style="justify-content:space-between;font-size:12px">
-        <span class="mono">${esc(w.name)} <span class="muted">(${esc(w.model||w.runner)})</span></span>
-        <span class="mono num">${fmtUsd(u.cost_usd)} · ${u.turns}t</span>
-      </div>
-      <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${cols[i%cols.length]}"></div></div>
-    </div>`;
-  }).join("");
+  return `<div class="fill-col">
+    ${Object.keys(byModel).length > 1 ? `<div class="row" style="gap:5px;flex-shrink:0">
+      ${Object.entries(byModel).sort((a,b) => b[1]-a[1]).map(([m,c]) =>
+        `<span class="pill mono">${esc(m)}: ${fmtUsd(c)}</span>`
+      ).join("")}
+    </div>` : ""}
+    <div class="scroll-fill" data-scroll-id="list:costs">
+      ${ws.map((w,i) => {
+        const u = getUsage(w.name);
+        const pct = Math.max(3, Math.round((Number(u.cost_usd||0)/maxC)*100));
+        const share = totalCost > 0 ? Math.round((Number(u.cost_usd||0)/totalCost)*100) : 0;
+        return `<div class="bar-row" data-jump-agent="${esc(w.name)}" title="Open ${esc(w.name)} in Agents & Output">
+          <div class="row-nowrap" style="justify-content:space-between;font-size:12px">
+            <span class="mono truncate" style="font-weight:600">${esc(w.name)} <span class="muted" style="font-weight:400">(${esc(w.model||w.runner)})</span></span>
+            <span class="mono num nowrap">${fmtUsd(u.cost_usd)} <span class="muted">· ${share}% · ${u.turns}t</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${cols[i%cols.length]}"></div></div>
+        </div>`;
+      }).join("")}
+    </div>
+  </div>`;
 }
 
 function renderBoard(filterOverride, maxH){
@@ -719,25 +1002,30 @@ function renderBoard(filterOverride, maxH){
     if(q && !(m.body.toLowerCase().includes(q) || m.sender.toLowerCase().includes(q))) return false;
     return true;
   }).slice().reverse();
-  const vis = visibleWorkers();
-  return `<div class="space-y">
-    ${filterOverride === undefined ? `<div class="row" style="justify-content:space-between">
-      <div class="row">
-        <button class="btn btn-sm ${f==="all"?"btn-primary":""}" data-bfilter="all">All (${S.messages.length})</button>
-        <button class="btn btn-sm ${f==="alerts"?"btn-primary":""}" data-bfilter="alerts">Alerts</button>
-        ${vis.map(w => `<button class="btn btn-sm mono ${f===w.name?"btn-primary":""}" data-bfilter="${esc(w.name)}">${esc(w.name)}</button>`).join("")}
+  const vis = priorityWorkers(visibleWorkers());
+  const alertCnt = S.messages.filter(m => m.sender === "system").length;
+  const styleH = maxH ? `style="max-height:${maxH}"` : "";
+  return `<div class="fill-col">
+    ${filterOverride === undefined ? `<div class="row" style="justify-content:space-between;gap:6px;flex-shrink:0">
+      <div class="row" style="gap:5px">
+        <button class="btn btn-xs ${f==="all"?"btn-primary":""}" data-bfilter="all">All (${S.messages.length})</button>
+        <button class="btn btn-xs ${f==="alerts"?"btn-primary":""}" data-bfilter="alerts">Alerts${alertCnt?` (${alertCnt})`:""}</button>
+        <select data-bfilter-sel aria-label="Filter board by agent" style="padding:2px 7px;font-size:11px;max-width:165px">
+          <option value="all" ${f==="all"||f==="alerts"?"selected":""}>Filter by agent...</option>
+          ${vis.map(w => `<option value="${esc(w.name)}" ${f===w.name?"selected":""}>@${esc(w.name)}</option>`).join("")}
+        </select>
       </div>
-      <input type="text" data-board-search value="${esc(S.boardSearch)}" placeholder="Search messages..." style="width:170px">
+      <input type="text" data-board-search value="${esc(S.boardSearch)}" placeholder="Search messages..." style="flex:1;min-width:130px">
     </div>` : ""}
-    <div class="stream" data-scroll-id="stream:board:${esc(f)}" data-scroll-mode="prepend" style="max-height:${maxH||"320px"}">
+    <div class="stream" data-scroll-id="stream:board:${esc(f)}" data-scroll-mode="prepend" ${styleH}>
       ${msgs.length ? msgs.map(m => `<div class="ev ${m.sender==="system"?"pill-warning":""}">
         <div class="ev-hdr">
-          <div class="row" style="gap:6px">
-            <span class="mono muted">#${m.seq}</span>
-            <span class="mono" style="font-weight:700">${esc(m.sender)}</span>
-            ${(m.mentions||[]).length ? `<span class="muted">→</span> ${(m.mentions||[]).map(t => `<span class="mono" style="color:var(--primary)">@${esc(t)}</span>`).join(" ")}` : ""}
+          <div class="row" style="gap:5px;min-width:0">
+            <span class="mono muted nowrap">#${m.seq}</span>
+            <span class="mono truncate" style="font-weight:700">${esc(m.sender)}</span>
+            ${(m.mentions||[]).length ? `<span class="muted nowrap">→</span> ${(m.mentions||[]).map(t => `<span class="mono nowrap" style="color:var(--primary)">@${esc(t)}</span>`).join(" ")}` : ""}
           </div>
-          <span class="mono muted" style="font-size:11px">${esc(m.created_at||"")}</span>
+          <span class="mono muted nowrap" style="font-size:11px" data-rel-iso="${esc(m.created_at||"")}" title="${esc(m.created_at||"")}">${fmtRelTime(m.created_at)}</span>
         </div>
         <div class="ev-body">${esc(m.body)}</div>
       </div>`).join("") : `<div class="empty">No messages for this filter.</div>`}
@@ -762,8 +1050,8 @@ function renderSwarmsTable(compact){
         ${compact?"":`<td class="r mono num">${fmtBytes(sw.db_size_bytes)}</td><td class="r mono num">${sw.log_files_count} (${fmtBytes(sw.log_size_bytes)})</td>`}
         <td class="r mono num">${fmtUsd(sw.total_cost_usd)}</td>
         <td class="r">
-          <button class="btn btn-sm" data-open-swarm="${esc(sw.swarm_id)}">Open</button>
-          <button class="btn btn-sm btn-danger" data-del-swarm="${esc(sw.swarm_id)}" ${sw.can_delete?"":"disabled"} title="${esc(sw.can_delete?"Delete this inactive swarm from disk":(sw.delete_blocked_reason||"Active swarm cannot be deleted"))}">Delete</button>
+          <button class="btn btn-xs" data-open-swarm="${esc(sw.swarm_id)}">Open</button>
+          <button class="btn btn-xs btn-danger" data-del-swarm="${esc(sw.swarm_id)}" ${sw.can_delete?"":"disabled"} title="${esc(sw.can_delete?"Delete this inactive swarm from disk":(sw.delete_blocked_reason||"Active swarm cannot be deleted"))}">Delete</button>
         </td>
       </tr>`).join("")}
     </tbody>
@@ -772,41 +1060,57 @@ function renderSwarmsTable(compact){
 
 // ---------- Tab Views ----------
 function renderWidgetContent(id){
-  const vis = visibleWorkers();
+  const vis = priorityWorkers(visibleWorkers());
   const fw = vis.find(w => w.name === S.focusWidgetAgent) || vis[0];
   if(id === "kpi") return renderKPIs();
   if(id === "roster") return renderRoster(vis, fw ? fw.name : "", "w-focus", true);
   if(id === "costs") return renderCostBars();
-  if(id === "board") return renderBoard(undefined, "270px");
+  if(id === "board") return renderBoard(undefined, "");
   if(id === "swarms") return renderSwarmsTable(true);
   if(id === "agent_focus"){
-    return `<div class="space-y">
-      <div class="row" style="padding-bottom:6px;border-bottom:1px solid var(--border-soft)">
-        ${vis.length ? vis.map(w => `<button class="btn btn-sm mono ${fw&&w.name===fw.name?"btn-primary":""}" data-w-focus="${esc(w.name)}">${esc(w.name)}</button>`).join("") : `<span class="muted">No visible agents</span>`}
+    const quick = vis.slice(0, 4);
+    return `<div class="fill-col">
+      <div class="row" style="justify-content:space-between;padding-bottom:7px;border-bottom:1px solid var(--border-soft);flex-shrink:0">
+        <div class="row" style="gap:5px">
+          ${vis.length ? `<select data-w-focus-sel aria-label="Select focused agent" style="padding:3px 7px;font-size:11.5px">
+            ${vis.map(w => `<option value="${esc(w.name)}" ${fw&&w.name===fw.name?"selected":""}>${esc(w.name)} (${esc(w.state)}${w.role?" · "+esc(w.role):""})</option>`).join("")}
+          </select>` : `<span class="muted">No visible agents</span>`}
+          ${quick.map(w => `<button class="btn btn-xs mono ${fw&&w.name===fw.name?"btn-primary":""}" data-w-focus="${esc(w.name)}">${esc(w.name)}</button>`).join("")}
+        </div>
+        ${fw ? `<button class="btn btn-xs" data-jump-agent="${esc(fw.name)}">Full View →</button>` : ""}
       </div>
-      ${renderAgentOutput(fw, "250px")}
+      ${renderAgentOutput(fw, "")}
     </div>`;
   }
   if(id === "lanes"){
     if(!vis.length) return `<div class="empty">No active/visible agents.</div>`;
     return `<div class="lanes">${vis.map(w => {
       const t = getActiveTurn(w.name);
-      const evs = getTurnEvents(w.name, t).slice(-4);
+      const evs = collapseThinking(getTurnEvents(w.name, t)).slice(-3);
       const u = getUsage(w.name);
-      return `<div class="lane">
-        <div class="row" style="justify-content:space-between">
-          <button class="btn btn-sm mono" data-jump-agent="${esc(w.name)}" style="font-weight:700">${esc(w.name)}</button>
+      const laneCls = w.state === "working" ? "lane-working" : w.state === "stopped" ? "lane-stopped" : "";
+      return `<div class="lane ${laneCls}">
+        <div class="row-nowrap" style="justify-content:space-between">
+          <button class="btn btn-xs mono truncate" data-jump-agent="${esc(w.name)}" style="font-weight:700">${esc(w.name)}</button>
           ${statePill(w.state)}
         </div>
-        <div class="row muted mono" style="justify-content:space-between;font-size:11px">
-          <span>${esc(w.runner)}/${esc(w.model||"-")} · T${Number(w.turn_count||0)}</span>
-          <span>${fmtUsd(u.cost_usd)}</span>
+        <div class="row" style="gap:4px">
+          ${rolePill(w.role)}
+          ${w.parent_worker ? `<span class="pill mono">↳ ${esc(w.parent_worker)}</span>` : ""}
+          <span class="pill mono">${esc(w.model||w.runner||"-")} · T${Number(w.turn_count||0)}</span>
         </div>
-        <div class="space-y" style="gap:5px">
-          ${evs.length ? evs.map(e => `<div class="ev" style="padding:5px 7px">
-            <div style="margin-bottom:2px">${kindPill(e)}</div>
-            <div class="clamp3">${esc(e.text || e.summary)}</div>
-          </div>`).join("") : `<div class="muted" style="font-size:11px">No events yet</div>`}
+        ${w.task_summary ? `<div class="muted clamp2" style="font-size:11.5px">${esc(w.task_summary)}</div>` : ""}
+        <div class="lane-body">
+          ${evs.length ? evs.map(e => `<div class="ev" style="padding:6px 8px">
+            <div style="margin-bottom:3px">${kindPill(e)}</div>
+            <div class="clamp3" style="font-size:11.5px">${esc(e.text || e.summary)}</div>
+          </div>`).join("") : (w.last_error
+            ? `<div class="ev pill-warning" style="padding:6px 8px;font-size:11.5px">${esc(w.last_error)}</div>`
+            : `<div class="muted" style="font-size:11.5px;padding:6px 2px">No turn events recorded yet.</div>`)}
+        </div>
+        <div class="lane-foot muted mono">
+          <span class="truncate">${esc(w.branch_name || w.workspace_mode || "-")}</span>
+          <span class="num nowrap">${fmtUsd(u.cost_usd)}</span>
         </div>
       </div>`;
     }).join("")}</div>`;
@@ -816,33 +1120,35 @@ function renderWidgetContent(id){
 
 function renderOverviewTab(){
   const visW = S.widgets.filter(w => w.visible);
+  const curPreset = activePresetName();
   return `<div class="space-y">
     <div class="card"><div class="card-hdr">
       <div class="row">
-        <span class="muted" style="font-weight:600">Presets:</span>
-        <button class="btn btn-sm" data-preset="default">Default Ops</button>
-        <button class="btn btn-sm" data-preset="debug">Deep Debug</button>
-        <button class="btn btn-sm" data-preset="costs">Cost &amp; Storage</button>
+        <span class="muted" style="font-weight:600;font-size:12px">Presets:</span>
+        <button class="btn btn-sm ${curPreset==="default"?"btn-primary":""}" data-preset="default">Default Ops</button>
+        <button class="btn btn-sm ${curPreset==="debug"?"btn-primary":""}" data-preset="debug">Deep Debug</button>
+        <button class="btn btn-sm ${curPreset==="costs"?"btn-primary":""}" data-preset="costs">Cost &amp; Storage</button>
         <button class="btn btn-sm ${S.editWidgets?"btn-primary":""}" id="btn-edit-widgets">${S.editWidgets?"Done Customizing":"Customize Widgets"}</button>
       </div>
-      <span class="muted" style="font-size:11px">${S.editWidgets?"Drag headers or use arrows to reorder, resize 1/2/3 cols, toggle widgets.":"Layout saved locally in browser storage."}</span>
+      <span class="muted" style="font-size:11px">${S.editWidgets?"Drag headers or use arrows to reorder, resize 1/2/3 cols, toggle widgets.":"Shortcuts: 1-5 tabs · / search · p pause"}</span>
     </div>
-    ${S.editWidgets ? `<div class="card-body row" style="padding-top:10px;padding-bottom:10px;background:var(--surface2)">
+    ${S.editWidgets ? `<div class="card-body row" style="padding-top:10px;padding-bottom:10px;background:var(--surface2);flex-direction:row">
       <span class="muted" style="font-size:11px;font-weight:600">Widgets:</span>
       ${S.widgets.map(w => `<button class="btn btn-sm ${w.visible?"pill-success":""}" data-wtoggle="${w.id}">${w.visible?"✓ ":"+ "}${esc(w.title)}</button>`).join("")}
+      <button class="btn btn-sm" data-preset="default" style="margin-left:auto">Reset Layout</button>
     </div>` : ""}
     </div>
     <div class="wgrid">${visW.map((w, idx) => `
       <section class="card span-${w.span}" data-wcard="${w.id}" draggable="${S.editWidgets?"true":"false"}">
         <div class="card-hdr ${S.editWidgets?"drag-hdr":""}">
-          <div class="row">${S.editWidgets?'<span class="muted">⋮⋮</span>':""}<h3 class="card-title">${esc(w.title)}</h3></div>
-          <div class="row">
+          <div class="row-nowrap">${S.editWidgets?'<span class="muted">⋮⋮</span>':""}<h3 class="card-title truncate">${esc(w.title)}</h3></div>
+          <div class="row-nowrap" style="gap:5px">
             ${S.editWidgets ? `
-              <button class="btn btn-sm" data-wmove="${w.id}:-1" ${idx===0?"disabled":""}>←</button>
-              <button class="btn btn-sm" data-wmove="${w.id}:1" ${idx===visW.length-1?"disabled":""}>→</button>
-              <button class="btn btn-sm mono" data-wspan="${w.id}">${w.span}/3</button>
-              <button class="btn btn-sm" data-wtoggle="${w.id}">✕</button>
-            ` : `<button class="btn btn-sm mono muted" data-wspan="${w.id}" title="Cycle width">${w.span} col</button>`}
+              <button class="btn btn-xs" data-wmove="${w.id}:-1" ${idx===0?"disabled":""} title="Move left">←</button>
+              <button class="btn btn-xs" data-wmove="${w.id}:1" ${idx===visW.length-1?"disabled":""} title="Move right">→</button>
+              <button class="btn btn-xs mono" data-wspan="${w.id}" title="Cycle width">${w.span}/3</button>
+              <button class="btn btn-xs" data-wtoggle="${w.id}" title="Hide widget">✕</button>
+            ` : `<button class="btn btn-xs mono muted" data-wspan="${w.id}" title="Cycle width (1/2/3 cols)">${w.span} col</button>`}
           </div>
         </div>
         <div class="card-body">${renderWidgetContent(w.id)}</div>
@@ -855,15 +1161,17 @@ function renderAgentPane(w){
   if(!w) return `<div class="card"><div class="empty">No agent selected.</div></div>`;
   const u = getUsage(w.name);
   const tRows = ((S.snap && S.snap.turn_usage && S.snap.turn_usage[w.name]) || []);
+  const msgCnt = workerMsgCount(w.name);
+  const inspectCmd = `hivectl --swarm ${S.swarmId || "default"} inspect ${w.name}`;
   let body = "";
-  if(S.agentSubTab === "output") body = renderAgentOutput(w, "420px");
-  else if(S.agentSubTab === "board") body = renderBoard(w.name, "420px");
+  if(S.agentSubTab === "output") body = renderAgentOutput(w, "480px");
+  else if(S.agentSubTab === "board") body = renderBoard(w.name, "480px");
   else if(S.agentSubTab === "usage"){
     body = `<div class="space-y">
-      <div class="kpi-grid">
-        <div class="kpi"><div class="muted">Agent Cost</div><div class="kpi-val num">${fmtUsd(u.cost_usd)}</div></div>
-        <div class="kpi"><div class="muted">In / Out Tokens</div><div class="kpi-val num">${fmtTok(u.input_tokens)} / ${fmtTok(u.output_tokens)}</div></div>
-        <div class="kpi"><div class="muted">Cache Read / Write</div><div class="kpi-val num">${fmtTok(u.cache_read_tokens)} / ${fmtTok(u.cache_write_tokens)}</div></div>
+      <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+        <div class="kpi"><div class="kpi-lbl">Agent Cost</div><div class="kpi-val num">${fmtUsd(u.cost_usd)}</div><div class="kpi-sub">${u.turns} logged turn${u.turns===1?"":"s"}</div></div>
+        <div class="kpi"><div class="kpi-lbl">Output / Input</div><div class="kpi-val num">${fmtTok(u.output_tokens)}</div><div class="kpi-sub">${fmtTok(u.input_tokens)} uncached in</div></div>
+        <div class="kpi"><div class="kpi-lbl">Cache Read / Write</div><div class="kpi-val num">${fmtTok(u.cache_read_tokens)}</div><div class="kpi-sub">${fmtTok(u.cache_write_tokens)} written</div></div>
       </div>
       <div class="tbl-wrap" data-scroll-id="tbl:turns:${esc(w.name)}"><table>
         <thead><tr><th>Turn</th><th>Model</th><th class="r">In</th><th class="r">Out</th><th class="r">Cache R</th><th class="r">Duration</th><th class="r">Exit</th><th class="r">Cost</th></tr></thead>
@@ -872,35 +1180,46 @@ function renderAgentPane(w){
           <td class="r num">${fmtTok(tr.input_tokens)}</td><td class="r num">${fmtTok(tr.output_tokens)}</td>
           <td class="r num muted">${fmtTok(tr.cache_read_tokens)}</td><td class="r num">${(Number(tr.duration_ms||0)/1000).toFixed(1)}s</td>
           <td class="r mono">${tr.exit_code}</td><td class="r num">${fmtUsd(tr.cost_usd)}</td>
-        </tr>`).join("") : `<tr><td colspan="8" class="empty">No per-turn usage rows yet.</td></tr>`}</tbody>
+        </tr>`).join("") : `<tr><td colspan="8"><div class="empty">No per-turn usage rows yet.</div></td></tr>`}</tbody>
       </table></div>
     </div>`;
   } else {
     const kvs = [
-      ["Runner / Model", `${w.runner} / ${w.model||"(default)"}`],
-      ["State", w.state],
-      ["Permission Mode", w.permission_mode],
-      ["Workspace Mode", w.workspace_mode],
-      ["Git Branch", w.branch_name || "(inherits repo root)"],
-      ["Workspace Path", w.workspace_path],
-      ["Session ID", w.session_id || "-"],
-      ["Turn / Stall Timeout", `${w.timeout_sec}s / ${w.stall_timeout_sec}s`],
-      ["Allow Write", w.allow_write_json || "[]"],
-      ["Last Activity", w.last_activity_at || "-"]
+      ["Role", w.role || "builder", false],
+      ["Manager", w.parent_worker || "(direct coordinator)", false],
+      ["Runner / Model", `${w.runner} / ${w.model||"(default)"}`, false],
+      ["State", w.state, false],
+      ["Permission / Workspace", `${w.permission_mode} · ${w.workspace_mode}`, false],
+      ["Git Branch", w.branch_name || "(inherits repo root)", Boolean(w.branch_name)],
+      ["Workspace Path", w.workspace_path || "-", Boolean(w.workspace_path)],
+      ["Session ID", w.session_id || "-", Boolean(w.session_id)],
+      ["Turn / Stall Timeout", `${w.timeout_sec}s / ${w.stall_timeout_sec}s`, false],
+      ["Allow Write", w.allow_write_json || "[]", false],
+      ["Last Activity", w.last_activity_at || "-", false]
     ];
-    body = `<div class="kv-grid">${kvs.map(([k,v]) => `<div class="kv"><div class="kv-k">${esc(k)}</div><div class="kv-v mono">${esc(v)}</div></div>`).join("")}</div>`;
+    body = `<div class="kv-grid">${kvs.map(([k,v,cp]) => `<div class="kv">
+      <div class="kv-k"><span>${esc(k)}</span>${cp?`<button class="btn btn-xs btn-ghost" data-copy="${esc(v)}" data-copy-lbl="${esc(k)}">Copy</button>`:""}</div>
+      <div class="kv-v mono">${esc(v)}</div>
+    </div>`).join("")}</div>`;
   }
   return `<div class="card">
     <div class="card-hdr">
-      <div class="row">
+      <div class="row" style="gap:6px">
         <span class="mono" style="font-weight:700;font-size:14px">${esc(w.name)}</span>
+        ${rolePill(w.role)}
         ${statePill(w.state)}
-        <span class="mono muted">${esc(w.runner)}/${esc(w.model||"-")}</span>
+        ${w.parent_worker ? `<span class="pill mono">↳ ${esc(w.parent_worker)}</span>` : ""}
+        <span class="mono muted" style="font-size:11.5px">${esc(w.runner)}/${esc(w.model||"-")}</span>
       </div>
-      <span class="mono muted" style="font-size:11px">${esc(w.branch_name || w.permission_mode)} · ${fmtUsd(u.cost_usd)}</span>
+      <div class="row" style="gap:6px">
+        <span class="mono muted num" style="font-size:11.5px">${fmtUsd(u.cost_usd)}</span>
+        <button class="btn btn-xs" data-copy="${esc(inspectCmd)}" data-copy-lbl="inspect cmd" title="${esc(inspectCmd)}">Copy CLI</button>
+        ${w.workspace_mode === "share" ? `<button class="btn btn-xs" data-jump-review="${esc(w.name)}">Review Diff →</button>` : ""}
+      </div>
     </div>
-    <div style="display:flex;gap:4px;padding:0 12px;border-bottom:1px solid var(--border-soft)">
-      ${[["output","Turn Output"],["board","Board Thread"],["usage","Turn Costs"],["config","Worktree & Limits"]].map(([k,l]) =>
+    ${w.task_summary ? `<div style="padding:8px 14px;border-bottom:1px solid var(--border-soft);background:color-mix(in srgb,var(--surface2) 45%,transparent);font-size:12px"><span class="muted">Task:</span> ${esc(w.task_summary)}</div>` : ""}
+    <div style="display:flex;gap:4px;padding:0 12px;border-bottom:1px solid var(--border-soft);overflow-x:auto">
+      ${[["output","Turn Output"],["board",`Board Thread (${msgCnt})`],["usage",`Turn Costs (${tRows.length})`],["config","Worktree & Limits"]].map(([k,l]) =>
         `<button class="tab ${S.agentSubTab===k?"active":""}" data-asub="${k}">${l}</button>`
       ).join("")}
     </div>
@@ -909,7 +1228,7 @@ function renderAgentPane(w){
 }
 
 function renderAgentsTab(){
-  const vis = visibleWorkers();
+  const vis = priorityWorkers(visibleWorkers());
   const selW = vis.find(w => w.name === S.selectedAgent) || vis[0];
   const secW = vis.find(w => w.name === S.secondAgent) || vis[1] || vis[0];
   if(S.agentsMode === "table"){
@@ -921,40 +1240,47 @@ function renderAgentsTab(){
       <div class="card-body">${renderRoster(vis, selW ? selW.name : "", "pick-agent-open", false)}</div>
     </div>`;
   }
-  const railList = sortedWorkers(vis);
+  const railList = sortedWorkers(S.stateFilter === "killed" ? ((S.snap && S.snap.workers) || []) : vis);
+  const teamed = S.groupByTeam && S.sortBy === "state" && hasTeams(railList);
+  const railItems = teamed ? groupWorkersByTeam(railList) : railList.map(w => ({w, nested:false, childCount:0}));
   return `<div class="split">
     <aside class="card">
       <div class="card-hdr">
-        <h3 class="card-title">Agents (${vis.length})</h3>
-        <button class="btn btn-sm" data-amode="table">Table View</button>
+        <h3 class="card-title">Agents (${railList.length})</h3>
+        <div class="row" style="gap:5px">
+          ${hasTeams(vis) ? `<button class="btn btn-xs ${S.groupByTeam?"btn-primary":""}" data-toggle-team title="Group under managers">${S.groupByTeam?"Teams":"Flat"}</button>` : ""}
+          <button class="btn btn-xs" data-amode="table">Table</button>
+        </div>
       </div>
-      <div class="card-body space-y" style="gap:8px">
-        <input type="text" data-roster-search value="${esc(S.search)}" placeholder="Search agents..." style="width:100%">
-        <div class="row" style="justify-content:space-between">
+      <div class="card-body fill-col" style="gap:8px">
+        <input type="text" data-roster-search value="${esc(S.search)}" placeholder="Search agents, role, task..." style="width:100%;flex-shrink:0">
+        <div class="row-nowrap" style="justify-content:space-between;flex-shrink:0">
           <span class="muted" style="font-size:11px">Sort:</span>
-          <select data-sort-sel>
-            ${[["state","State"],["cost","Cost"],["turns","Turns"],["name","Name"],["activity","Activity"]].map(([k,l]) =>
+          <select data-sort-sel style="padding:3px 7px;font-size:11.5px">
+            ${[["state","State"],["cost","Cost"],["turns","Turns"],["role","Role"],["name","Name"],["activity","Activity"]].map(([k,l]) =>
               `<option value="${k}" ${S.sortBy===k?"selected":""}>${l}</option>`
             ).join("")}
           </select>
         </div>
-        <div class="space-y" data-scroll-id="rail:agents" style="gap:4px;max-height:540px;overflow:auto">
-          ${railList.length ? railList.map(w => {
+        <div class="scroll-fill space-y" data-scroll-id="rail:agents" style="gap:4px">
+          ${railItems.length ? railItems.map(({w, nested}) => {
             const u = getUsage(w.name);
             const t = getActiveTurn(w.name);
             const last = getTurnEvents(w.name, t).slice(-1)[0];
             const dotCls = w.state==="working"?"dot-live":w.state==="waiting"?"dot-idle":w.state==="stopped"?"dot-warn":"dot-muted";
-            return `<button class="agent-btn ${selW&&w.name===selW.name?"sel":""}" data-pick-agent="${esc(w.name)}">
-              <div class="row" style="justify-content:space-between;width:100%">
-                <span class="mono truncate" style="font-weight:700">${esc(w.name)}</span>
-                <span class="dot ${dotCls}"></span>
-              </div>
-              <div class="row muted mono" style="justify-content:space-between;width:100%;font-size:11px">
-                <span>${esc(w.model||w.runner)} · T${Number(w.turn_count||0)}</span>
-                <span>${fmtUsd(u.cost_usd)}</span>
-              </div>
-              ${last ? `<div class="muted truncate" style="font-size:11px;width:100%">${esc(last.summary)}</div>` : ""}
-            </button>`;
+            return `<div class="${nested?"team-child":""}">
+              <button class="agent-btn ${selW&&w.name===selW.name?"sel":""}" data-pick-agent="${esc(w.name)}">
+                <div class="row-nowrap" style="justify-content:space-between;width:100%">
+                  <span class="mono truncate" style="font-weight:700">${esc(w.name)}</span>
+                  <span class="dot ${dotCls}"></span>
+                </div>
+                <div class="row-nowrap" style="justify-content:space-between;width:100%;gap:6px">
+                  <div class="row-nowrap" style="gap:4px">${rolePill(w.role)}<span class="mono muted" style="font-size:11px">${esc(w.model||w.runner)} · T${Number(w.turn_count||0)}</span></div>
+                  <span class="mono muted num nowrap" style="font-size:11px">${fmtUsd(u.cost_usd)}</span>
+                </div>
+                ${last ? `<div class="muted truncate" style="font-size:11px;width:100%">${esc(last.summary)}</div>` : (w.task_summary ? `<div class="muted truncate" style="font-size:11px;width:100%">${esc(w.task_summary)}</div>` : "")}
+              </button>
+            </div>`;
           }).join("") : `<div class="empty">No agents visible.</div>`}
         </div>
       </div>
@@ -982,48 +1308,56 @@ function renderBoardTab(){
   for(const m of S.messages){
     for(const tg of (m.mentions||[])){
       const k = `${m.sender} → @${tg}`;
-      edges[k] = (edges[k]||0) + 1;
+      if(!edges[k]) edges[k] = {count: 0, target: tg, sender: m.sender};
+      edges[k].count++;
     }
   }
-  const edgeRows = Object.entries(edges).sort((a,b) => b[1]-a[1]);
+  const edgeRows = Object.entries(edges).sort((a,b) => b[1].count - a[1].count);
   return `<div class="wgrid">
-    <div class="card span-2">
+    <div class="card span-2" data-wcard="board-main">
       <div class="card-hdr"><h3 class="card-title">Board Timeline</h3><span class="mono muted" style="font-size:11px">head_seq=${S.snap?S.snap.head_seq:0}</span></div>
-      <div class="card-body">${renderBoard(undefined, "520px")}</div>
+      <div class="card-body">${renderBoard(undefined, "")}</div>
     </div>
-    <div class="card span-1">
-      <div class="card-hdr"><h3 class="card-title">@Mention Communication Edges</h3></div>
-      <div class="card-body space-y" data-scroll-id="list:edges" style="gap:6px;max-height:520px;overflow:auto">
-        ${edgeRows.length ? edgeRows.map(([k,c]) => `<div class="ev" style="display:flex;justify-content:space-between;align-items:center">
-          <span class="mono">${esc(k)}</span><span class="pill pill-primary mono">${c}</span>
-        </div>`).join("") : `<div class="empty">No @mentions yet.</div>`}
+    <div class="card span-1" data-wcard="board-edges">
+      <div class="card-hdr"><h3 class="card-title">@Mention Edges</h3><span class="muted" style="font-size:11px">Click to filter</span></div>
+      <div class="card-body">
+        <div class="scroll-fill space-y" data-scroll-id="list:edges" style="gap:6px">
+          ${edgeRows.length ? edgeRows.map(([k,info]) => {
+            const pick = info.target !== "all" && info.target !== "coordinator" ? info.target : info.sender;
+            return `<button class="ev" data-bfilter="${esc(pick)}" style="display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left">
+              <span class="mono truncate">${esc(k)}</span><span class="pill pill-primary mono">${info.count}</span>
+            </button>`;
+          }).join("") : `<div class="empty">No @mentions yet.</div>`}
+        </div>
       </div>
     </div>
   </div>`;
 }
 
 function renderStorageTab(){
-  const ws = (S.snap && S.snap.workers) || [];
+  const ws = ((S.snap && S.snap.workers) || []).slice().sort((a,b) => getUsage(b.name).cost_usd - getUsage(a.name).cost_usd);
   return `<div class="space-y">
     <div class="wgrid">
-      <div class="card span-1">
+      <div class="card span-1" data-wcard="storage-costs">
         <div class="card-hdr"><h3 class="card-title">Current Swarm Cost Breakdown</h3></div>
         <div class="card-body">${renderCostBars()}</div>
       </div>
-      <div class="card span-2">
+      <div class="card span-2" data-wcard="storage-usage">
         <div class="card-hdr"><h3 class="card-title">Token &amp; Cache Efficiency (worker_usage_totals)</h3></div>
         <div class="card-body"><div class="tbl-wrap" data-scroll-id="tbl:usage"><table>
-          <thead><tr><th>Agent</th><th class="r">Turns</th><th class="r">In</th><th class="r">Out</th><th class="r">Cache R/W</th><th class="r">Duration</th><th class="r">Cost</th></tr></thead>
+          <thead><tr><th>Agent</th><th>Role</th><th class="r">Turns</th><th class="r">In</th><th class="r">Out</th><th class="r">Cache R/W</th><th class="r">Duration</th><th class="r">Cost</th></tr></thead>
           <tbody>${ws.length ? ws.map(w => {
             const u = getUsage(w.name);
-            return `<tr>
-              <td class="mono">${esc(w.name)}</td><td class="r num">${u.turns}</td>
+            return `<tr class="clickable" data-jump-agent="${esc(w.name)}">
+              <td class="mono" style="font-weight:600">${esc(w.name)}</td>
+              <td>${rolePill(w.role)}</td>
+              <td class="r num">${u.turns}</td>
               <td class="r num">${fmtTok(u.input_tokens)}</td><td class="r num">${fmtTok(u.output_tokens)}</td>
               <td class="r num muted">${fmtTok(u.cache_read_tokens)} / ${fmtTok(u.cache_write_tokens)}</td>
               <td class="r num muted">${(Number(u.duration_ms||0)/1000).toFixed(1)}s</td>
               <td class="r num" style="font-weight:600">${fmtUsd(u.cost_usd)}</td>
             </tr>`;
-          }).join("") : `<tr><td colspan="7" class="empty">No workers in current swarm.</td></tr>`}</tbody>
+          }).join("") : `<tr><td colspan="8"><div class="empty">No workers in current swarm.</div></td></tr>`}</tbody>
         </table></div></div>
       </div>
     </div>
@@ -1038,12 +1372,6 @@ function renderStorageTab(){
       <div class="card-body">${renderSwarmsTable(false)}</div>
     </div>
   </div>`;
-}
-
-function sevBadge(sev, count){
-  const cls = sev === "blocker" ? "sev-blocker" : sev === "warn" ? "sev-warn" : "sev-note";
-  const lbl = count === undefined ? sev : `${count} ${sev}`;
-  return `<span class="pill ${cls}">${esc(lbl)}</span>`;
 }
 
 function renderDiffLines(diffText){
@@ -1061,9 +1389,11 @@ function renderDiffLines(diffText){
 
 function renderReviewTab(){
   const d = S.reviewData;
-  const allWorkers = (d && d.workers) || [];
+  const allWorkers = sortReviewWorkers((d && d.workers) || []);
+  const snapCount = allWorkers.filter(w => Boolean(w.snapshot)).length;
   const q = S.reviewSearch.trim().toLowerCase();
   const vis = allWorkers.filter(w => {
+    if(S.reviewWithDiffsOnly && !w.snapshot) return false;
     if(!q) return true;
     return [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q));
   });
@@ -1071,9 +1401,12 @@ function renderReviewTab(){
   const hdr = `<div class="card"><div class="card-hdr">
     <div class="row">
       <h3 class="card-title">Code Review (Read-Only)</h3>
-      ${d ? `<span class="pill mono">v${Number(d.user_version||0)} · ${allWorkers.length} worker${allWorkers.length===1?"":"s"}</span>` : ""}
+      ${d ? `<span class="pill mono">v${Number(d.user_version||0)} · ${snapCount}/${allWorkers.length} with diff</span>` : ""}
     </div>
-    <div class="row">
+    <div class="row" style="gap:6px">
+      <button class="btn btn-sm ${S.reviewWithDiffsOnly?"btn-primary":""}" data-review-diffs-toggle>
+        ${S.reviewWithDiffsOnly ? `With Diffs Only (${snapCount})` : `All Workers (${allWorkers.length})`}
+      </button>
       <button class="btn btn-sm ${S.reviewFlaggedOnly?"btn-primary":""}" data-review-flagged-toggle>
         ${S.reviewFlaggedOnly ? "Flagged Only: ON" : "Flagged Only: OFF"}
       </button>
@@ -1096,27 +1429,27 @@ function renderReviewTab(){
   }
   const railHtml = `<aside class="card">
     <div class="card-hdr"><h3 class="card-title">Workers (${vis.length})</h3></div>
-    <div class="card-body space-y" style="gap:8px">
-      <input type="text" data-review-search value="${esc(S.reviewSearch)}" placeholder="Filter worker, role, task..." style="width:100%">
-      <div class="space-y" data-scroll-id="rail:review" style="gap:6px;max-height:580px;overflow:auto">
+    <div class="card-body fill-col" style="gap:8px">
+      <input type="text" data-review-search value="${esc(S.reviewSearch)}" placeholder="Filter worker, role, task..." style="width:100%;flex-shrink:0">
+      <div class="scroll-fill space-y" data-scroll-id="rail:review" style="gap:6px">
         ${vis.length ? vis.map(w => {
           const sn = w.snapshot;
           const fc = w.flag_counts || {};
           const fCount = sn ? (sn.files || []).length : 0;
           const cCount = sn ? Number(sn.commit_count || 0) : 0;
           return `<button class="agent-btn ${sel&&w.name===sel.name?"sel":""}" data-review-worker="${esc(w.name)}">
-            <div class="row" style="justify-content:space-between;width:100%">
+            <div class="row-nowrap" style="justify-content:space-between;width:100%">
               <span class="mono truncate" style="font-weight:700">${esc(w.name)}</span>
               ${statePill(w.state)}
             </div>
             <div class="row" style="gap:4px">
-              <span class="pill">${esc(w.role||"builder")}</span>
-              ${w.parent_worker ? `<span class="pill pill-primary mono">mgr: ${esc(w.parent_worker)}</span>` : ""}
+              ${rolePill(w.role)}
+              ${w.parent_worker ? `<span class="pill mono">↳ ${esc(w.parent_worker)}</span>` : ""}
             </div>
-            ${w.task_summary ? `<div class="muted clamp3" style="font-size:11px;width:100%">${esc(w.task_summary)}</div>` : ""}
-            <div class="row muted mono" style="justify-content:space-between;width:100%;font-size:11px">
-              <span class="truncate" style="max-width:130px">${esc(w.branch_name || w.workspace_mode || "-")}</span>
-              <span>${sn ? `${cCount}c · ${fCount}f` : "no snap"}</span>
+            ${w.task_summary ? `<div class="muted clamp2" style="font-size:11px;width:100%">${esc(w.task_summary)}</div>` : ""}
+            <div class="row-nowrap muted mono" style="justify-content:space-between;width:100%;font-size:11px">
+              <span class="truncate">${esc(w.branch_name || w.workspace_mode || "-")}</span>
+              <span class="nowrap">${sn ? `${cCount}c · ${fCount}f` : "no snap"}</span>
             </div>
             ${(fc.blocker||fc.warn||fc.note) ? `<div class="row" style="gap:4px">
               ${fc.blocker ? sevBadge("blocker", fc.blocker) : ""}
@@ -1143,19 +1476,20 @@ function renderReviewTab(){
 
     detailHtml = `<div class="space-y">
       <div class="card"><div class="card-hdr">
-        <div class="row">
+        <div class="row" style="gap:6px">
           <span class="mono" style="font-weight:700;font-size:14px">${esc(sel.name)}</span>
-          <span class="pill">${esc(sel.role||"builder")}</span>
-          ${sel.parent_worker ? `<span class="pill pill-primary mono">mgr: ${esc(sel.parent_worker)}</span>` : ""}
+          ${rolePill(sel.role)}
+          ${sel.parent_worker ? `<span class="pill mono">↳ ${esc(sel.parent_worker)}</span>` : ""}
           ${sel.branch_name ? `<span class="pill mono">${esc(sel.branch_name)}</span>` : ""}
         </div>
-        <div class="row">
+        <div class="row" style="gap:6px">
+          <button class="btn btn-xs" data-jump-agent="${esc(sel.name)}">Inspect Logs →</button>
           ${turns.length ? `<select data-review-turn="${esc(sel.name)}">${turns.slice().reverse().map(t =>
             `<option value="${t}" ${t===activeTurn?"selected":""}>Turn #${t}</option>`
           ).join("")}</select>` : ""}
         </div>
       </div>
-      ${sel.task_summary ? `<div class="card-body" style="padding:8px 14px;border-bottom:1px solid var(--border-soft)"><span class="muted">Task:</span> ${esc(sel.task_summary)}</div>` : ""}
+      ${sel.task_summary ? `<div style="padding:8px 14px;border-bottom:1px solid var(--border-soft);background:color-mix(in srgb,var(--surface2) 45%,transparent);font-size:12px"><span class="muted">Task:</span> ${esc(sel.task_summary)}</div>` : ""}
       <div class="card-body space-y">
         ${!sn ? `<div class="empty">No review snapshot captured for this worker (${esc(sel.workspace_mode||"inherit")} mode or no completed turns yet).</div>` : `
           ${diffRes && diffRes.truncated ? `<div class="banner pill-warning" style="margin:0"><span>Snapshot diff was truncated to stay within review capture bounds.</span></div>` : ""}
@@ -1163,10 +1497,14 @@ function renderReviewTab(){
             <div class="card-title">Reviewer Flags (${flags.length})</div>
             ${flags.map(fl => {
               const loc = fl.file_path ? `${fl.file_path}${fl.line_start?":"+fl.line_start+(fl.line_end&&fl.line_end!==fl.line_start?"-"+fl.line_end:""):""}` : "worker-wide";
-              return `<div class="ev">
+              const fCls = fl.severity === "blocker" ? "flag-blocker" : fl.severity === "warn" ? "flag-warn" : "flag-note";
+              return `<div class="ev ${fCls}">
                 <div class="ev-hdr">
-                  <div class="row">${sevBadge(fl.severity)}<span class="mono">${esc(loc)}</span></div>
-                  <span class="mono muted" style="font-size:11px">by ${esc(fl.reviewer_name||"reviewer")} · T${Number(fl.turn_no||0)}</span>
+                  <div class="row-nowrap" style="gap:6px">${sevBadge(fl.severity)}<span class="mono truncate">${esc(loc)}</span></div>
+                  <div class="row-nowrap" style="gap:6px">
+                    <span class="mono muted nowrap" style="font-size:11px">by ${esc(fl.reviewer_name||"reviewer")} · T${Number(fl.turn_no||0)}</span>
+                    <button class="btn btn-xs btn-ghost nowrap" data-copy="${esc(loc)}" data-copy-lbl="location">Copy</button>
+                  </div>
                 </div>
                 <div class="ev-body">${esc(fl.summary)}</div>
               </div>`;
@@ -1175,23 +1513,23 @@ function renderReviewTab(){
 
           <div class="space-y" style="gap:6px">
             <div class="card-title">Commits (${commits.length})</div>
-            ${commits.length ? `<div class="tbl-wrap"><table>
+            ${commits.length ? `<div class="tbl-wrap" style="flex:none"><table>
               <thead><tr><th>SHA</th><th>Subject</th><th>Author Time</th></tr></thead>
               <tbody>${commits.map(c => `<tr>
                 <td class="mono">${esc(String(c.sha||"").slice(0,7))}</td>
                 <td>${esc(c.subject||"")}</td>
-                <td class="mono muted">${esc(c.author_time||"")}</td>
+                <td class="mono muted" data-rel-iso="${esc(c.author_time||"")}" title="${esc(c.author_time||"")}">${fmtRelTime(c.author_time)}</td>
               </tr>`).join("")}</tbody>
             </table></div>` : `<div class="muted" style="font-size:12px">No commits recorded (uncommitted/empty).</div>`}
           </div>
 
           <div class="space-y" style="gap:6px">
             <div class="card-title">Changed Files (${files.length})</div>
-            ${files.length ? `<div class="tbl-wrap"><table>
+            ${files.length ? `<div class="tbl-wrap" style="flex:none"><table>
               <thead><tr><th>Path</th><th class="r">+ / -</th><th>Flags</th></tr></thead>
               <tbody>${files.map(f => `<tr>
                 <td class="mono">${esc(f.path)}</td>
-                <td class="r mono num">${f.binary ? "binary" : `+${Number(f.added||0)} / -${Number(f.deleted||0)}`}</td>
+                <td class="r mono num">${f.binary ? "binary" : `<span style="color:var(--success)">+${Number(f.added||0)}</span> / <span style="color:var(--error)">-${Number(f.deleted||0)}</span>`}</td>
                 <td>${[f.binary?"binary":"", f.untracked?"untracked":"", f.truncated?"truncated":""].filter(Boolean).map(t => `<span class="pill">${esc(t)}</span>`).join(" ") || "-"}</td>
               </tr>`).join("")}</tbody>
             </table></div>` : `<div class="muted" style="font-size:12px">No changed files.</div>`}
@@ -1200,7 +1538,10 @@ function renderReviewTab(){
           <div class="space-y" style="gap:6px">
             <div class="row" style="justify-content:space-between">
               <div class="card-title">Unified Diff ${diffRes ? `(${fmtBytes(diffRes.diff_bytes)})` : ""}</div>
-              ${isLoading ? `<span class="muted" style="font-size:11px">Loading diff...</span>` : ""}
+              <div class="row" style="gap:6px">
+                ${isLoading ? `<span class="muted" style="font-size:11px">Loading diff...</span>` : ""}
+                ${diffRes && diffRes.diff ? `<button class="btn btn-xs" data-copy="${esc(diffRes.diff)}" data-copy-lbl="diff">Copy Diff</button>` : ""}
+              </div>
             </div>
             ${S.reviewDiffError ? `<div class="banner pill-error" style="margin:0">${esc(S.reviewDiffError)}</div>` :
               diffRes ? renderDiffLines(diffRes.diff) : `<div class="empty">${isLoading ? "Loading diff..." : "Diff not loaded yet."}</div>`}
@@ -1265,7 +1606,6 @@ function restoreScrolls(saved){
 
 function render(){
   const savedScrolls = captureScrolls();
-  // Header controls — only rebuild <select> options when list actually changes so open menus never snap shut
   const sel = document.getElementById("swarm-sel");
   const groups = {active:[], idle:[], archived:[], v1_unmigrated:[]};
   for(const sw of (S.swarmsInfo.swarms || [])){ (groups[sw.status] || groups.archived).push(sw); }
@@ -1308,7 +1648,8 @@ function render(){
       ${renderStorageTab()}
     </div>`;
   } else {
-    const rl = meta.rate_limited_at ? `<div class="banner pill-warning"><span><strong>Rate-Limited:</strong> ${esc(meta.rate_limit_reason||"paused")}</span><span class="mono">hivectl --swarm ${esc(S.swarmId)} resume</span></div>` : "";
+    const resumeCmd = `hivectl --swarm ${S.swarmId} resume`;
+    const rl = meta.rate_limited_at ? `<div class="banner pill-warning"><span><strong>Rate-Limited:</strong> ${esc(meta.rate_limit_reason||"paused")}</span><div class="row"><span class="mono">${esc(resumeCmd)}</span><button class="btn btn-xs" data-copy="${esc(resumeCmd)}" data-copy-lbl="resume cmd">Copy</button></div></div>` : "";
     let view = "";
     if(S.tab === "overview") view = renderOverviewTab();
     else if(S.tab === "agents") view = renderAgentsTab();
@@ -1323,6 +1664,9 @@ function render(){
 }
 
 function bindEvents(){
+  document.querySelectorAll("[data-copy]").forEach(el => {
+    el.onclick = e => { e.stopPropagation(); copyText(el.dataset.copy, el.dataset.copyLbl || ""); };
+  });
   document.querySelectorAll("[data-sort]").forEach(el => {
     el.onclick = () => { const c = el.dataset.sort; if(S.sortBy===c) S.sortDir = S.sortDir==="asc"?"desc":"asc"; else { S.sortBy=c; S.sortDir="asc"; } render(); };
   });
@@ -1331,9 +1675,12 @@ function bindEvents(){
     el.oninput = e => { const p = e.target.selectionStart; S.search = e.target.value; render(); const n = document.querySelector("[data-roster-search]"); if(n){ n.focus(); n.setSelectionRange(p,p); } };
   });
   document.querySelectorAll("[data-st-filter]").forEach(el => { el.onclick = () => { S.stateFilter = el.dataset.stFilter; render(); }; });
+  document.querySelectorAll("[data-role-filter]").forEach(el => { el.onchange = () => { S.roleFilter = el.value; render(); }; });
+  document.querySelectorAll("[data-toggle-team]").forEach(el => { el.onclick = () => { S.groupByTeam = !S.groupByTeam; render(); }; });
   document.querySelectorAll("[data-kind]").forEach(el => { el.onclick = () => { S.kindFilter = el.dataset.kind; render(); }; });
   document.querySelectorAll("[data-toggle-raw]").forEach(el => { el.onclick = () => { S.rawMode = !S.rawMode; render(); }; });
   document.querySelectorAll("[data-bfilter]").forEach(el => { el.onclick = () => { S.boardFilter = el.dataset.bfilter; render(); }; });
+  document.querySelectorAll("[data-bfilter-sel]").forEach(el => { el.onchange = () => { S.boardFilter = el.value; render(); }; });
   document.querySelectorAll("[data-board-search]").forEach(el => {
     el.oninput = e => { const p = e.target.selectionStart; S.boardSearch = e.target.value; render(); const n = document.querySelector("[data-board-search]"); if(n){ n.focus(); n.setSelectionRange(p,p); } };
   });
@@ -1341,7 +1688,13 @@ function bindEvents(){
     el.onchange = () => { const w = el.dataset.turnSel, t = Number(el.value); S.selectedTurn[w] = t; render(); fetchTurnLogs(w, t); };
   });
   document.querySelectorAll("[data-w-focus]").forEach(el => { el.onclick = () => { S.focusWidgetAgent = el.dataset.wFocus; render(); }; });
-  document.querySelectorAll("[data-jump-agent]").forEach(el => { el.onclick = () => { S.selectedAgent = el.dataset.jumpAgent; S.tab = "agents"; S.agentsMode = "split"; render(); }; });
+  document.querySelectorAll("[data-w-focus-sel]").forEach(el => { el.onchange = () => { S.focusWidgetAgent = el.value; render(); }; });
+  document.querySelectorAll("[data-jump-agent]").forEach(el => {
+    el.onclick = e => { e.stopPropagation(); S.selectedAgent = el.dataset.jumpAgent; S.tab = "agents"; S.agentsMode = "split"; render(); };
+  });
+  document.querySelectorAll("[data-jump-review]").forEach(el => {
+    el.onclick = e => { e.stopPropagation(); S.reviewSelectedWorker = el.dataset.jumpReview; S.tab = "review"; render(); fetchReviews(); };
+  });
   document.querySelectorAll("[data-pick-agent]").forEach(el => { el.onclick = () => { S.selectedAgent = el.dataset.pickAgent; render(); }; });
   document.querySelectorAll("[data-pick-agent-open]").forEach(el => { el.onclick = () => { S.selectedAgent = el.dataset.pickAgentOpen; S.agentsMode = "split"; render(); }; });
   document.querySelectorAll("[data-amode]").forEach(el => { el.onclick = () => { S.agentsMode = el.dataset.amode; render(); }; });
@@ -1354,6 +1707,9 @@ function bindEvents(){
   document.querySelectorAll("[data-review-flagged-toggle]").forEach(el => {
     el.onclick = () => { S.reviewFlaggedOnly = !S.reviewFlaggedOnly; fetchReviews(); };
   });
+  document.querySelectorAll("[data-review-diffs-toggle]").forEach(el => {
+    el.onclick = () => { S.reviewWithDiffsOnly = !S.reviewWithDiffsOnly; render(); fetchReviewDiffIfNeeded(); };
+  });
   document.querySelectorAll("[data-review-worker]").forEach(el => {
     el.onclick = () => { S.reviewSelectedWorker = el.dataset.reviewWorker; S.reviewDiffError = ""; render(); fetchReviewDiffIfNeeded(); };
   });
@@ -1365,7 +1721,7 @@ function bindEvents(){
       const p = e.target.selectionStart;
       S.reviewSearch = e.target.value;
       const q = S.reviewSearch.trim().toLowerCase();
-      const vis = ((S.reviewData && S.reviewData.workers) || []).filter(w => !q || [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q)));
+      const vis = sortReviewWorkers((S.reviewData && S.reviewData.workers) || []).filter(w => (!S.reviewWithDiffsOnly || w.snapshot) && (!q || [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q))));
       if(vis.length && !vis.some(w => w.name === S.reviewSelectedWorker)){
         S.reviewSelectedWorker = vis[0].name;
         S.reviewDiffError = "";
@@ -1385,7 +1741,7 @@ function bindEvents(){
   const editBtn = document.getElementById("btn-edit-widgets");
   if(editBtn) editBtn.onclick = () => { S.editWidgets = !S.editWidgets; render(); };
   document.querySelectorAll("[data-preset]").forEach(el => {
-    el.onclick = () => { S.widgets = PRESETS[el.dataset.preset].map(x => ({...x})); saveWidgets(); render(); };
+    el.onclick = () => { S.widgets = PRESETS[el.dataset.preset].map(x => ({...x})); saveWidgets(); showToast(`Applied ${el.dataset.preset} layout`); render(); };
   });
   document.querySelectorAll("[data-wtoggle]").forEach(el => {
     el.onclick = () => { const w = S.widgets.find(x => x.id === el.dataset.wtoggle); if(w){ w.visible = !w.visible; saveWidgets(); render(); } };
@@ -1426,6 +1782,25 @@ document.getElementById("btn-theme").onclick = () => {
   const cur = document.documentElement.getAttribute("data-theme") || "dark";
   applyTheme(cur === "light" ? "dark" : "light");
 };
+document.addEventListener("keydown", e => {
+  if(e.metaKey || e.ctrlKey || e.altKey) return;
+  const tag = (e.target && e.target.tagName || "").toLowerCase();
+  if(tag === "input" || tag === "textarea" || tag === "select"){
+    if(e.key === "Escape") e.target.blur();
+    return;
+  }
+  const tabMap = {"1":"overview","2":"agents","3":"board","4":"storage","5":"review"};
+  if(tabMap[e.key]){
+    S.tab = tabMap[e.key]; render(); if(S.tab === "review") fetchReviews();
+  } else if(e.key === "/"){
+    const inp = document.querySelector("[data-roster-search],[data-board-search],[data-review-search]");
+    if(inp){ e.preventDefault(); inp.focus(); }
+  } else if(e.key === "p"){
+    S.polling = !S.polling; render(); showToast(S.polling ? "Live polling resumed" : "Live polling paused");
+  } else if(e.key === "Escape" && S.deleteModal){
+    S.deleteModal = null; S.deleteErr = ""; renderModal();
+  }
+});
 
 poll();
 setInterval(() => { if(S.polling) poll(); }, 500);

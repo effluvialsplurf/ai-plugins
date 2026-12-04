@@ -551,6 +551,14 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
         self.assertIn("-x", f_mid)
         self.assertNotIn("+add", f_mid)
 
+    def test_parse_jsonl_result_reads_total_cost_usd_fallback(self) -> None:
+        from hivectl.ui import parse_jsonl_activity
+
+        ev_total = parse_jsonl_activity(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 1.2345, "result": "ok"}))
+        self.assertIn("cost=$1.2345", ev_total["summary"])
+        ev_turn = parse_jsonl_activity(json.dumps({"type": "result", "is_error": False, "cost_usd": 0.042, "result": "ok"}))
+        self.assertIn("cost=$0.0420", ev_turn["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()
