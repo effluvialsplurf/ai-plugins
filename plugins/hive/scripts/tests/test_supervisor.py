@@ -28,8 +28,10 @@ from hivectl import (
     get_adapter,
     run_supervisor_loop,
 )
+from hivectl.capacity import CapacityProfile, register_swarm_db
 from hivectl.supervisor import (
     _SecureRotatingFileHandler,
+    _has_pending_work,
     _is_pgid_alive,
     _is_pid_alive,
     _reap_pgid_step,
@@ -345,7 +347,10 @@ class TestSupervisor(unittest.TestCase):
 
         self.store.add_worker("w-orphan", "orphan task")
         with self.store._write_tx() as conn:
-            conn.execute("UPDATE workers SET state = 'working', pid = ? WHERE name = 'w-orphan'", (dead_pid,))
+            conn.execute(
+                "UPDATE workers SET state = 'working', pid = ?, consecutive_crashes = 1 WHERE name = 'w-orphan'",
+                (dead_pid,),
+            )
 
         crash_stub = self._make_stub(
             "stub_crash.py",
@@ -381,7 +386,7 @@ class TestSupervisor(unittest.TestCase):
             self.assertIn(expected_err_substr, w["last_error"])
         alerts = {(m["body"].split("]")[0] + "]", n) for m in msgs if m["sender"] == "system" and m["mentions"] == ["coordinator"]
                   for n in ("w-crash", "w-perm", "w-orphan") if f"worker {n} " in m["body"]}
-        self.assertEqual(alerts, {("[worker-error]", "w-crash"), ("[circuit-breaker]", "w-perm"), ("[circuit-breaker]", "w-orphan")})
+        self.assertEqual(alerts, {("[worker-error]", "w-crash"), ("[circuit-breaker]", "w-perm"), ("[crash-loop]", "w-orphan")})
 
     def test_edge2_flock_exclusivity_ensure_supervisor_and_unlock_check_relock(self) -> None:
         self.store.init_swarm("default", str(self.root))
@@ -1102,6 +1107,95 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(self.store.get_worker("w-dead")["state"], "killed")  # type: ignore[index]
         self.assertFalse(wt_dead.exists())
         self.assertEqual(reap_killing_once(self.swarm_dir, self.store, wm), [])
+
+    def test_edge6_role_max_turns_and_orphan_crash_loop_cap(self) -> None:
+        self.store.init_swarm("default", str(self.root), max_concurrent=2, max_turns=2)
+        self.store.add_worker("mgr", "manage epic", role="manager", max_turns=100)
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE workers SET turn_count = 25 WHERE name = 'mgr'")
+        self.assertTrue(_has_pending_work(self.store))
+        fac = self._stream_stub("emit({'type':'system','subtype':'init','session_id':'s-mgr'})\nemit({'type':'result','result':'ok'})\n")
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac)
+        mgr = self.store.get_worker("mgr")
+        assert mgr is not None
+        self.assertEqual((mgr["state"], mgr["turn_count"]), ("waiting", 26))
+
+        dead_p = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_p.wait(timeout=5.0)
+        # Crash 1: unread msg survives orphan recovery and wakes mgr
+        m1 = self.store.post_message("coordinator", "@mgr unread #1")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE workers SET state = 'working', pid = ?, consecutive_crashes = 0 WHERE name = 'mgr'", (dead_p.pid,))
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac)
+        mgr1 = self.store.get_worker("mgr")
+        assert mgr1 is not None
+        self.assertEqual((mgr1["state"], mgr1["consecutive_crashes"]), ("waiting", 0))
+        self.assertGreaterEqual(mgr1["last_seen_seq"], m1["seq"])
+        self.assertEqual(mgr1["turn_count"], 28)  # +1 crash mark_stopped, +1 woken clean turn
+
+        # Crash 2 (consecutive_crashes=1 -> 2): advances last_seen_seq to head_seq + posts [crash-loop]
+        m2 = self.store.post_message("coordinator", "@mgr unread #2")
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE workers SET state = 'working', pid = ?, consecutive_crashes = 1 WHERE name = 'mgr'", (dead_p.pid,))
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=fac)
+        mgr2 = self.store.get_worker("mgr")
+        assert mgr2 is not None
+        self.assertEqual((mgr2["state"], mgr2["consecutive_crashes"]), ("stopped", 2))
+        self.assertGreaterEqual(mgr2["last_seen_seq"], m2["seq"])
+        cl = [m for m in self._alerts() if m["body"].startswith("[crash-loop]")]
+        self.assertEqual(len(cl), 1)
+        self.assertIn("halted after 2 consecutive crashes", cl[0]["body"])
+        self.assertEqual(cl[0]["mentions"], ["coordinator"])
+
+    def test_cuj7_host_locked_claim_cross_swarm_cap_and_deferral(self) -> None:
+        cache_dir = self.root / "cache"
+        prof = CapacityProfile(8, 8.0, 20.0, 1, 2, 2, 12)
+        other_db = self.root / "repo_b" / ".hive" / "other" / "board.db"
+        with SwarmStore(other_db) as s_other:
+            s_other.init_swarm("other", str(self.root / "repo_b"), max_concurrent=4)
+            s_other.add_worker("ext", "busy elsewhere")
+            with s_other._write_tx() as conn:
+                conn.execute("UPDATE workers SET state = 'working' WHERE name = 'ext'")
+        register_swarm_db(other_db, cache_dir=cache_dir)
+
+        self.store.init_swarm("default", str(self.root), max_concurrent=4)
+        self.store.add_worker("w1", "task 1")
+        self.store.add_worker("w2", "task 2")
+        gate = self.root / "go"
+        started = self.root / "started"
+        fac = self._stream_stub(
+            f"Path({str(started)!r}).write_text(agent)\n"
+            f"while not Path({str(gate)!r}).exists(): time.sleep(0.01)\n"
+            f"emit({{'type':'result','result':'ok'}})\n"
+        )
+        seen_states: dict[str, str] = {}
+
+        def watcher() -> None:
+            s2 = SwarmStore(self.db_path)
+            try:
+                end = time.monotonic() + 5.0
+                while not started.exists() and time.monotonic() < end:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+                for n in ("w1", "w2"):
+                    seen_states[n] = str((s2.get_worker(n) or {}).get("state"))
+                with SwarmStore(other_db) as so:
+                    with so._write_tx() as conn:
+                        conn.execute("UPDATE workers SET state = 'waiting' WHERE name = 'ext'")
+                gate.write_text("1")
+            finally:
+                s2.close()
+
+        t = threading.Thread(target=watcher)
+        t.start()
+        run_supervisor_loop(
+            self.swarm_dir, idle_timeout_sec=0.05, tick_sec=0.01,
+            adapter_factory=fac, capacity_profile=prof, cache_dir=cache_dir,
+        )
+        t.join(timeout=5.0)
+        self.assertEqual(sorted(seen_states.values()), ["waiting", "working"])
+        self.assertEqual(self.store.get_worker("w1")["turn_count"], 1)  # type: ignore[index]
+        self.assertEqual(self.store.get_worker("w2")["turn_count"], 1)  # type: ignore[index]
 
 
 if __name__ == "__main__":

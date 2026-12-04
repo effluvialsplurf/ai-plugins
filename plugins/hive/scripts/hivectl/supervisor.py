@@ -6,9 +6,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, Mapping
 
+from . import capacity
 from .adapters import _PIPE_RESET_RE, _RATE_LIMIT_RE, BaseAdapter, StreamEvent, StreamParser, TurnRequest, format_prompt_delta, get_adapter
+from .capacity import CapacityProfile
+from .config import ConfigError, load_config
 from .review_capture import capture_worker_review
 from .store import SwarmStore, _now_iso
 from .worktree import WorkspaceManager
@@ -333,6 +336,10 @@ def _reap_pgid_step(
     return (not _is_pgid_alive(pid, proc)), term_sent_at
 
 
+def _effective_max_turns(w: Mapping[str, Any], meta: Mapping[str, Any]) -> int:
+    return int(w.get("max_turns") or 0) or int(meta["max_turns"])
+
+
 def _has_pending_work(store: SwarmStore) -> bool:
     with store._read_tx() as conn:
         meta = conn.execute("SELECT max_turns, rate_limited_at FROM meta WHERE id = 1").fetchone()
@@ -345,7 +352,7 @@ def _has_pending_work(store: SwarmStore) -> bool:
         row = conn.execute(
             """SELECT 1 FROM workers w
             JOIN messages m ON m.seq > w.last_seen_seq AND m.sender != w.name
-            WHERE w.state IN ('waiting', 'stopped') AND w.turn_count < ?
+            WHERE w.state IN ('waiting', 'stopped') AND w.turn_count < COALESCE(NULLIF(w.max_turns, 0), ?)
               AND EXISTS (SELECT 1 FROM json_each(m.mentions_json) j WHERE j.value = w.name OR j.value = 'all')
             LIMIT 1""",
             (int(meta["max_turns"]),),
@@ -539,6 +546,7 @@ def run_supervisor_loop(
     adapter_factory: Callable[[str], Any] = get_adapter, workspace_manager: WorkspaceManager | None = None,
     max_ticks: int | None = None, on_before_unlock_check: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+    capacity_profile: CapacityProfile | None = None, cache_dir: Path | str | None = None,
 ) -> int:
     sdir = Path(swarm_dir).resolve()
     sdir.mkdir(parents=True, exist_ok=True)
@@ -560,6 +568,16 @@ def run_supervisor_loop(
             store, wm = SwarmStore(sdir / "board.db"), (workspace_manager or WorkspaceManager())
             with store._write_tx() as conn:
                 conn.execute("UPDATE meta SET supervisor_version = ?", (SUPERVISOR_VERSION,))
+            try:
+                capacity.register_swarm_db(sdir / "board.db", cache_dir=cache_dir)
+            except OSError as exc:
+                logger.warning("register_swarm_db failed for %s: %s", sdir, exc)
+            try:
+                cfg = load_config(store.get_meta()["repo_root"])
+            except (ConfigError, OSError, RuntimeError) as exc:
+                logger.warning("load_config failed (using defaults): %s", exc)
+                cfg = {}
+            cap_warned = False
             logger.info("supervisor started pid=%d swarm_dir=%s", os.getpid(), sdir)
             while True:
                 now, meta = clock(), store.get_meta()
@@ -576,8 +594,22 @@ def run_supervisor_loop(
 
                 for name, w in list(workers_by_name.items()):
                     if w["state"] == "working" and name not in active and not _is_pid_alive(w["pid"]):
-                        store.mark_stopped(name, store.read_board(limit=0)["head_seq"], error=f"Orphan worker PID {w['pid']} died unexpectedly")
-                        _alert(store, "circuit-breaker", f"worker {name} halted: orphan PID {w['pid']} died unexpectedly")
+                        next_crashes = int(w.get("consecutive_crashes") or 0) + 1
+                        head_seq = store.read_board(limit=0)["head_seq"]
+                        if next_crashes < 2:
+                            store.mark_stopped(
+                                name, head_seq, error=f"Orphan worker PID {w['pid']} died unexpectedly",
+                                preserve_seq=True, inc_crash=True,
+                            )
+                            logger.warning("orphan worker %s PID %s died (crash %d/2); preserving unread seq", name, w["pid"], next_crashes)
+                            _alert(store, "circuit-breaker", f"worker {name} recovered from orphan PID {w['pid']} (crash 1/2); preserving unread messages")
+                        else:
+                            store.mark_stopped(
+                                name, head_seq, error=f"Orphan worker PID {w['pid']} died unexpectedly (crash loop)",
+                                preserve_seq=False, inc_crash=True,
+                            )
+                            logger.error("worker %s halted in crash-loop after %d consecutive crashes", name, next_crashes)
+                            _alert(store, "crash-loop", f"worker {name} halted after 2 consecutive crashes; manual @mention required")
 
                 for name, turn in list(active.items()):
                     w_curr = store.get_worker(name)
@@ -600,7 +632,7 @@ def run_supervisor_loop(
                         _signal_pgid(turn.proc.pid, None, signal.SIGKILL)
                         _reap_zombie_pid(turn.proc.pid)
                         _finish_turn(
-                            store, name, turn, res, int(store.get_meta()["max_turns"]), str(w_curr["model"]),
+                            store, name, turn, res, _effective_max_turns(w_curr, store.get_meta()), str(w_curr["model"]),
                             repo_root=meta["repo_root"], hive_dir=sdir,
                         )
                         continue
@@ -620,7 +652,25 @@ def run_supervisor_loop(
                         store.mark_stopped(name, turn.req.delivered_max_seq, error=cap)
                         _alert(store, "circuit-breaker", f"worker {name} halted: {turn.reason}", turn.req.worker_token)
 
-                for w in store.claim_runnable_workers():
+                claimed: list[dict[str, Any]] = []
+                try:
+                    with capacity.admission_lock(cache_dir=cache_dir):
+                        adm = capacity.check_admission(
+                            meta["repo_root"], workspace_mode="inherit", starting=0,
+                            cfg=cfg, profile=capacity_profile, cache_dir=cache_dir,
+                            extra_db_paths=(sdir / "board.db",),
+                        )
+                        host_slots = 0 if not adm.allowed else max(0, adm.host_max_concurrent - adm.host_active)
+                        if host_slots > 0:
+                            cap_warned = False
+                            claimed = store.claim_runnable_workers(limit=host_slots)
+                        elif not cap_warned and _has_pending_work(store):
+                            cap_warned = True
+                            logger.warning("host capacity full (%d/%d); deferring runnable workers", adm.host_active, adm.host_max_concurrent)
+                except OSError as exc:
+                    logger.warning("host admission check failed (falling back to local claim): %s", exc)
+                    claimed = store.claim_runnable_workers()
+                for w in claimed:
                     w_name, dmax, tok = w["name"], int(w["delivered_max_seq"]), str(w["worker_token"])
                     if tok:
                         log_tokens.add(tok)
