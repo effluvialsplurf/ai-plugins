@@ -283,15 +283,18 @@ class TestMcpProtocolEdge5(_Base):
     def test_swarm_wait_timeout_absent_db(self) -> None:
         self.wake_mock.reset_mock()
         r = self.one(call(1, "swarm_wait", {"since": 7, "timeout_sec": 0.2}))
-        self.assertEqual(payload(r), {"messages": [], "timed_out": True, "head_seq": 7})
+        self.assertEqual(payload(r), {"messages": [], "timed_out": True, "head_seq": 7, "next_since": 7})
         self.assertFalse((self.repo / ".hive").exists())
         self.wake_mock.assert_not_called()
 
     def test_absent_db_status_and_read_do_not_create_swarm_dir(self) -> None:
         out = run_direct(self.sdir, [call(1, "swarm", {"action": "status"}), call(2, "read_board", {}), call(3, "read_board", {"status": True}),
                                      call(4, "swarm", {"action": "kill", "name": "x"})])
-        self.assertEqual(payload(out[0]), {"swarm_id": "default", "title": "", "head_seq": 0, "workers": []})
-        self.assertEqual(payload(out[1]), {"messages": [], "head_seq": 0})
+        st0 = payload(out[0])
+        self.assertEqual({k: st0[k] for k in ("swarm_id", "title", "head_seq", "workers")},
+                         {"swarm_id": "default", "title": "", "head_seq": 0, "workers": []})
+        self.assertEqual(set(st0["capacity"]), {"min_concurrent", "max_concurrent", "recommended", "max_worktrees"})
+        self.assertEqual(payload(out[1]), {"messages": [], "head_seq": 0, "next_since": 0})
         self.assertEqual(payload(out[2])["workers"], [])
         self.assertEqual(out[3]["error"]["code"], -32602)
         self.assertFalse((self.repo / ".hive").exists())
@@ -435,7 +438,7 @@ class TestMcpParity(_Base):
         src = Path(mcp_server.__file__).read_text()
         self.assertNotIn("900.0", src)
         tree = ast.parse(src)
-        allowed_rel = {"store", "worktree", "adapters", "supervisor", "config"}
+        allowed_rel = {"store", "worktree", "adapters", "supervisor", "config", "capacity"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
@@ -721,9 +724,9 @@ class TestMcpManagerAuthz(_Base):
         orig_mk = SwarmStore.mark_killing
         orig_lc = SwarmStore.list_live_children
 
-        def spy_mk(st_self, name: str):
+        def spy_mk(st_self, name: str, force: bool = False):
             events.append(f"mark_killing:{name}")
-            return orig_mk(st_self, name)
+            return orig_mk(st_self, name, force=force)
 
         def spy_lc(st_self, parent_worker: str):
             events.append(f"list_live_children:{parent_worker}")
@@ -1019,6 +1022,93 @@ class TestPackagingCUJ6(unittest.TestCase):
         r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assert_home_clean()
+
+
+class TestMcpAuditHardening(_Base):
+    def test_readonly_store_opens_for_ro_mcp_operations(self) -> None:
+        self.init_store()
+        with SwarmStore(self.sdir / "board.db") as st:
+            st.post_message("coordinator", "hello")
+        seen_readonly: list[bool] = []
+        orig_init = SwarmStore.__init__
+
+        def spy_init(st_self, db_path, readonly=False, busy_timeout_ms=15000, **kw):
+            seen_readonly.append(bool(readonly))
+            return orig_init(st_self, db_path, readonly=readonly, busy_timeout_ms=busy_timeout_ms, **kw)
+
+        with mock.patch.object(SwarmStore, "__init__", spy_init):
+            out = run_direct(self.sdir, [
+                call(1, "read_board", {}),
+                call(2, "swarm", {"action": "status"}),
+                call(3, "swarm_wait", {"since": 99, "timeout_sec": 0.05}),
+            ])
+        self.assertEqual([o["result"]["isError"] for o in out], [False, False, False])
+        self.assertTrue(seen_readonly)
+        self.assertTrue(all(seen_readonly), f"expected all readonly=True, got {seen_readonly}")
+
+    def test_after_seq_next_since_and_mismatch_error(self) -> None:
+        self.init_store()
+        with SwarmStore(self.sdir / "board.db") as st:
+            for i in range(1, 6):
+                st.post_message("human", f"m{i}")
+        out = run_direct(self.sdir, [
+            call(1, "read_board", {"after_seq": 3}),
+            call(2, "read_board", {"after_seq": 5}),
+            call(3, "read_board", {}),
+            call(4, "swarm_wait", {"after_seq": 3, "mentions_only": False, "timeout_sec": 0.2}),
+            call(5, "read_board", {"since": 2, "after_seq": 4}),
+            call(6, "swarm_wait", {"since": 2, "after_seq": 4, "timeout_sec": 0.1}),
+            call(7, "swarm_wait", {"timeout_sec": 0.1}),
+        ])
+        r1, r2, r3, w4 = payload(out[0]), payload(out[1]), payload(out[2]), payload(out[3])
+        self.assertEqual(([m["seq"] for m in r1["messages"]], r1["next_since"], r1["head_seq"]), ([4, 5], 5, 5))
+        self.assertEqual((r2["messages"], r2["next_since"], r2["head_seq"]), ([], 5, 5))
+        self.assertEqual((len(r3["messages"]), r3["next_since"], r3["head_seq"]), (5, 5, 5))
+        self.assertEqual(([m["seq"] for m in w4["messages"]], w4["next_since"], w4["head_seq"]), ([4, 5], 5, 5))
+        self.assertEqual([out[4]["error"]["code"], out[5]["error"]["code"], out[6]["error"]["code"]], [-32602, -32602, -32602])
+
+    def test_inherit_branch_base_sha_and_role_max_turns(self) -> None:
+        subprocess.run(["git", "-C", str(self.repo), "branch", "feat/x"], check=True)
+        head_sha = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--verify", "HEAD"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        out = run_direct(self.sdir, [
+            call(1, "swarm", {"action": "add", "name": "bld-inh", "brief": "work", "workspace": "inherit", "branch": "feat/x"}),
+            call(2, "swarm", {"action": "add", "name": "mgr-1", "brief": "lead", "role": "manager"}),
+        ])
+        self.assertEqual([o["result"]["isError"] for o in out], [False, False], out)
+        b_res, m_res = payload(out[0]), payload(out[1])
+        self.assertEqual((b_res["branch_name"], b_res["base_sha"]), ("feat/x", head_sha))
+        self.assertEqual(m_res["max_turns"], 100)
+
+    def test_host_admission_refusal_warnings_and_force_capacity(self) -> None:
+        from hivectl.capacity import AdmissionResult, CapacityProfile
+        prof = CapacityProfile(cpu_count=4, avail_ram_gib=3.5, free_disk_gib=20.0,
+                               min_concurrent=1, max_concurrent=1, recommended=1, max_worktrees=4)
+        refused = AdmissionResult(allowed=False, warnings=("low available RAM: 3.50 GiB (< 4.0 GiB)",),
+                                  reason="host active (1) + starting (1) exceeds cap (1) (pass --force-capacity to override)",
+                                  profile=prof, host_active=1, host_max_concurrent=1, worktrees=0, max_worktrees=4)
+        forced = AdmissionResult(allowed=True, warnings=("low available RAM: 3.50 GiB (< 4.0 GiB)",),
+                                 reason="", profile=prof, host_active=1, host_max_concurrent=1, worktrees=0, max_worktrees=4)
+        with mock.patch.object(mcp_server, "check_admission", side_effect=[refused, forced]):
+            out = run_direct(self.sdir, [
+                call(1, "swarm", {"action": "add", "name": "w-cap-1", "brief": "b"}),
+                call(2, "swarm", {"action": "add", "name": "w-cap-2", "brief": "b", "force_capacity": True}),
+            ])
+        self.assertIs(out[0]["result"]["isError"], True)
+        self.assertIn("force-capacity", payload(out[0])["error"])
+        self.assertIs(out[1]["result"]["isError"], False, out[1])
+        self.assertEqual(payload(out[1])["capacity_warnings"], ["low available RAM: 3.50 GiB (< 4.0 GiB)"])
+
+    def test_single_lock_kill_force_delegates_to_reap_killing_once(self) -> None:
+        out_add = run_direct(self.sdir, [call(1, "swarm", {"action": "add", "name": "sh-k", "brief": "b", "workspace": "share"})])
+        wt = Path(payload(out_add[0])["workspace_path"])
+        (wt / "dirty.txt").write_text("x")
+        with mock.patch.object(mcp_server, "reap_killing_once", wraps=mcp_server.reap_killing_once) as reap_spy:
+            out_kill = run_direct(self.sdir, [call(1, "swarm", {"action": "kill", "name": "sh-k", "force": True})])
+        self.assertIs(out_kill[0]["result"]["isError"], False, out_kill)
+        self.assertEqual(payload(out_kill[0])["state"], "killed")
+        self.assertFalse(wt.exists())
+        self.assertGreaterEqual(reap_spy.call_count, 1)
 
 
 if __name__ == "__main__":
