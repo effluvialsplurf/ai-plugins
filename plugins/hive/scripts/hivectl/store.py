@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import hmac, json, math, re, secrets, sqlite3, subprocess, threading
+import hmac, json, math, random, re, secrets, sqlite3, subprocess, threading, time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+from urllib.parse import quote
 
+CURRENT_SCHEMA_VERSION = 4
 SWARM_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 WORKER_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,47})(?![A-Za-z0-9_-])")
@@ -17,7 +19,9 @@ VALID_WORKSPACE_MODES = frozenset({"inherit", "share"})
 VALID_PERMISSION_MODES = frozenset({"readonly", "edit", "unsafe"})
 VALID_ROLES = frozenset({"manager", "planner", "builder", "reviewer", "explorer"})
 VALID_FLAG_SEVERITIES = frozenset({"blocker", "warn", "note"})
+VALID_CAPTURE_SOURCES = frozenset({"worktree", "branch_fallback", "none"})
 MAX_SEED_BYTES = 4096
+_BUSY_RETRY_BASE_DELAYS_SEC = (0.025, 0.05, 0.1, 0.2, 0.4)
 
 _META_V2_COLS = (
     ("worktree_root", "TEXT DEFAULT ''"), ("supervisor_version", "INTEGER DEFAULT 2"),
@@ -38,6 +42,16 @@ _WORKER_V3_COLS = (
     ("task_summary", "TEXT NOT NULL DEFAULT ''"),
     ("base_sha", "TEXT NOT NULL DEFAULT ''"),
 )
+_WORKER_V4_COLS = (
+    ("kill_force", "INTEGER NOT NULL DEFAULT 0"),
+    ("max_turns", "INTEGER NOT NULL DEFAULT 0"),
+    ("consecutive_crashes", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_event_at", "TEXT NOT NULL DEFAULT ''"),
+)
+_REVIEW_SNAPSHOT_V4_COLS = (
+    ("capture_source", "TEXT NOT NULL DEFAULT 'worktree'"),
+    ("warning", "TEXT NOT NULL DEFAULT ''"),
+)
 _SCHEMA_STMTS = (
     """CREATE TABLE IF NOT EXISTS meta (id INTEGER PRIMARY KEY CHECK(id = 1), swarm_id TEXT NOT NULL,
       title TEXT DEFAULT '', repo_root TEXT NOT NULL, default_runner TEXT DEFAULT 'claude',
@@ -57,7 +71,9 @@ _SCHEMA_STMTS = (
       allow_write_json TEXT DEFAULT '[]', allow_subagents INTEGER DEFAULT 0, turn_started_at TEXT DEFAULT '',
       turn_start_seq INTEGER DEFAULT 0, log_offset INTEGER DEFAULT 0, last_activity_at TEXT DEFAULT '',
       parent_worker TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'builder',
-      task_summary TEXT NOT NULL DEFAULT '', base_sha TEXT NOT NULL DEFAULT '')""",
+      task_summary TEXT NOT NULL DEFAULT '', base_sha TEXT NOT NULL DEFAULT '',
+      kill_force INTEGER NOT NULL DEFAULT 0, max_turns INTEGER NOT NULL DEFAULT 0,
+      consecutive_crashes INTEGER NOT NULL DEFAULT 0, last_event_at TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL,
       body TEXT NOT NULL, mentions_json TEXT NOT NULL, created_at TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS turn_usage (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,7 +88,8 @@ _SCHEMA_STMTS = (
       base_sha TEXT DEFAULT '', head_sha TEXT DEFAULT '', branch_name TEXT DEFAULT '',
       commit_count INTEGER DEFAULT 0, commits_json TEXT DEFAULT '[]', files_json TEXT DEFAULT '[]',
       diff_relpath TEXT DEFAULT '', diff_bytes INTEGER DEFAULT 0, truncated INTEGER DEFAULT 0,
-      captured_at TEXT NOT NULL, UNIQUE(worker_name, turn_no))""",
+      captured_at TEXT NOT NULL, capture_source TEXT NOT NULL DEFAULT 'worktree',
+      warning TEXT NOT NULL DEFAULT '', UNIQUE(worker_name, turn_no))""",
     """CREATE TABLE IF NOT EXISTS review_flags (id INTEGER PRIMARY KEY AUTOINCREMENT,
       worker_name TEXT NOT NULL, reviewer_name TEXT NOT NULL,
       turn_no INTEGER DEFAULT 0, severity TEXT NOT NULL CHECK(severity IN ('blocker','warn','note')),
@@ -152,13 +169,135 @@ def _public_worker(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in dict(row).items() if k not in ("worker_token", "transcript_seed")}
 
 
+def _is_sqlite_busy(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code in (5, 6):
+        return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _is_sqlite_cantopen(exc: BaseException) -> bool:
+    if getattr(exc, "sqlite_errorcode", None) == 14:
+        return True
+    return "unable to open" in str(exc).lower()
+
+
+def _is_sqlite_readonly(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "sqlite_errorcode", None) == 8:
+        return True
+    msg = str(exc).lower()
+    return "readonly" in msg or "read-only" in msg or "permission denied" in msg
+
+
+def _open_readonly_conn(db_path: Path, busy_timeout_ms: int) -> sqlite3.Connection:
+    resolved = db_path.resolve()
+    uri = f"file:{quote(str(resolved), safe='/:')}?mode=ro"
+    timeout_sec = max(0.0, busy_timeout_ms / 1000.0)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout_sec, isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA user_version").fetchone()
+        return conn
+    except sqlite3.OperationalError as exc:
+        if conn is not None:
+            conn.close()
+            conn = None
+        if not _is_sqlite_cantopen(exc):
+            raise
+        conn = sqlite3.connect(str(resolved), timeout=timeout_sec, isolation_level=None, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA user_version").fetchone()
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
+
+
+def migrate_all(hive_root: Path | str, busy_timeout_ms: int = 1500) -> dict[str, Any]:
+    timeout_ms = _nonneg_int(busy_timeout_ms, "busy_timeout_ms")
+    res: dict[str, Any] = {"migrated": [], "skipped_current": [], "skipped_busy": [], "failed": []}
+    root = Path(hive_root)
+    if root.is_symlink() or not root.is_dir():
+        return res
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        db_path = entry / "board.db"
+        if db_path.is_symlink() or not db_path.is_file():
+            continue
+        sid = entry.name
+        try:
+            ro_conn = _open_readonly_conn(db_path, timeout_ms)
+            try:
+                ver = int(ro_conn.execute("PRAGMA user_version").fetchone()[0])
+            finally:
+                ro_conn.close()
+        except sqlite3.OperationalError as exc:
+            if _is_sqlite_busy(exc):
+                res["skipped_busy"].append(sid)
+            else:
+                res["failed"].append({"swarm": sid, "path": str(db_path), "error": str(exc)})
+            continue
+        except sqlite3.DatabaseError as exc:
+            res["failed"].append({"swarm": sid, "path": str(db_path), "error": str(exc)})
+            continue
+        if ver >= CURRENT_SCHEMA_VERSION:
+            res["skipped_current"].append(sid)
+            continue
+        try:
+            with SwarmStore(db_path, readonly=False, busy_timeout_ms=timeout_ms, _busy_retries=0):
+                pass
+            res["migrated"].append(sid)
+        except sqlite3.OperationalError as exc:
+            if _is_sqlite_busy(exc):
+                res["skipped_busy"].append(sid)
+            else:
+                res["failed"].append({"swarm": sid, "path": str(db_path), "error": str(exc)})
+        except sqlite3.DatabaseError as exc:
+            res["failed"].append({"swarm": sid, "path": str(db_path), "error": str(exc)})
+    return res
+
+
 class SwarmStore:
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, readonly: bool = False, busy_timeout_ms: int = 15000, *,
+                 _busy_retries: int = len(_BUSY_RETRY_BASE_DELAYS_SEC)) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.readonly = bool(readonly)
+        self.busy_timeout_ms = _nonneg_int(busy_timeout_ms, "busy_timeout_ms")
+        self._busy_retries = _nonneg_int(_busy_retries, "_busy_retries")
         self._local, self._lock, self._conns = threading.local(), threading.Lock(), []
-        with self._write_tx() as conn:
-            self._migrate(conn)
+        if self.readonly:
+            if not self.db_path.is_file():
+                raise FileNotFoundError(f"Swarm store not initialized at {self.db_path}")
+            ver = int(self._conn().execute("PRAGMA user_version").fetchone()[0])
+            if ver < CURRENT_SCHEMA_VERSION:
+                try:
+                    with SwarmStore(self.db_path, readonly=False, busy_timeout_ms=self.busy_timeout_ms, _busy_retries=0):
+                        pass
+                    self.close()
+                    self._conn()
+                except (sqlite3.OperationalError, PermissionError, OSError) as exc:
+                    if not (_is_sqlite_readonly(exc) or _is_sqlite_busy(exc) or _is_sqlite_cantopen(exc)):
+                        raise
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            ver = int(self._conn().execute("PRAGMA user_version").fetchone()[0])
+            if ver != CURRENT_SCHEMA_VERSION:
+                with self._write_tx() as conn:
+                    self._migrate(conn)
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         for stmt in _SCHEMA_STMTS:
@@ -183,18 +322,31 @@ class SwarmStore:
                     if col not in existing:
                         conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {cdef}")
             conn.execute("PRAGMA user_version = 3")
+        if ver < CURRENT_SCHEMA_VERSION:
+            for tbl, cols in (("workers", _WORKER_V4_COLS), ("review_snapshots", _REVIEW_SNAPSHOT_V4_COLS)):
+                existing = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                for col, cdef in cols:
+                    if col not in existing:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {cdef}")
+            conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
     def _conn(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None, check_same_thread=False)
-            try:
-                conn.row_factory = sqlite3.Row
-                for p in ("PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA foreign_keys=ON"):
-                    conn.execute(p)
-            except BaseException:
-                conn.close()
-                raise
+            if self.readonly:
+                conn = _open_readonly_conn(self.db_path, self.busy_timeout_ms)
+            else:
+                conn = sqlite3.connect(str(self.db_path), timeout=self.busy_timeout_ms / 1000.0,
+                                       isolation_level=None, check_same_thread=False)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+                    if str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower() != "wal":
+                        conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA foreign_keys=ON")
+                except BaseException:
+                    conn.close()
+                    raise
             self._local.conn = conn
             with self._lock:
                 self._conns.append(conn)
@@ -202,11 +354,21 @@ class SwarmStore:
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        if self.readonly:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
         conn = self._conn()
         if conn.in_transaction:
             yield conn
             return
-        conn.execute("BEGIN IMMEDIATE")
+        max_retries = min(self._busy_retries, len(_BUSY_RETRY_BASE_DELAYS_SEC))
+        for attempt in range(max_retries + 1):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_busy(exc) or attempt >= max_retries:
+                    raise
+                time.sleep(_BUSY_RETRY_BASE_DELAYS_SEC[attempt] * random.uniform(0.75, 1.25))
         try:
             yield conn
             conn.execute("COMMIT")
@@ -295,7 +457,8 @@ class SwarmStore:
                    permission_mode: str | None = None, fork_from: str | None = None, sender: str = "coordinator",
                    timeout_sec: float = 1800.0, stall_timeout_sec: float = 180.0, branch_owned: bool | int = 1,
                    allow_write: Iterable[str] | None = None, allow_subagents: bool | int = 0,
-                   parent_worker: str = "", role: str = "builder", base_sha: str = "") -> dict[str, Any]:
+                   parent_worker: str = "", role: str = "builder", base_sha: str = "",
+                   max_turns: int = 0) -> dict[str, Any]:
         validate_ident(name, "worker")
         if not isinstance(brief, str) or not brief.strip():
             raise ValueError("Worker brief must be non-empty")
@@ -319,6 +482,7 @@ class SwarmStore:
             raise ValueError("base_sha must be a string")
         base_sha_str = base_sha.strip()
         task_summary = (brief.strip().splitlines()[0].strip())[:140]
+        m_turns = _nonneg_int(max_turns, "max_turns")
         t_sec = _pos_finite(timeout_sec, "timeout_sec")
         s_sec = _pos_finite(stall_timeout_sec, "stall_timeout_sec")
         if isinstance(allow_write, (str, bytes)):
@@ -359,12 +523,12 @@ class SwarmStore:
                   branch_name, permission_mode, session_id, fork_session_id, transcript_seed, worker_token,
                   last_seen_seq, turn_count, pid, last_error, updated_at, timeout_sec, stall_timeout_sec,
                   branch_owned, allow_write_json, allow_subagents, turn_started_at, turn_start_seq, log_offset, last_activity_at,
-                  parent_worker, role, task_summary, base_sha)
-                VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, '', ?, ?, ?, 0, 0, NULL, '', ?, ?, ?, ?, ?, ?, '', 0, 0, '', ?, ?, ?, ?)""",
+                  parent_worker, role, task_summary, base_sha, max_turns)
+                VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, '', ?, ?, ?, 0, 0, NULL, '', ?, ?, ?, ?, ?, ?, '', 0, 0, '', ?, ?, ?, ?, ?)""",
                 (name, resolved_runner, resolved_model, workspace_mode, resolved_path, branch_name,
                  resolved_perm, fork_session_id, transcript_seed, secrets.token_urlsafe(24), now,
                  t_sec, s_sec, int(bool(branch_owned)), json.dumps(allow_list), int(bool(allow_subagents)),
-                 parent_name, role, task_summary, base_sha_str),
+                 parent_name, role, task_summary, base_sha_str, m_turns),
             )
             body = brief if name in parse_mentions(brief) else f"@{name} {brief}"
             cur = conn.execute("INSERT INTO messages (sender, body, mentions_json, created_at) VALUES (?, ?, ?, ?)",
@@ -439,7 +603,7 @@ class SwarmStore:
             rows = conn.execute(
                 """SELECT w.name, w.parent_worker, MIN(m.seq) AS first_unread_seq FROM workers w
                 JOIN messages m ON m.seq > w.last_seen_seq AND m.sender != w.name
-                WHERE w.state IN ('waiting', 'stopped') AND w.turn_count < ?
+                WHERE w.state IN ('waiting', 'stopped') AND w.turn_count < COALESCE(NULLIF(w.max_turns, 0), ?)
                   AND EXISTS (SELECT 1 FROM json_each(m.mentions_json) j WHERE j.value = w.name OR j.value = 'all')
                 GROUP BY w.name ORDER BY first_unread_seq ASC, w.name ASC""",
                 (int(meta["max_turns"]),),
@@ -478,7 +642,8 @@ class SwarmStore:
             return claimed
 
     def update_worker_session(
-        self, name: str, session_id: str = "", *, log_offset: int | None = None, last_activity_at: str | None = None
+        self, name: str, session_id: str = "", *, log_offset: int | None = None,
+        last_activity_at: str | None = None, last_event_at: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(session_id, str):
             raise ValueError("session_id must be a string")
@@ -486,6 +651,8 @@ class SwarmStore:
             _nonneg_int(log_offset, "log_offset")
         if last_activity_at is not None and not isinstance(last_activity_at, str):
             raise ValueError("last_activity_at must be a string or None")
+        if last_event_at is not None and not isinstance(last_event_at, str):
+            raise ValueError("last_event_at must be a string or None")
         with self._write_tx() as conn:
             row = self._require_worker_row(conn, name)
             now = _now_iso()
@@ -493,9 +660,10 @@ class SwarmStore:
             new_sid = sid if sid else str(row["session_id"])
             new_off = int(log_offset) if log_offset is not None else int(row["log_offset"])
             new_act = (last_activity_at.strip() or now) if last_activity_at is not None else now
+            new_ev = last_event_at.strip() if last_event_at is not None else str(row["last_event_at"])
             conn.execute(
-                "UPDATE workers SET session_id = ?, log_offset = ?, last_activity_at = ?, updated_at = ? WHERE name = ?",
-                (new_sid, new_off, new_act, now, name),
+                "UPDATE workers SET session_id = ?, log_offset = ?, last_activity_at = ?, last_event_at = ?, updated_at = ? WHERE name = ?",
+                (new_sid, new_off, new_act, new_ev, now, name),
             )
             return _public_worker(self._require_worker_row(conn, name))
 
@@ -588,7 +756,7 @@ class SwarmStore:
             row = self._require_worker_row(conn, name)
             new_state = row["state"] if row["state"] in ("killing", "killed") else "waiting"
             new_seq = max(int(row["last_seen_seq"]), int(delivered_max_seq))
-            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_started_at = '', turn_count = turn_count + 1, last_seen_seq = ?, session_id = ?, fork_session_id = '', transcript_seed = '', updated_at = ? WHERE name = ?",
+            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_started_at = '', turn_count = turn_count + 1, consecutive_crashes = 0, last_seen_seq = ?, session_id = ?, fork_session_id = '', transcript_seed = '', updated_at = ? WHERE name = ?",
                          (new_state, new_seq, session_id or row["session_id"], _now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 
@@ -602,12 +770,13 @@ class SwarmStore:
             conn.execute("UPDATE workers SET model = ?, updated_at = ? WHERE name = ?", (model.strip(), _now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 
-    def mark_killing(self, name: str) -> dict[str, Any]:
+    def mark_killing(self, name: str, force: bool = False) -> dict[str, Any]:
         with self._write_tx() as conn:
             row = self._require_worker_row(conn, name)
             if row["state"] == "killed":
                 raise ValueError(f"Worker {name!r} is already killed")
-            conn.execute("UPDATE workers SET state = 'killing', updated_at = ? WHERE name = ?", (_now_iso(), name))
+            conn.execute("UPDATE workers SET state = 'killing', kill_force = MAX(kill_force, ?), updated_at = ? WHERE name = ?",
+                         (int(bool(force)), _now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 
     def mark_killed(self, name: str) -> dict[str, Any]:
@@ -616,13 +785,15 @@ class SwarmStore:
             conn.execute("UPDATE workers SET state = 'killed', pid = NULL, turn_started_at = '', updated_at = ? WHERE name = ?", (_now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 
-    def mark_stopped(self, name: str, delivered_max_seq: int, error: str = "") -> dict[str, Any]:
+    def mark_stopped(self, name: str, delivered_max_seq: int, error: str = "",
+                     preserve_seq: bool = False, inc_crash: bool = False) -> dict[str, Any]:
         with self._write_tx() as conn:
             row = self._require_worker_row(conn, name)
             new_state = row["state"] if row["state"] in ("killing", "killed") else "stopped"
-            new_seq = max(int(row["last_seen_seq"]), int(delivered_max_seq))
-            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_started_at = '', turn_count = turn_count + 1, last_seen_seq = ?, last_error = ?, updated_at = ? WHERE name = ?",
-                         (new_state, new_seq, error, _now_iso(), name))
+            new_seq = int(row["last_seen_seq"]) if preserve_seq else max(int(row["last_seen_seq"]), int(delivered_max_seq))
+            new_crashes = int(row["consecutive_crashes"]) + (1 if inc_crash else 0)
+            conn.execute("UPDATE workers SET state = ?, pid = NULL, turn_started_at = '', turn_count = turn_count + 1, last_seen_seq = ?, consecutive_crashes = ?, last_error = ?, updated_at = ? WHERE name = ?",
+                         (new_state, new_seq, new_crashes, error, _now_iso(), name))
             return _public_worker(self._require_worker_row(conn, name))
 
     def get_unread_delta(self, name: str, up_to_seq: int | None = None) -> list[dict[str, Any]]:
@@ -682,13 +853,17 @@ class SwarmStore:
         self, worker_name: str, turn_no: int, *, base_sha: str = "", head_sha: str = "", branch_name: str = "",
         commit_count: int = 0, commits: list[dict[str, Any]] | None = None, files: list[dict[str, Any]] | None = None,
         diff_relpath: str = "", diff_bytes: int = 0, truncated: bool | int = 0,
+        capture_source: str = "worktree", warning: str = "",
     ) -> dict[str, Any]:
         t_no = _nonneg_int(turn_no, "turn_no")
         c_cnt = _nonneg_int(commit_count, "commit_count")
         d_bytes = _nonneg_int(diff_bytes, "diff_bytes")
-        for s_val, s_name in ((base_sha, "base_sha"), (head_sha, "head_sha"), (branch_name, "branch_name"), (diff_relpath, "diff_relpath")):
+        for s_val, s_name in ((base_sha, "base_sha"), (head_sha, "head_sha"), (branch_name, "branch_name"),
+                              (diff_relpath, "diff_relpath"), (warning, "warning")):
             if not isinstance(s_val, str):
                 raise ValueError(f"{s_name} must be a string")
+        if not isinstance(capture_source, str) or capture_source not in VALID_CAPTURE_SOURCES:
+            raise ValueError(f"Invalid capture_source: {capture_source!r}")
         if commits is not None and not isinstance(commits, list):
             raise ValueError("commits must be a list or None")
         if files is not None and not isinstance(files, list):
@@ -698,16 +873,18 @@ class SwarmStore:
             now = _now_iso()
             conn.execute(
                 """INSERT INTO review_snapshots (worker_name, turn_no, base_sha, head_sha, branch_name,
-                  commit_count, commits_json, files_json, diff_relpath, diff_bytes, truncated, captured_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  commit_count, commits_json, files_json, diff_relpath, diff_bytes, truncated, captured_at,
+                  capture_source, warning)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_name, turn_no) DO UPDATE SET
                   base_sha = excluded.base_sha, head_sha = excluded.head_sha, branch_name = excluded.branch_name,
                   commit_count = excluded.commit_count, commits_json = excluded.commits_json,
                   files_json = excluded.files_json, diff_relpath = excluded.diff_relpath,
-                  diff_bytes = excluded.diff_bytes, truncated = excluded.truncated, captured_at = excluded.captured_at""",
+                  diff_bytes = excluded.diff_bytes, truncated = excluded.truncated, captured_at = excluded.captured_at,
+                  capture_source = excluded.capture_source, warning = excluded.warning""",
                 (worker_name, t_no, base_sha.strip(), head_sha.strip(), branch_name.strip(),
                  c_cnt, json.dumps(commits or []), json.dumps(files or []),
-                 diff_relpath.strip(), d_bytes, int(bool(truncated)), now),
+                 diff_relpath.strip(), d_bytes, int(bool(truncated)), now, capture_source, warning.strip()),
             )
             return dict(conn.execute("SELECT * FROM review_snapshots WHERE worker_name = ? AND turn_no = ?", (worker_name, t_no)).fetchone())
 

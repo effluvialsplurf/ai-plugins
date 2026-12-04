@@ -354,7 +354,8 @@ const S = {
   reviewData: null,
   reviewError: "",
   reviewFlaggedOnly: false,
-  reviewWithDiffsOnly: false,
+  reviewWithDiffsOnly: true,
+  reviewSort: "priority",
   reviewSelectedWorker: "",
   reviewSelectedTurn: {},
   reviewDiffCache: {},
@@ -591,14 +592,55 @@ function reviewDiffKey(swarmId, worker, turn, flaggedOnly, snapSig, flagSig){
   return `${swarmId}|${worker}|${turn ?? "latest"}|${flaggedOnly?1:0}|${snapSig}|${flaggedOnly?(flagSig||""):""}`;
 }
 
-function sortReviewWorkers(list){
-  const score = w => {
-    const fc = w.flag_counts || {};
-    const flagScore = (fc.blocker||0)*1000 + (fc.warn||0)*100 + (fc.note||0)*10;
-    const snapScore = w.snapshot ? 5 : 0;
-    return flagScore + snapScore;
-  };
-  return list.slice().sort((a,b) => score(b) - score(a) || a.name.localeCompare(b.name));
+function hasReviewOutput(w){
+  const sn = w && w.snapshot;
+  const fc = (w && w.flag_counts) || {};
+  return Boolean((sn && (Number(sn.diff_bytes||0) > 0 || Number(sn.commit_count||0) > 0 || (sn.files||[]).length > 0)) || ((fc.blocker||0) + (fc.warn||0) + (fc.note||0)) > 0);
+}
+
+function reviewShowKilled(){
+  const swObj = ((S.swarmsInfo && S.swarmsInfo.swarms) || []).find(x => x.swarm_id === S.swarmId);
+  return Boolean(S.showKilled || (swObj && swObj.status === "archived"));
+}
+
+function filterReviewWorkers(list, query = S.reviewSearch){
+  const showK = reviewShowKilled();
+  const q = String(query || "").trim().toLowerCase();
+  return (list || []).filter(w => {
+    if(!showK && w.state === "killed") return false;
+    if(S.reviewWithDiffsOnly && !hasReviewOutput(w)) return false;
+    if(!q) return true;
+    return [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q));
+  });
+}
+
+function reviewRecencyMs(w){
+  const ts = (w && w.snapshot && w.snapshot.captured_at) || (w && w.updated_at) || "";
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function sortReviewWorkers(list, mode = S.reviewSort){
+  const m = mode || "priority";
+  return list.slice().sort((a,b) => {
+    if(m === "name") return a.name.localeCompare(b.name);
+    if(m === "recent") return (reviewRecencyMs(b) - reviewRecencyMs(a)) || a.name.localeCompare(b.name);
+    if(m === "changes"){
+      const da = a.snapshot ? Number(a.snapshot.diff_bytes||0) : 0;
+      const db = b.snapshot ? Number(b.snapshot.diff_bytes||0) : 0;
+      const ca = a.snapshot ? Number(a.snapshot.commit_count||0) : 0;
+      const cb = b.snapshot ? Number(b.snapshot.commit_count||0) : 0;
+      return (db - da) || (cb - ca) || a.name.localeCompare(b.name);
+    }
+    const fa = a.flag_counts || {}, fb = b.flag_counts || {};
+    const flagCmp = ((fb.blocker||0) - (fa.blocker||0)) || ((fb.warn||0) - (fa.warn||0)) || ((fb.note||0) - (fa.note||0));
+    if(flagCmp) return flagCmp;
+    const outCmp = (hasReviewOutput(b)?1:0) - (hasReviewOutput(a)?1:0);
+    if(outCmp) return outCmp;
+    const aliveCmp = (b.state!=="killed"?1:0) - (a.state!=="killed"?1:0);
+    if(aliveCmp) return aliveCmp;
+    return (reviewRecencyMs(b) - reviewRecencyMs(a)) || a.name.localeCompare(b.name);
+  });
 }
 
 async function fetchReviews(fromPoll = false){
@@ -618,7 +660,7 @@ async function fetchReviews(fromPoll = false){
     }
     S.reviewError = "";
     S.reviewData = d;
-    const ws = sortReviewWorkers(d.workers || []);
+    const ws = sortReviewWorkers(filterReviewWorkers(d.workers || [], S.reviewSearch), S.reviewSort);
     if(!ws.some(x => x.name === S.reviewSelectedWorker)){
       S.reviewSelectedWorker = ws.length ? ws[0].name : "";
     }
@@ -1389,14 +1431,10 @@ function renderDiffLines(diffText){
 
 function renderReviewTab(){
   const d = S.reviewData;
-  const allWorkers = sortReviewWorkers((d && d.workers) || []);
-  const snapCount = allWorkers.filter(w => Boolean(w.snapshot)).length;
-  const q = S.reviewSearch.trim().toLowerCase();
-  const vis = allWorkers.filter(w => {
-    if(S.reviewWithDiffsOnly && !w.snapshot) return false;
-    if(!q) return true;
-    return [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q));
-  });
+  const showK = reviewShowKilled();
+  const allWorkers = sortReviewWorkers(((d && d.workers) || []).filter(w => showK || w.state !== "killed"), S.reviewSort);
+  const snapCount = allWorkers.filter(w => hasReviewOutput(w)).length;
+  const vis = sortReviewWorkers(filterReviewWorkers((d && d.workers) || [], S.reviewSearch), S.reviewSort);
   const sel = vis.find(w => w.name === S.reviewSelectedWorker) || vis[0] || null;
   const hdr = `<div class="card"><div class="card-hdr">
     <div class="row">
@@ -1404,6 +1442,12 @@ function renderReviewTab(){
       ${d ? `<span class="pill mono">v${Number(d.user_version||0)} · ${snapCount}/${allWorkers.length} with diff</span>` : ""}
     </div>
     <div class="row" style="gap:6px">
+      <select data-review-sort aria-label="Sort review workers">
+        <option value="priority" ${S.reviewSort==="priority"?"selected":""}>Sort: Priority</option>
+        <option value="recent" ${S.reviewSort==="recent"?"selected":""}>Sort: Recent</option>
+        <option value="changes" ${S.reviewSort==="changes"?"selected":""}>Sort: Changes</option>
+        <option value="name" ${S.reviewSort==="name"?"selected":""}>Sort: Name</option>
+      </select>
       <button class="btn btn-sm ${S.reviewWithDiffsOnly?"btn-primary":""}" data-review-diffs-toggle>
         ${S.reviewWithDiffsOnly ? `With Diffs Only (${snapCount})` : `All Workers (${allWorkers.length})`}
       </button>
@@ -1481,6 +1525,7 @@ function renderReviewTab(){
           ${rolePill(sel.role)}
           ${sel.parent_worker ? `<span class="pill mono">↳ ${esc(sel.parent_worker)}</span>` : ""}
           ${sel.branch_name ? `<span class="pill mono">${esc(sel.branch_name)}</span>` : ""}
+          ${sn && sn.capture_source === "branch_fallback" ? `<span class="pill mono pill-warn" data-capture-source="branch_fallback">branch_fallback</span>` : ""}
         </div>
         <div class="row" style="gap:6px">
           <button class="btn btn-xs" data-jump-agent="${esc(sel.name)}">Inspect Logs →</button>
@@ -1492,6 +1537,7 @@ function renderReviewTab(){
       ${sel.task_summary ? `<div style="padding:8px 14px;border-bottom:1px solid var(--border-soft);background:color-mix(in srgb,var(--surface2) 45%,transparent);font-size:12px"><span class="muted">Task:</span> ${esc(sel.task_summary)}</div>` : ""}
       <div class="card-body space-y">
         ${!sn ? `<div class="empty">No review snapshot captured for this worker (${esc(sel.workspace_mode||"inherit")} mode or no completed turns yet).</div>` : `
+          ${sn.warning ? `<div class="banner pill-warning" data-review-warning style="margin:0"><span>${esc(sn.warning)}</span></div>` : ""}
           ${diffRes && diffRes.truncated ? `<div class="banner pill-warning" style="margin:0"><span>Snapshot diff was truncated to stay within review capture bounds.</span></div>` : ""}
           ${flags.length ? `<div class="space-y" style="gap:6px">
             <div class="card-title">Reviewer Flags (${flags.length})</div>
@@ -1710,6 +1756,9 @@ function bindEvents(){
   document.querySelectorAll("[data-review-diffs-toggle]").forEach(el => {
     el.onclick = () => { S.reviewWithDiffsOnly = !S.reviewWithDiffsOnly; render(); fetchReviewDiffIfNeeded(); };
   });
+  document.querySelectorAll("[data-review-sort]").forEach(el => {
+    el.onchange = () => { S.reviewSort = el.value || "priority"; render(); fetchReviewDiffIfNeeded(); };
+  });
   document.querySelectorAll("[data-review-worker]").forEach(el => {
     el.onclick = () => { S.reviewSelectedWorker = el.dataset.reviewWorker; S.reviewDiffError = ""; render(); fetchReviewDiffIfNeeded(); };
   });
@@ -1720,8 +1769,7 @@ function bindEvents(){
     el.oninput = e => {
       const p = e.target.selectionStart;
       S.reviewSearch = e.target.value;
-      const q = S.reviewSearch.trim().toLowerCase();
-      const vis = sortReviewWorkers((S.reviewData && S.reviewData.workers) || []).filter(w => (!S.reviewWithDiffsOnly || w.snapshot) && (!q || [w.name, w.role, w.parent_worker, w.task_summary, w.branch_name].some(v => String(v||"").toLowerCase().includes(q))));
+      const vis = sortReviewWorkers(filterReviewWorkers((S.reviewData && S.reviewData.workers) || [], S.reviewSearch), S.reviewSort);
       if(vis.length && !vis.some(w => w.name === S.reviewSelectedWorker)){
         S.reviewSelectedWorker = vis[0].name;
         S.reviewDiffError = "";

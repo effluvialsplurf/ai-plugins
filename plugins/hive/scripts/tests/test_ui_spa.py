@@ -129,16 +129,66 @@ class TestReviewUISPA(unittest.TestCase):
             "function groupWorkersByTeam(",
             "function priorityWorkers(",
             "function sortReviewWorkers(",
+            "function hasReviewOutput(",
+            "function reviewShowKilled(",
+            "function filterReviewWorkers(",
             "data-toggle-team",
             "data-role-filter",
             "data-copy=",
             "data-jump-review=",
             "data-review-diffs-toggle",
+            "data-review-sort",
+            "data-capture-source=",
+            "data-review-warning",
+            "reviewWithDiffsOnly: true",
             "fmtRelTime",
             "renderEventBody",
             '<details class="ev-details">',
         ):
             self.assertIn(marker, SPA_HTML)
+
+    def test_signal_first_review_filtering_show_killed_and_sorting(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = _extract_script(SPA_HTML)
+        # Extract pure JS helpers + renderReviewTab up to render() and exercise them in Node
+        body = script.split("const S = {")[1].split("function render(){")[0]
+        harness = (
+            "const localStorage = {getItem: () => null, setItem: () => {}};\n"
+            "const document = {querySelector: () => null, querySelectorAll: () => [], getElementById: () => null};\n"
+            "const loadWidgets = () => [];\n"
+            "const esc = s => String(s??'').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\n"
+            "let since=0,logOffset=0,logOffsets={},lastRenderSig='',lastSwarmOptsHtml='';\n"
+            "let reviewsReqSeq=0,reviewDiffReqSeq=0,toastTimer=null;\n"
+            "const S = {" + body + "\n"
+            "if(S.reviewWithDiffsOnly !== true) throw new Error('default reviewWithDiffsOnly');\n"
+            "if(S.reviewSort !== 'priority') throw new Error('default reviewSort');\n"
+            "const zero = {name:'z', state:'waiting', updated_at:'2026-12-04T00:00:00Z', snapshot:{diff_bytes:0, commit_count:0, files:[]}, flag_counts:{blocker:0,warn:0,note:0}};\n"
+            "const flagged = {name:'f', state:'killed', updated_at:'2026-12-04T01:00:00Z', snapshot:null, flag_counts:{blocker:1,warn:0,note:0}};\n"
+            "const bf = {name:'b', state:'waiting', updated_at:'2026-12-04T02:00:00Z', snapshot:{diff_bytes:120, commit_count:2, files:[{path:'a.py'}], captured_at:'2026-12-04T03:00:00Z', capture_source:'branch_fallback', warning:'warn-msg'}, flag_counts:{blocker:0,warn:0,note:0}};\n"
+            "if(hasReviewOutput(zero)) throw new Error('zero should have no output');\n"
+            "if(!hasReviewOutput(flagged) || !hasReviewOutput(bf)) throw new Error('expected output');\n"
+            "S.swarmId = 'demo'; S.swarmsInfo = {swarms:[{swarm_id:'demo', status:'active'}]};\n"
+            "S.showKilled = false;\n"
+            "const vis1 = filterReviewWorkers([zero, flagged, bf], '');\n"
+            "if(vis1.map(w=>w.name).join(',') !== 'b') throw new Error('expected only b, got '+vis1.map(w=>w.name));\n"
+            "S.showKilled = true;\n"
+            "const vis2 = sortReviewWorkers(filterReviewWorkers([zero, flagged, bf], ''), 'priority');\n"
+            "if(vis2.map(w=>w.name).join(',') !== 'f,b') throw new Error('expected f,b got '+vis2.map(w=>w.name));\n"
+            "S.showKilled = false; S.swarmsInfo = {swarms:[{swarm_id:'demo', status:'archived'}]};\n"
+            "if(!reviewShowKilled()) throw new Error('archived swarm must show killed');\n"
+            "const byChanges = sortReviewWorkers([zero, flagged, bf], 'changes').map(w=>w.name).join(',');\n"
+            "if(byChanges !== 'b,f,z') throw new Error('changes sort failed: '+byChanges);\n"
+            "S.reviewData = {user_version:4, workers:[zero, flagged, bf]};\n"
+            "S.reviewSelectedWorker = 'b';\n"
+            "const html = renderReviewTab();\n"
+            "if(!html.includes('data-capture-source=\"branch_fallback\"')) throw new Error('missing branch_fallback pill');\n"
+            "if(!html.includes('data-review-warning') || !html.includes('warn-msg')) throw new Error('missing warning banner');\n"
+            "if(!html.includes('data-review-sort')) throw new Error('missing sort selector');\n"
+        )
+        proc = subprocess.run([node, "-e", harness], text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, f"node harness failed:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

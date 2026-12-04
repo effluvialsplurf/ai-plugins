@@ -57,23 +57,29 @@ class TestLayout(unittest.TestCase):
         self.assertIn("lean-runbook-gate", agy)
         gate = agy["lean-runbook-gate"]
         self.assertTrue(gate.get("SessionStart") and gate.get("PreToolUse"))
-        agy_cmds = [h["command"] for h in gate["SessionStart"]] + [
-            h["command"] for g in gate["PreToolUse"] for h in g.get("hooks", [])
-        ]
-        for cmd in agy_cmds:
+        for cmd in [h["command"] for h in gate["SessionStart"]]:
             self.assertIn("--harness antigravity", cmd)
             self.assertNotIn("hook-", cmd)
             self.assertIn("./skills/lean-runbook/scripts/runbook.py", cmd)
+        for cmd in [h["command"] for g in gate["PreToolUse"] for h in g.get("hooks", [])]:
+            self.assertIn("--harness antigravity", cmd)
+            self.assertNotIn("hook-", cmd)
+            self.assertIn("./skills/lean-runbook/scripts/pre-tool-use.sh", cmd)
         self.assertTrue((lr / "skills/lean-runbook/scripts/runbook.py").is_file())
+        pre_sh = lr / "skills/lean-runbook/scripts/pre-tool-use.sh"
+        self.assertTrue(pre_sh.is_file() and (pre_sh.stat().st_mode & 0o111))
         cl = json.loads((lr / "hooks/hooks.json").read_text())
         self.assertIn("hooks", cl)
         ch = cl["hooks"]
         self.assertTrue(ch.get("SessionStart") and ch.get("PreToolUse"))
-        cl_cmds = [h["command"] for g in ch["SessionStart"] + ch["PreToolUse"] for h in g.get("hooks", [])]
-        for cmd in cl_cmds:
+        for cmd in [h["command"] for g in ch["SessionStart"] for h in g.get("hooks", [])]:
             self.assertIn("--harness claude", cmd)
             self.assertNotIn("hook-", cmd)
             self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/lean-runbook/scripts/runbook.py", cmd)
+        for cmd in [h["command"] for g in ch["PreToolUse"] for h in g.get("hooks", [])]:
+            self.assertIn("--harness claude", cmd)
+            self.assertNotIn("hook-", cmd)
+            self.assertIn("${CLAUDE_PLUGIN_ROOT}/skills/lean-runbook/scripts/pre-tool-use.sh", cmd)
 
 
 if __name__ == "__main__":

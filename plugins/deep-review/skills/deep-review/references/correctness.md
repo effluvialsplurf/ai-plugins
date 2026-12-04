@@ -48,6 +48,19 @@ a swallowed `catch (e) {}` is the JS form of the bare-`except` smell).
 - Remedy: wrap related writes in a transaction; scope the query; handle not-found.
 - Phrase: "these two updates aren't atomic — a failure between them leaves X stale."
 
+### End-to-end execution (zero manual steps)
+- Signal: deliverables must run end-to-end with zero manual steps; flag any undocumented
+  manual setup step (hand-run schema/file migrations, manual config/bootstrap edits,
+  unwired hooks/entrypoints) or any skipped verification step required for the change to
+  work as `BLOCKER` / `HIGH`.
+- Why: human-in-the-loop glue gets forgotten on fresh installs, compactions, and CI,
+  turning a green diff into a broken runtime.
+- Remedy: automate initialization/migration in code or hooks (`idempotent` on startup) and
+  wire verification end-to-end; document explicit environment prerequisites only when
+  genuinely external.
+- Phrase: "this requires a manual setup step before first run — automate the bootstrap so
+  it runs with zero manual steps (`HIGH`)."
+
 ### Concurrency & async
 Engage this ONLY when the diff touches concurrent code (async/await, threads, tasks,
 locks, shared mutable state, retries); stay silent on straight-line single-threaded

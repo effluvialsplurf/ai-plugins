@@ -80,6 +80,9 @@ Give each axis reviewer:
   instruction to read it and follow it exactly;
 - the path to `references/output-schema.md` (same skill dir) and an instruction to emit
   findings in that exact shape;
+- the mandatory **Zero-Manual-Steps Premise**: deliverables must run end-to-end with zero
+  manual steps; any skipped verification step or undocumented manual setup step is a
+  `BLOCKER` / `HIGH` finding (`judgment`, never downgraded or omitted);
 - signal discipline (NOT a count cap): report every finding that earns its place; lead
   with BLOCKER/HIGH; never drop or downgrade a real BLOCKER/HIGH/MEDIUM to keep the list
   short. Control noise by quality, not quantity — fold near-duplicate nits into one

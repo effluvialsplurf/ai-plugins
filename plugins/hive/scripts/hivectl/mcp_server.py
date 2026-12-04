@@ -17,9 +17,10 @@ from typing import Any
 
 from . import __version__
 from .adapters import RUNNER_TEMPLATES, TurnRequest, _validate_cli_arg, _validate_write_path, get_adapter
+from .capacity import admission_lock, check_admission, profile_capacity, register_swarm_db
 from .config import load_config, preflight_runner, resolve_review_seat
 from .store import VALID_FLAG_SEVERITIES, VALID_ROLES, SwarmStore, _public_worker, default_swarm_title, validate_ident
-from .supervisor import _capture_review_best_effort, _has_pending_work, _is_pid_alive, _kill_turn_no, _signal_pgid, ensure_supervisor
+from .supervisor import _has_pending_work, _is_pid_alive, _signal_pgid, ensure_supervisor, reap_killing_once
 from .worktree import WorkspaceManager
 
 CLAUDE_MODELS = ("sonnet", "opus", "haiku")
@@ -124,7 +125,7 @@ def _resolve_identity(raw_dir: Path, agent_name: str | None, role: str) -> tuple
             raise PermissionError("Worker mode requires HIVE_WORKER_TOKEN for MCP server")
         if not db.is_file():
             raise FileNotFoundError(f"Swarm store not initialized at {db}")
-        with SwarmStore(db) as st:
+        with SwarmStore(db, readonly=True) as st:
             owner = st.verify_worker_token(token)
         env_agent = _env("AGENT")
         if (agent_name and agent_name != owner) or (env_agent and env_agent != owner):
@@ -134,7 +135,7 @@ def _resolve_identity(raw_dir: Path, agent_name: str | None, role: str) -> tuple
     if agent != "coordinator":
         validate_ident(agent, "worker")
         if db.is_file():
-            with SwarmStore(db) as st:
+            with SwarmStore(db, readonly=True) as st:
                 if st.get_worker(agent) is not None:
                     raise PermissionError(f"Coordinator agent name {agent!r} collides with an existing worker")
     return "coordinator", agent, None
@@ -197,7 +198,7 @@ _TOOLS: dict[str, dict[str, Any]] = {
             "action": {"type": "string", "enum": list(_ACTIONS)}, "swarm": _S, "name": _S, "brief": _S, "model": _S, "runner": _S,
             "fork": _S, "title": _S, "workspace": {"type": "string", "enum": ["inherit", "share"]},
             "role": {"type": "string", "enum": sorted(VALID_ROLES)}, "review_for": _S, "branch": _S, "detach": _B,
-            "all": _B, "unsafe": _B, "force": _B, "cascade": _B, "timeout_sec": {"type": "number", "minimum": 0},
+            "all": _B, "unsafe": _B, "force": _B, "force_capacity": _B, "cascade": _B, "timeout_sec": {"type": "number", "minimum": 0},
             "stall_timeout_sec": {"type": "number", "minimum": 0},
             "allow_write": {"type": "array", "items": _S}, "allow_subagents": _B,
         }, ["action"]),
@@ -208,12 +209,12 @@ _TOOLS: dict[str, dict[str, Any]] = {
     },
     "read_board": {
         "name": "read_board", "description": "Read messages from the shared board (or swarm status, coordinator/manager). Coordinators may pass swarm='<slug>' to target a named swarm.",
-        "inputSchema": _obj({"since": _I0, "limit": _I0, "seqs": {"type": "array", "items": _I0}, "status": _B, "swarm": _S}, []),
+        "inputSchema": _obj({"since": _I0, "after_seq": _I0, "limit": _I0, "seqs": {"type": "array", "items": _I0}, "status": _B, "swarm": _S}, []),
     },
     "swarm_wait": {
         "name": "swarm_wait", "description": "Block until a message mentioning the agent arrives or timeout (coordinator only). Pass swarm='<slug>' to target a named swarm.",
-        "inputSchema": _obj({"since": _I0, "mentions_only": _B, "for_agent": _S, "swarm": _S,
-                             "timeout_sec": {"type": "number", "minimum": 0, "maximum": 300}}, ["since"]),
+        "inputSchema": _obj({"since": _I0, "after_seq": _I0, "mentions_only": _B, "for_agent": _S, "swarm": _S,
+                             "timeout_sec": {"type": "number", "minimum": 0, "maximum": 300}}, []),
     },
     "flag_review": {
         "name": "flag_review",
@@ -232,7 +233,7 @@ def _refresh_worker_role(ctx: _Ctx) -> str:
     db = ctx.swarm_dir / "board.db"
     if not db.is_file():
         raise PermissionError("Swarm store missing")
-    with SwarmStore(db) as st:
+    with SwarmStore(db, readonly=True) as st:
         st.verify_worker_token(ctx.token or "", expected_name=ctx.agent)
         w = st.get_worker(ctx.agent)
     if w is None or w["state"] == "killed":
@@ -268,7 +269,7 @@ def _with_swarm(ctx: _Ctx, a: dict[str, Any]) -> _Ctx:
 
 
 # ------------------------------------------------------------------ store use
-def _open(ctx: _Ctx, create: bool = False, title: str | None = None) -> SwarmStore | None:
+def _open(ctx: _Ctx, create: bool = False, title: str | None = None, *, readonly: bool = False) -> SwarmStore | None:
     db = ctx.swarm_dir / "board.db"
     if create:
         wt_root = ""
@@ -282,7 +283,7 @@ def _open(ctx: _Ctx, create: bool = False, title: str | None = None) -> SwarmSto
             if not is_new and title is not None:
                 st.set_title(title)
         return SwarmStore(db)
-    return SwarmStore(db) if db.is_file() else None
+    return SwarmStore(db, readonly=readonly) if db.is_file() else None
 
 
 def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: float, cascade: bool = False) -> dict[str, Any]:
@@ -292,15 +293,18 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
     if w is None:
         raise ValueError(f"Unknown worker: {name!r}")
     wt_path = Path(w["workspace_path"])
-    if w["state"] == "killed" and not (force and w["workspace_mode"] == "share"):
+    if w["state"] == "killed":
+        if force and w["workspace_mode"] == "share":
+            wm.remove(repo_root, wt_path, w["branch_name"], "share", force=True,
+                      branch_owned=bool(w.get("branch_owned", 1)), worktree_root=wt_root)
+            return _public_worker(w)
         raise ValueError(f"Worker {name!r} is already killed")
     if not cascade:
         live_children = store.list_live_children(name)
         if live_children:
             raise RuntimeError(f"Refusing to kill worker {name!r} with live children {[c['name'] for c in live_children]}; pass cascade=True")
     else:
-        if w["state"] != "killed":
-            store.mark_killing(name)
+        store.mark_killing(name, force=force)
         while True:
             children = store.list_live_children(name)
             if not children:
@@ -315,94 +319,81 @@ def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: 
         if not clean:
             raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {wt_path} (merge changes or pass force):\n{out}")
         wm._guard_detached_head(repo_root, wt_path, False)
+
+    store.mark_killing(name, force=force)
     swarm_dir.mkdir(parents=True, exist_ok=True)
-    lock_f = open(swarm_dir / "supervisor.lock", "a+", encoding="utf-8")
-    holds_lock, should_wake = False, False
-    try:
+
+    def _try_reap_when_unlocked() -> bool:
+        lock_fd = os.open(swarm_dir / "supervisor.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        lock_f = os.fdopen(lock_fd, "r+b")
+        holds = False
         try:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            holds_lock = True
-        except BlockingIOError:
-            pass
-        if not holds_lock:
-            if w["state"] != "killed":
-                store.mark_killing(name)
-                _wake(swarm_dir)
-            deadline = time.monotonic() + timeout
-            while True:
-                curr = store.get_worker(name)
-                if curr is not None and curr["state"] == "killed":
-                    if force and curr["workspace_mode"] == "share":
-                        wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True,
-                                  branch_owned=bool(curr.get("branch_owned", 1)), worktree_root=wt_root)
-                    return _public_worker(curr)
-                try:
-                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    holds_lock = True
-                    break
-                except BlockingIOError:
-                    pass
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Timed out waiting {timeout}s for supervisor to kill worker {name!r}")
-                time.sleep(_KILL_POLL_SEC)
-        wc = store.get_worker(name)
-        if wc is None:
-            raise ValueError(f"Unknown worker: {name!r}")
-        cwt = Path(wc["workspace_path"])
-        if wc["state"] == "killed":
-            if force and wc["workspace_mode"] == "share":
-                wm.remove(repo_root, cwt, wc["branch_name"], "share", force=True,
-                          branch_owned=bool(wc.get("branch_owned", 1)), worktree_root=wt_root)
-                should_wake = True
-                return _public_worker(wc)
-            if cascade:
-                return _public_worker(wc)
-            raise ValueError(f"Worker {name!r} is already killed")
-        if wc["workspace_mode"] == "share" and not force and (cwt.exists() or cwt.is_symlink()):
-            clean, out = wm.verify_clean(cwt)
-            if not clean:
-                raise RuntimeError(f"Refusing to kill worker {name!r} with dirty worktree {cwt} (merge changes or pass force):\n{out}")
-            wm._guard_detached_head(repo_root, cwt, False)
-        pid, tok = int(wc["pid"] or 0), str(wc["worker_token"])
-        if pid > 0 and _is_pid_alive(pid) and not _verify_pid_worker_token(pid, tok):
-            raise RuntimeError(f"Refusing to signal PID {pid} for worker {name!r}: worker token mismatch")
-        should_wake = True
-        store.mark_killing(name)
-        if pid > 0 and _is_pid_alive(pid):
-            _signal_pgid(pid, None, signal.SIGTERM)
-            g = time.monotonic() + _KILL_GRACE_SEC
-            while _is_pid_alive(pid) and time.monotonic() < g:
-                time.sleep(_KILL_POLL_SEC)
-            if _is_pid_alive(pid):
-                if not _verify_pid_worker_token(pid, tok):
-                    raise RuntimeError(f"Refusing to SIGKILL PID {pid} for worker {name!r}: worker token mismatch")
-                _signal_pgid(pid, None, signal.SIGKILL)
-                k = time.monotonic() + 0.5
-                while _is_pid_alive(pid) and time.monotonic() < k:
-                    time.sleep(_KILL_POLL_SEC)
-                if _is_pid_alive(pid):
-                    raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
-        if wc["workspace_mode"] == "share":
-            _capture_review_best_effort(
-                store, repo_root, swarm_dir, name,
-                _kill_turn_no(store, name, int(wc["turn_count"])),
-            )
-            wm.remove(repo_root, cwt, wc["branch_name"], "share", force=force,
-                      branch_owned=bool(wc.get("branch_owned", 1)), worktree_root=wt_root)
-        return store.mark_killed(name)
-    finally:
-        if holds_lock:
             try:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        lock_f.close()
-        if holds_lock and should_wake:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                holds = True
+            except BlockingIOError:
+                return False
+            wc = store.get_worker(name)
+            if wc is not None and wc["state"] == "killing":
+                pid, tok = int(wc["pid"] or 0), str(wc["worker_token"])
+                if pid > 0 and _is_pid_alive(pid):
+                    if not _verify_pid_worker_token(pid, tok):
+                        raise RuntimeError(f"Refusing to signal PID {pid} for worker {name!r}: worker token mismatch")
+                    _signal_pgid(pid, None, signal.SIGTERM)
+                    g = time.monotonic() + _KILL_GRACE_SEC
+                    while _is_pid_alive(pid) and time.monotonic() < g:
+                        time.sleep(_KILL_POLL_SEC)
+                    if _is_pid_alive(pid):
+                        if not _verify_pid_worker_token(pid, tok):
+                            raise RuntimeError(f"Refusing to SIGKILL PID {pid} for worker {name!r}: worker token mismatch")
+                        _signal_pgid(pid, None, signal.SIGKILL)
+                        k = time.monotonic() + 0.5
+                        while _is_pid_alive(pid) and time.monotonic() < k:
+                            time.sleep(_KILL_POLL_SEC)
+                        if _is_pid_alive(pid):
+                            raise RuntimeError(f"Worker {name!r} PID {pid} did not terminate after SIGKILL")
+        finally:
+            if holds:
+                try:
+                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            lock_f.close()
+        reap_killing_once(swarm_dir, store, wm)
+        return True
+
+    reaped_here = _try_reap_when_unlocked()
+    curr = store.get_worker(name)
+    if curr is not None and curr["state"] == "killed":
+        if reaped_here:
             try:
                 if _has_pending_work(store):
                     _wake(swarm_dir)
             except (OSError, RuntimeError, sqlite3.Error) as exc:
                 print(f"warning: post-kill supervisor check failed: {exc}", file=sys.stderr)
+        return _public_worker(curr)
+
+    _wake(swarm_dir)
+    deadline = time.monotonic() + timeout
+    while True:
+        curr = store.get_worker(name)
+        if curr is not None and curr["state"] == "killed":
+            if force and curr["workspace_mode"] == "share":
+                wm.remove(repo_root, Path(curr["workspace_path"]), curr["branch_name"], "share", force=True,
+                          branch_owned=bool(curr.get("branch_owned", 1)), worktree_root=wt_root)
+            return _public_worker(curr)
+        if _try_reap_when_unlocked():
+            curr = store.get_worker(name)
+            if curr is not None and curr["state"] == "killed":
+                try:
+                    if _has_pending_work(store):
+                        _wake(swarm_dir)
+                except (OSError, RuntimeError, sqlite3.Error) as exc:
+                    print(f"warning: post-kill supervisor check failed: {exc}", file=sys.stderr)
+                return _public_worker(curr)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed out waiting {timeout}s for supervisor to kill worker {name!r}")
+        time.sleep(_KILL_POLL_SEC)
 
 
 # ---------------------------------------------------------------- tool bodies
@@ -441,10 +432,25 @@ def _list_repo_swarms(repo_root: Path, default_swarm_id: str) -> dict[str, Any]:
     return {"repo_name": repo_root.name, "default_swarm_id": default_swarm_id, "swarms": swarms}
 
 
+def _capacity_summary(repo_root: Path, cfg: dict[str, Any] | None = None) -> dict[str, int]:
+    cap_cfg = ((cfg or {}).get("hive") or {}).get("capacity") or {}
+    prof = profile_capacity(
+        repo_root,
+        ram_per_worker_gib=float(cap_cfg.get("ram_per_worker_gib", 1.5)),
+        disk_per_worker_gib=float(cap_cfg.get("disk_per_worker_gib", 1.5)),
+    )
+    return {
+        "min_concurrent": prof.min_concurrent,
+        "max_concurrent": prof.max_concurrent,
+        "recommended": prof.recommended,
+        "max_worktrees": prof.max_worktrees,
+    }
+
+
 def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     _check_keys(a, {
         "action", "swarm", "name", "brief", "model", "runner", "fork", "title", "workspace",
-        "role", "review_for", "branch", "detach", "all", "unsafe", "force", "cascade",
+        "role", "review_for", "branch", "detach", "all", "unsafe", "force", "force_capacity", "cascade",
         "timeout_sec", "stall_timeout_sec", "allow_write", "allow_subagents",
     }, {"action"})
     ctx = _with_swarm(ctx, a)
@@ -461,17 +467,19 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     if action == "list":
         return _list_repo_swarms(ctx.repo_root, ctx.swarm_id)
     if action == "status":
-        st = _open(ctx)
+        cap = _capacity_summary(ctx.repo_root, load_config(ctx.repo_root))
+        st = _open(ctx, readonly=True)
         if st is None:
-            return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []}
+            return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": [], "capacity": cap}
         with st:
             res = st.read_board(status=True)
         if ctx.role == "worker":
             res["workers"] = [w for w in res["workers"] if w["name"] == ctx.agent or w.get("parent_worker") == ctx.agent]
+        res["capacity"] = cap
         return res
     if action == "inspect":
         name = _str_arg(a.get("name"), "name")
-        st = _open(ctx)
+        st = _open(ctx, readonly=True)
         if st is None:
             raise ValueError(f"Unknown worker: {name!r}")
         with st:
@@ -531,6 +539,7 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
         raise ValueError("review_for and runner are mutually exclusive")
     branch_arg = _str_arg(a["branch"], "branch") if a.get("branch") is not None else None
     detach = _bool_arg(a.get("detach", False), "detach")
+    force_capacity = _bool_arg(a.get("force_capacity", False), "force_capacity")
     allow_sub = _bool_arg(a.get("allow_subagents", False), "allow_subagents")
     eff_role = role_arg or ("reviewer" if review_for is not None else "builder")
     if ctx.role == "worker":
@@ -586,33 +595,45 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
             fork_session_id="", transcript_seed="", prompt_delta="", delivered_max_seq=0,
             timeout_sec=t_sec, allow_write=allow_w, allow_subagents=allow_sub, swarm_dir=str(ctx.swarm_dir), role=eff_role))
         preflight_runner(runner, cfg)
-        wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or "") or None)
-        wt_path, branch, b_owned = wm.create_v2(
-            ctx.repo_root, ctx.swarm_dir, name, workspace, swarm_id=ctx.swarm_id,
-            branch=branch_arg, detach=detach, worktree_root=wt_root)
-        try:
-            base_sha = ""
-            if workspace == "share":
-                res = subprocess.run(
-                    ["git", "-C", str(wt_path), "rev-parse", "--verify", "HEAD"],
-                    capture_output=True, text=True, check=False,
-                )
-                if res.returncode == 0:
-                    base_sha = res.stdout.strip()
-            raw = st.add_worker(
-                name, brief, runner=runner, model=model, workspace_mode=workspace,
-                workspace_path=str(wt_path), branch_name=branch, permission_mode=perm, fork_from=fork,
-                timeout_sec=t_sec, stall_timeout_sec=s_sec, branch_owned=int(b_owned),
-                allow_write=allow_w, allow_subagents=int(allow_sub),
-                parent_worker=parent_worker, role=eff_role, base_sha=base_sha)
-        except Exception:
-            if workspace == "share":
-                try:
-                    wm.remove(ctx.repo_root, wt_path, branch, "share", force=True, branch_owned=b_owned, worktree_root=wt_root)
-                except Exception:
-                    pass
-            raise
+        role_max_turns = int(((sw_cfg.get("role_max_turns") or {}).get(eff_role)) or 0)
+        with admission_lock():
+            register_swarm_db(ctx.swarm_dir / "board.db")
+            adm = check_admission(
+                ctx.repo_root, workspace_mode=workspace, starting=1,
+                force_capacity=force_capacity, cfg=cfg,
+            )
+            if not adm.allowed:
+                raise RuntimeError(adm.reason)
+            wm, wt_root = WorkspaceManager(), (str(meta.get("worktree_root") or "") or None)
+            wt_path, branch, b_owned = wm.create_v2(
+                ctx.repo_root, ctx.swarm_dir, name, workspace, swarm_id=ctx.swarm_id,
+                branch=branch_arg, detach=detach, worktree_root=wt_root)
+            try:
+                base_sha = ""
+                if workspace == "share" or (workspace == "inherit" and branch):
+                    sha_dir = wt_path if workspace == "share" else ctx.repo_root
+                    res = subprocess.run(
+                        ["git", "-C", str(sha_dir), "rev-parse", "--verify", "HEAD"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if res.returncode == 0:
+                        base_sha = res.stdout.strip()
+                raw = st.add_worker(
+                    name, brief, runner=runner, model=model, workspace_mode=workspace,
+                    workspace_path=str(wt_path), branch_name=branch, permission_mode=perm, fork_from=fork,
+                    timeout_sec=t_sec, stall_timeout_sec=s_sec, branch_owned=int(b_owned),
+                    allow_write=allow_w, allow_subagents=int(allow_sub),
+                    parent_worker=parent_worker, role=eff_role, base_sha=base_sha, max_turns=role_max_turns)
+            except Exception:
+                if workspace == "share":
+                    try:
+                        wm.remove(ctx.repo_root, wt_path, branch, "share", force=True, branch_owned=b_owned, worktree_root=wt_root)
+                    except Exception:
+                        pass
+                raise
         out = {**_public_worker(raw), "brief_seq": int(raw["brief_seq"])}
+        if adm.warnings:
+            out["capacity_warnings"] = list(adm.warnings)
     _wake(ctx.swarm_dir)
     return out
 
@@ -639,10 +660,29 @@ def _t_post(ctx: _Ctx, a: dict[str, Any]) -> Any:
     return msg
 
 
-def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
-    _check_keys(a, {"since", "limit", "seqs", "status", "swarm"}, set())
-    ctx = _with_swarm(ctx, a)
+def _resolve_since(a: dict[str, Any], *, required: bool) -> int | None:
     since = _int_arg(a["since"], "since") if a.get("since") is not None else None
+    after_seq = _int_arg(a["after_seq"], "after_seq") if a.get("after_seq") is not None else None
+    if since is not None and after_seq is not None and since != after_seq:
+        raise ValueError(f"Conflicting 'since' ({since}) and 'after_seq' ({after_seq})")
+    eff = since if since is not None else after_seq
+    if required and eff is None:
+        raise ValueError("Missing required argument: 'since' or 'after_seq'")
+    return eff
+
+
+def _next_since(messages: list[dict[str, Any]], since: int | None, head_seq: int) -> int:
+    if messages:
+        return int(messages[-1]["seq"])
+    if since is not None:
+        return int(since)
+    return int(head_seq)
+
+
+def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
+    _check_keys(a, {"since", "after_seq", "limit", "seqs", "status", "swarm"}, set())
+    ctx = _with_swarm(ctx, a)
+    since = _resolve_since(a, required=False)
     limit = _int_arg(a["limit"], "limit") if "limit" in a else 20
     seqs = None
     if a.get("seqs") is not None:
@@ -652,13 +692,18 @@ def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
     status = _bool_arg(a.get("status", False), "status")
     if ctx.role == "worker" and status and ctx.worker_role != "manager":
         raise PermissionError("Worker role cannot read swarm status")
-    st = _open(ctx)
+    st = _open(ctx, readonly=True)
     if st is None:
-        return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []} if status else {"messages": [], "head_seq": 0}
+        if status:
+            return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []}
+        return {"messages": [], "head_seq": 0, "next_since": _next_since([], since, 0)}
     with st:
         res = st.read_board(since=since, limit=limit, seqs=seqs, status=status)
-    if status and ctx.role == "worker":
-        res["workers"] = [w for w in res["workers"] if w["name"] == ctx.agent or w.get("parent_worker") == ctx.agent]
+    if status:
+        if ctx.role == "worker":
+            res["workers"] = [w for w in res["workers"] if w["name"] == ctx.agent or w.get("parent_worker") == ctx.agent]
+    else:
+        res["next_since"] = _next_since(res["messages"], since, int(res["head_seq"]))
     return res
 
 
@@ -670,7 +715,7 @@ def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
     meta_runner = ""
     if db.is_file():
         try:
-            with SwarmStore(db) as st:
+            with SwarmStore(db, readonly=True) as st:
                 meta_runner = str(st.get_meta().get("default_runner") or "")
         except (sqlite3.OperationalError, RuntimeError):
             pass
@@ -693,9 +738,10 @@ def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
 
 
 def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
-    _check_keys(a, {"since", "mentions_only", "for_agent", "timeout_sec", "swarm"}, {"since"})
+    _check_keys(a, {"since", "after_seq", "mentions_only", "for_agent", "timeout_sec", "swarm"}, set())
     ctx = _with_swarm(ctx, a)
-    since = _int_arg(a["since"], "since")
+    since = _resolve_since(a, required=True)
+    assert since is not None
     mentions_only = _bool_arg(a.get("mentions_only", True), "mentions_only")
     for_agent = _str_arg(a["for_agent"], "for_agent").strip() if a.get("for_agent") is not None else ctx.agent
     if not for_agent or for_agent.startswith("@"):
@@ -709,7 +755,7 @@ def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
         has_work = False
         if db.is_file():
             try:
-                with SwarmStore(db) as st:
+                with SwarmStore(db, readonly=True) as st:
                     batch, head = _drain_since(st, cursor)
                     has_work = _has_pending_work(st)
                 if batch:
@@ -718,10 +764,10 @@ def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
             except (sqlite3.OperationalError, RuntimeError):
                 pass
         if any(m["sender"] != for_agent and (not mentions_only or for_agent in m["mentions"] or "all" in m["mentions"]) for m in all_msgs):
-            return {"messages": all_msgs, "timed_out": False, "head_seq": head}
+            return {"messages": all_msgs, "timed_out": False, "head_seq": head, "next_since": _next_since(all_msgs, since, head)}
         now = time.monotonic()
         if now >= deadline:
-            return {"messages": [], "timed_out": True, "head_seq": head}
+            return {"messages": [], "timed_out": True, "head_seq": head, "next_since": _next_since([], since, head)}
         if now >= next_probe:
             if has_work:
                 _wake(ctx.swarm_dir)

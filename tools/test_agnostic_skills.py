@@ -165,6 +165,63 @@ class AgnosticSkillTests(unittest.TestCase):
             self.assertIn("~/.config/ai-plugins/config.json", doc)
             self.assertIn("review_policy", doc)
 
+    def test_mcp_first_cursor_load_budget_and_single_vendor_docs(self):
+        hive_skill = (ROOT / "plugins/hive/skills/hive/SKILL.md").read_text()
+        claude_ref = (LR / "skills/lean-runbook/references/harness-claude.md").read_text()
+        lr_skill = (LR / "skills/lean-runbook/SKILL.md").read_text()
+        goldfish_ref = (LR / "skills/lean-design/references/goldfish-review.md").read_text()
+
+        for name, doc in (("hive", hive_skill), ("harness-claude", claude_ref)):
+            self.assertRegex(doc, r"(?i)prefer.*MCP", name)
+            self.assertRegex(doc, r"(?i)fallback", name)
+            for tok in ("--since", "--after-seq", "after_seq", "next_since", "head_seq"):
+                self.assertIn(tok, doc, (name, tok))
+            self.assertRegex(doc, r"(?i)exclusive", name)
+            self.assertRegex(doc, r"\[min\.\.max\]", name)
+            self.assertRegex(doc, r"(?i)subagents.*workers|native subagents", name)
+
+        for tok in ("--preset single-vendor", "orchestration_tool", "--force-capacity", "branch_fallback"):
+            self.assertIn(tok, hive_skill, tok)
+        for tok in ("--preset claude-only", "single-vendor", "orchestration_tool", "SessionStart", "pre-tool-use.sh"):
+            self.assertIn(tok, claude_ref, tok)
+
+        for name, doc in (("lean-runbook", lr_skill), ("goldfish-review", goldfish_ref)):
+            self.assertIn("same-family-ok", doc, name)
+            self.assertIn("single-vendor", doc, name)
+            self.assertRegex(doc, r"(?i)without nagging", name)
+            self.assertRegex(doc, r"(?i)never claim cross-family", name)
+        self.assertIn("orchestration_tool", lr_skill)
+        self.assertRegex(lr_skill, r"\[min\.\.max\]")
+        self.assertIn("strict-cross-vendor", goldfish_ref)
+
+    def test_zero_manual_steps_review_premise_enforced(self):
+        premise_files = (
+            LR / "skills/lean-runbook/SKILL.md",
+            ROOT / "plugins/deep-review/skills/deep-review/SKILL.md",
+            ROOT / "plugins/deep-review/skills/deep-review/references/correctness.md",
+            ROOT / "plugins/deep-review/skills/deep-review/references/testing.md",
+            ROOT / "plugins/build-loop/skills/build-loop/SKILL.md",
+            ROOT / "plugins/build-loop/templates/task-review.md",
+        )
+        for path in premise_files:
+            rel = path.relative_to(ROOT)
+            text = path.read_text()
+            self.assertRegex(text, r"(?i)zero\s+manual\s+steps", rel)
+            self.assertRegex(text, r"(?i)skipped\s+verification", rel)
+            self.assertRegex(text, r"(?i)manual\s+setup", rel)
+            self.assertIn("BLOCKER", text, rel)
+            self.assertIn("HIGH", text, rel)
+
+        non_adapter_docs = (
+            *premise_files,
+            ROOT / "plugins/hive/skills/hive/SKILL.md",
+            LR / "skills/lean-design/references/goldfish-review.md",
+        )
+        link_strip = re.compile(r"(?:harness|version)-[\w-]+\.md")
+        for path in non_adapter_docs:
+            cleaned = link_strip.sub("", path.read_text())
+            self.assertIsNone(re.search(r"claude-only|mcp__", cleaned, re.I), path.relative_to(ROOT))
+
     def test_codex_review_sh_fails_fast_when_codex_disabled_in_config(self):
         script = ROOT / "plugins/build-loop/scripts/codex-review.sh"
         with tempfile.TemporaryDirectory() as tmp:
