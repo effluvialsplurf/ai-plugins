@@ -9,7 +9,7 @@ from typing import Any, Mapping
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
-from .store import _msg_from_row, _public_worker, validate_ident
+from .store import CURRENT_SCHEMA_VERSION, _msg_from_row, _open_readonly_conn, _public_worker, validate_ident
 from .ui_spa import SPA_HTML
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -22,7 +22,10 @@ _SPA_HTML = SPA_HTML
 class SchemaVersionError(RuntimeError):
     def __init__(self, user_version: int, message: str = "") -> None:
         self.user_version = int(user_version)
-        super().__init__(message or f"Unmigrated v1 database (user_version={self.user_version} < 2); run a write-capable hivectl command to migrate.")
+        super().__init__(
+            message
+            or f"Unmigrated database (user_version={self.user_version} < {CURRENT_SCHEMA_VERSION}); run 'hivectl migrate-db' or a write-capable hivectl command to migrate."
+        )
 
 
 class SwarmBusyError(RuntimeError):
@@ -66,13 +69,10 @@ def open_readonly_db(swarm_dir: Path | str) -> sqlite3.Connection:
     db_path = Path(swarm_dir).resolve() / "board.db"
     if not db_path.is_file():
         raise FileNotFoundError(f"Swarm store not initialized at {db_path}")
-    conn = sqlite3.connect(f"file:{quote(str(db_path), safe='/:')}?mode=ro", uri=True, timeout=5.0, check_same_thread=False)
+    conn = _open_readonly_conn(db_path, 5000)
     try:
-        conn.row_factory = sqlite3.Row
-        for p in ("PRAGMA busy_timeout=5000", "PRAGMA query_only=ON"):
-            conn.execute(p)
         ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if ver < 2:
+        if ver < CURRENT_SCHEMA_VERSION:
             raise SchemaVersionError(ver)
         try:
             meta = conn.execute("SELECT 1 FROM meta WHERE id = 1").fetchone()
@@ -594,6 +594,8 @@ def _snapshot_summary(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
         "diff_bytes": int(r.get("diff_bytes") or 0),
         "truncated": bool(r.get("truncated")),
         "captured_at": str(r.get("captured_at") or ""),
+        "capture_source": str(r.get("capture_source") or "worktree"),
+        "warning": str(r.get("warning") or ""),
     }
 
 
@@ -773,6 +775,7 @@ def build_reviews(swarm_dir: Path | str, *, flagged_only: bool = False) -> dict[
                 "state": str(w.get("state") or ""),
                 "base_sha": str(w.get("base_sha") or ""),
                 "workspace_mode": str(w.get("workspace_mode") or ""),
+                "updated_at": str(w.get("updated_at") or ""),
                 "turn_count": int(w.get("turn_count") or 0),
                 "available_turns": [int(s["turn_no"]) for s in w_snaps],
                 "snapshot": w_snaps[-1] if w_snaps else None,

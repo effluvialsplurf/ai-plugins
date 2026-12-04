@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from hivectl.store import SwarmStore
+from hivectl.store import CURRENT_SCHEMA_VERSION, SwarmStore, migrate_all
 from hivectl.ui import SchemaVersionError, SwarmBusyError, build_snapshot, create_ui_server, delete_swarm, list_swarms, open_readonly_db, read_worker_log_slice
 from hivectl.watch import run_watch
 
@@ -390,6 +390,7 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
                 commit_count=1, commits=[{"sha": "head222", "subject": "feat: parse", "author_time": "2026-12-03T00:00:00Z"}],
                 files=[{"path": "a.py", "added": 4, "deleted": 1, "binary": False, "untracked": False, "truncated": False}],
                 diff_relpath="reviews/bld-1/turn-1.diff", diff_bytes=120, truncated=0,
+                capture_source="branch_fallback", warning="fallback used",
             )
             st.add_review_flag("bld-1", "rev-1", "blocker", "Null check", file_path="a.py", line_start=5, line_end=9)
             st.add_review_flag("bld-1", "rev-1", "warn", "Naming", file_path="a.py", line_start=40, line_end=42)
@@ -408,12 +409,14 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
             code, _, raw = self._request(port, "GET", "/api/reviews?swarm=rev3", {"X-Hive-Token": "revtok"})
             self.assertEqual(code, 200)
             data = json.loads(raw.decode("utf-8"))
-            self.assertEqual(data["user_version"], 3)
+            self.assertEqual(data["user_version"], CURRENT_SCHEMA_VERSION)
             by_name = {w["name"]: w for w in data["workers"]}
             self.assertEqual(set(by_name), {"bld-1", "bld-2", "mgr-a"})
             b1 = by_name["bld-1"]
             self.assertEqual((b1["role"], b1["parent_worker"], b1["task_summary"], b1["base_sha"]), ("builder", "mgr-a", "Implement parser", "base111"))
+            self.assertTrue(bool(b1["updated_at"]))
             self.assertEqual((b1["snapshot"]["turn_no"], b1["snapshot"]["head_sha"], b1["available_turns"]), (1, "head222", [1]))
+            self.assertEqual((b1["snapshot"]["capture_source"], b1["snapshot"]["warning"]), ("branch_fallback", "fallback used"))
             self.assertEqual(b1["flag_counts"], {"blocker": 1, "warn": 1, "note": 0, "total": 2})
 
             code_f, _, raw_f = self._request(port, "GET", "/api/reviews?swarm=rev3&flagged_only=1&token=revtok")
@@ -426,10 +429,27 @@ class TestReadonlyUIAndWatch(unittest.TestCase):
             for verb in ("POST", "PUT", "PATCH", "DELETE"):
                 self.assertEqual(self._request(port, verb, "/api/reviews?token=revtok")[0], 405)
 
-            # v2 DB fallback: 200 empty workers, never 503
+            # Unmigrated v2 DB rejected with SchemaVersionError / 503 until migrated (INV-2)
+            with self.assertRaises(SchemaVersionError):
+                open_readonly_db(v2_dir)
             code_v2, _, raw_v2 = self._request(port, "GET", "/api/reviews?swarm=v2swarm&token=revtok")
-            self.assertEqual((code_v2, json.loads(raw_v2.decode("utf-8"))["workers"]), (200, []))
-            self.assertEqual(self._request(port, "GET", "/api/reviews/alpha/diff?swarm=v2swarm&token=revtok")[0], 404)
+            self.assertEqual((code_v2, json.loads(raw_v2.decode("utf-8"))["user_version"]), (503, 2))
+            self.assertEqual(self._request(port, "GET", "/api/reviews/alpha/diff?swarm=v2swarm&token=revtok")[0], 503)
+            # Closed-WAL (no -shm/-wal) open_readonly_db succeeds cleanly
+            for ext in ("-shm", "-wal"):
+                p = Path(f"{v3_dir / 'board.db'}{ext}")
+                if p.exists():
+                    p.unlink()
+            ro_c = open_readonly_db(v3_dir)
+            try:
+                self.assertEqual(int(ro_c.execute("PRAGMA user_version").fetchone()[0]), CURRENT_SCHEMA_VERSION)
+            finally:
+                ro_c.close()
+            # Migrating v2 DB via migrate_all allows UI to open cleanly
+            mig = migrate_all(Path(self._tmp.name) / ".hive")
+            self.assertIn("v2swarm", mig["migrated"])
+            code_v2_ok, _, raw_v2_ok = self._request(port, "GET", "/api/reviews?swarm=v2swarm&token=revtok")
+            self.assertEqual((code_v2_ok, json.loads(raw_v2_ok.decode("utf-8"))["user_version"]), (200, CURRENT_SCHEMA_VERSION))
         finally:
             srv.shutdown(); srv.server_close()
 
