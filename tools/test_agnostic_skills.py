@@ -194,6 +194,34 @@ class AgnosticSkillTests(unittest.TestCase):
         self.assertRegex(lr_skill, r"\[min\.\.max\]")
         self.assertIn("strict-cross-vendor", goldfish_ref)
 
+    def test_zero_manual_steps_review_premise_enforced(self):
+        premise_files = (
+            LR / "skills/lean-runbook/SKILL.md",
+            ROOT / "plugins/deep-review/skills/deep-review/SKILL.md",
+            ROOT / "plugins/deep-review/skills/deep-review/references/correctness.md",
+            ROOT / "plugins/deep-review/skills/deep-review/references/testing.md",
+            ROOT / "plugins/build-loop/skills/build-loop/SKILL.md",
+            ROOT / "plugins/build-loop/templates/task-review.md",
+        )
+        for path in premise_files:
+            rel = path.relative_to(ROOT)
+            text = path.read_text()
+            self.assertRegex(text, r"(?i)zero\s+manual\s+steps", rel)
+            self.assertRegex(text, r"(?i)skipped\s+verification", rel)
+            self.assertRegex(text, r"(?i)manual\s+setup", rel)
+            self.assertIn("BLOCKER", text, rel)
+            self.assertIn("HIGH", text, rel)
+
+        non_adapter_docs = (
+            *premise_files,
+            ROOT / "plugins/hive/skills/hive/SKILL.md",
+            LR / "skills/lean-design/references/goldfish-review.md",
+        )
+        link_strip = re.compile(r"(?:harness|version)-[\w-]+\.md")
+        for path in non_adapter_docs:
+            cleaned = link_strip.sub("", path.read_text())
+            self.assertIsNone(re.search(r"claude-only|mcp__", cleaned, re.I), path.relative_to(ROOT))
+
     def test_codex_review_sh_fails_fast_when_codex_disabled_in_config(self):
         script = ROOT / "plugins/build-loop/scripts/codex-review.sh"
         with tempfile.TemporaryDirectory() as tmp:

@@ -11,7 +11,7 @@ A minimalist local multi-agent swarm: spawn background workers (including depth=
 
 Coordinators **prefer Hive MCP tools** (`swarm`, `post_message`, `read_board`, `swarm_wait`, `flag_review`) whenever the Hive MCP server is registered in the session, keeping the `hivectl` CLI as a full-parity fallback and as the lightweight transport inside spawned headless workers and managers (`--strict-mcp-config empty.json`).
 
-Runner availability, `orchestration_tool` (`auto|native_swarm|hivectl|subagents|fresh`), per-role models, host capacity tuning, and review policy live in shared 4-layer config (`CLI/MCP flags > <repo>/.ai-plugins.json > ~/.config/ai-plugins/config.json > Claude-only default`; legacy `"swarmctl"` keys normalize to `"hive"` per layer):
+Runner availability, `orchestration_tool` (`auto|native_swarm|hivectl|subagents|fresh`), per-role models, host capacity tuning, and review policy live in shared 4-layer config (`CLI/MCP flags > <repo>/.ai-plugins.json > ~/.config/ai-plugins/config.json > built-in default`; legacy `"swarmctl"` keys normalize to `"hive"` per layer):
 
 - Interactive setup, presets, or inspection: `hivectl config`, `hivectl config --show`, `hivectl config --non-interactive`, `hivectl config --preset single-vendor`, `hivectl config --set <dotted.key=val>`.
 - Seat resolution: `hivectl config --resolve-seat <role> [--review-for <builder_runner>]` resolves `(runner, model, same_family_fallback)` according to `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`). `--preset single-vendor` sets `review_policy: "same-family-ok"` and enables only `default_runner`.
