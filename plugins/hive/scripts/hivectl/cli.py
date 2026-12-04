@@ -99,11 +99,14 @@ def resolve_hive_dir(repo_root: Path, swarm_id: str) -> Path:
 resolve_swarm_dir = resolve_hive_dir
 
 
-def _open_existing_store(swarm_dir: Path) -> SwarmStore:
+_READONLY_CMDS = frozenset({"status", "read", "wait", "tail", "inspect"})
+
+
+def _open_existing_store(swarm_dir: Path, *, readonly: bool = False) -> SwarmStore:
     db_path = swarm_dir / "board.db"
     if not db_path.is_file():
         raise FileNotFoundError(f"Swarm store not initialized at {db_path} (run `hivectl init` first)")
-    return SwarmStore(db_path)
+    return SwarmStore(db_path, readonly=readonly)
 
 
 def _is_worker_mode(env: Mapping[str, str] | None = None) -> bool:
@@ -176,75 +179,107 @@ def _verify_pid_worker_token(pid: int, expected_token: str) -> bool:
         return False
 
 
+def _resolve_since(since: int | None, after_seq: int | None, *, required: bool = False) -> int | None:
+    if since is not None and after_seq is not None and int(since) != int(after_seq):
+        raise ValueError(f"--since ({since}) and --after-seq ({after_seq}) must match when both are provided")
+    val = since if since is not None else after_seq
+    if required and val is None:
+        raise ValueError("Missing required cursor: pass --since or --after-seq")
+    return int(val) if val is not None else None
+
+
+def _compute_next_since(messages: Sequence[Mapping[str, Any]], since: int | None, head_seq: int) -> int:
+    if messages:
+        return int(messages[-1]["seq"])
+    if since is not None:
+        return int(since)
+    return int(head_seq)
+
+
+def _print_read_human(data: dict[str, Any]) -> None:
+    lines = [f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}" for m in data["messages"]]
+    lines.append(f"# cursor: next_since={data['next_since']} head_seq={data['head_seq']}")
+    print("\n".join(lines), flush=True)
+
+
 def _emit(data: Any, as_json: bool, human_fn: Any = None) -> None:
     print(json.dumps(data), flush=True) if (as_json or human_fn is None) else human_fn(data)
 
 
-def _add_sub(sub: Any, name: str, *specs: tuple[Any, ...], **kwargs: Any) -> argparse.ArgumentParser:
-    p = sub.add_parser(name, allow_abbrev=False, **kwargs)
-    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, dest="json_sub")
+def _build_global_parent() -> argparse.ArgumentParser:
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument("--swarm", default=argparse.SUPPRESS)
+    parent.add_argument("--repo", default=argparse.SUPPRESS)
+    parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS, dest="json_output")
+    return parent
+
+
+def _add_sub(sub: Any, name: str, *specs: tuple[Any, ...], parent: argparse.ArgumentParser | None = None, **kwargs: Any) -> argparse.ArgumentParser:
+    parents = [parent] if parent is not None else []
+    p = sub.add_parser(name, allow_abbrev=False, parents=parents, **kwargs)
     for flags, opts in specs:
         p.add_argument(*(flags if isinstance(flags, tuple) else (flags,)), **opts)
     return p
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="hivectl", description="Minimalist local multi-agent swarm CLI", allow_abbrev=False)
+    g_parent = _build_global_parent()
+    p = argparse.ArgumentParser(prog="hivectl", description="Minimalist local multi-agent swarm CLI", allow_abbrev=False, parents=[g_parent])
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    for fl, kw in (("--swarm", {"default": None}), ("--repo", {"default": None}),
-                   ("--json", {"action": "store_true", "default": False, "dest": "json_global"})):
-        p.add_argument(fl, **kw)  # type: ignore[arg-type]
     sub = p.add_subparsers(dest="subcommand", required=True)
-    _add_sub(sub, "init", ("--title", {"default": ""}), ("--runner", {"default": "claude"}), ("--model", {"default": ""}),
-             ("--max-concurrent", {"type": int, "default": 4}), ("--max-turns", {"type": int, "default": 25}),
-             ("--worktree-root", {"default": None, "dest": "worktree_root"}))
-    _add_sub(sub, "config", ("--show", {"action": "store_true", "default": False}),
-             ("--non-interactive", {"action": "store_true", "default": False, "dest": "non_interactive"}),
-             ("--set", {"action": "append", "default": None, "dest": "set_kv"}),
-             ("--resolve-seat", {"choices": list(ROLES), "default": None, "dest": "resolve_seat"}),
-             ("--review-for", {"default": None, "dest": "review_for"}))
-    _add_sub(sub, "inspect", ("name", {}))
-    _add_sub(sub, "resume", ("--no-wake", {"action": "store_true", "default": False}))
-    _add_sub(sub, "add", ("name", {}), ("--brief", {"required": True}), ("--workspace", {"choices": ["inherit", "share"], "default": "inherit"}),
-             ("--model", {"default": None}), ("--runner", {"default": None}), ("--fork", {"default": None}),
-             ("--role", {"choices": list(ROLES), "default": None}), ("--review-for", {"default": None, "dest": "review_for"}),
-             ("--branch", {"default": None}), ("--detach", {"action": "store_true", "default": False}),
-             ("--timeout", {"type": float, "default": None}), ("--stall-timeout", {"type": float, "default": None, "dest": "stall_timeout"}),
-             ("--allow-write", {"action": "append", "default": None, "dest": "allow_write"}),
-             ("--allow-subagents", {"action": "store_true", "default": False, "dest": "allow_subagents"}),
-             ("--unsafe", {"action": "store_true", "default": False}), ("--no-wake", {"action": "store_true", "default": False}))
-    _add_sub(sub, "status")
-    _add_sub(sub, "list")
-    _add_sub(sub, "models", ("--all", {"action": "store_true", "default": False, "dest": "all_models"}))
-    _add_sub(sub, "model", ("name", {}), ("model", {}))
-    _add_sub(sub, "kill", ("name", {}), ("--force", {"action": "store_true", "default": False}),
-             ("--cascade", {"action": "store_true", "default": False}), ("--timeout", {"type": float, "default": 10.0}))
-    _add_sub(sub, "flag", ("worker", {}),
-             ("--severity", {"required": True, "choices": sorted(VALID_FLAG_SEVERITIES)}),
-             ("--summary", {"required": True}), ("--file", {"default": ""}),
-             ("--line-start", {"type": int, "default": 0, "dest": "line_start"}),
-             ("--line-end", {"type": int, "default": 0, "dest": "line_end"}),
-             ("--turn", {"type": int, "default": 0}))
-    _add_sub(sub, "title", ("title", {}))
-    _add_sub(sub, "post", ("--as", {"default": None, "dest": "sender"}), ("--token", {"default": None}),
-             ("--no-wake", {"action": "store_true", "default": False}), ("text", {}))
-    _add_sub(sub, "read", ("--since", {"type": int, "default": None}), ("--limit", {"type": int, "default": 20}),
-             ("--seqs", {"default": None}), ("--status", {"action": "store_true", "default": False}))
-    p_wait = _add_sub(sub, "wait", ("--for", {"required": True, "dest": "for_name"}), ("--since", {"type": int, "required": True}),
-                      ("--timeout", {"type": float, "default": None}), ("--poll-sec", {"type": float, "default": 0.2}))
+    add_sub = lambda name, *specs, **kw: _add_sub(sub, name, *specs, parent=g_parent, **kw)
+    add_sub("init", ("--title", {"default": ""}), ("--runner", {"default": "claude"}), ("--model", {"default": ""}),
+            ("--max-concurrent", {"type": int, "default": 4}), ("--max-turns", {"type": int, "default": 25}),
+            ("--worktree-root", {"default": None, "dest": "worktree_root"}))
+    add_sub("config", ("--show", {"action": "store_true", "default": False}),
+            ("--non-interactive", {"action": "store_true", "default": False, "dest": "non_interactive"}),
+            ("--set", {"action": "append", "default": None, "dest": "set_kv"}),
+            ("--resolve-seat", {"choices": list(ROLES), "default": None, "dest": "resolve_seat"}),
+            ("--review-for", {"default": None, "dest": "review_for"}))
+    add_sub("inspect", ("name", {}))
+    add_sub("resume", ("--no-wake", {"action": "store_true", "default": False}))
+    add_sub("add", ("name", {}), ("--brief", {"required": True}), ("--workspace", {"choices": ["inherit", "share"], "default": "inherit"}),
+            ("--model", {"default": None}), ("--runner", {"default": None}), ("--fork", {"default": None}),
+            ("--role", {"choices": list(ROLES), "default": None}), ("--review-for", {"default": None, "dest": "review_for"}),
+            ("--branch", {"default": None}), ("--detach", {"action": "store_true", "default": False}),
+            ("--timeout", {"type": float, "default": None}), ("--stall-timeout", {"type": float, "default": None, "dest": "stall_timeout"}),
+            ("--allow-write", {"action": "append", "default": None, "dest": "allow_write"}),
+            ("--allow-subagents", {"action": "store_true", "default": False, "dest": "allow_subagents"}),
+            ("--unsafe", {"action": "store_true", "default": False}), ("--no-wake", {"action": "store_true", "default": False}))
+    add_sub("status")
+    add_sub("list")
+    add_sub("models", ("--all", {"action": "store_true", "default": False, "dest": "all_models"}))
+    add_sub("model", ("name", {}), ("model", {}))
+    add_sub("kill", ("name", {}), ("--force", {"action": "store_true", "default": False}),
+            ("--cascade", {"action": "store_true", "default": False}), ("--timeout", {"type": float, "default": 10.0}))
+    add_sub("flag", ("worker", {}),
+            ("--severity", {"required": True, "choices": sorted(VALID_FLAG_SEVERITIES)}),
+            ("--summary", {"required": True}), ("--file", {"default": ""}),
+            ("--line-start", {"type": int, "default": 0, "dest": "line_start"}),
+            ("--line-end", {"type": int, "default": 0, "dest": "line_end"}),
+            ("--turn", {"type": int, "default": 0}))
+    add_sub("title", ("title", {}))
+    add_sub("post", ("--as", {"default": None, "dest": "sender"}), ("--token", {"default": None}),
+            ("--no-wake", {"action": "store_true", "default": False}), ("text", {}))
+    add_sub("read", ("--since", {"type": int, "default": None}), ("--after-seq", {"type": int, "default": None, "dest": "after_seq"}),
+            ("--limit", {"type": int, "default": 20}), ("--seqs", {"default": None}),
+            ("--status", {"action": "store_true", "default": False}))
+    p_wait = add_sub("wait", ("--for", {"required": True, "dest": "for_name"}), ("--since", {"type": int, "default": None}),
+                     ("--after-seq", {"type": int, "default": None, "dest": "after_seq"}),
+                     ("--timeout", {"type": float, "default": None}), ("--poll-sec", {"type": float, "default": 0.2}))
     m_grp = p_wait.add_mutually_exclusive_group()
     m_grp.add_argument("--mentions-only", action="store_true", dest="mentions_only", default=True)
     m_grp.add_argument("--no-mentions-only", action="store_false", dest="mentions_only")
-    _add_sub(sub, "tail", ("--since", {"type": int, "default": None}), ("--follow", {"action": "store_true", "default": False}),
-             ("--poll-sec", {"type": float, "default": 0.2}))
-    _add_sub(sub, "ui", ("--host", {"default": "127.0.0.1"}), ("--port", {"type": int, "default": 0}),
-             ("--open", {"action": "store_true", "default": False, "dest": "open_browser"}))
-    _add_sub(sub, "watch", ("--worker", {"default": None}), ("--interval", {"type": float, "default": 1.0}),
-             ("--once", {"action": "store_true", "default": False}))
-    _add_sub(sub, "supervise", ("--daemon", {"action": "store_true", "default": False}), ("--idle-timeout", {"type": float, "default": 60.0}),
-             ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),
-             ("--kill-grace", {"type": float, "default": 3.0}))
-    _add_sub(sub, "mcp", ("--agent", {"default": None}), ("--role", {"choices": ["coordinator", "worker"], "default": None}))
+    add_sub("tail", ("--since", {"type": int, "default": None}), ("--after-seq", {"type": int, "default": None, "dest": "after_seq"}),
+            ("--follow", {"action": "store_true", "default": False}), ("--poll-sec", {"type": float, "default": 0.2}))
+    add_sub("ui", ("--host", {"default": "127.0.0.1"}), ("--port", {"type": int, "default": 0}),
+            ("--open", {"action": "store_true", "default": False, "dest": "open_browser"}))
+    add_sub("watch", ("--worker", {"default": None}), ("--interval", {"type": float, "default": 1.0}),
+            ("--once", {"action": "store_true", "default": False}))
+    add_sub("supervise", ("--daemon", {"action": "store_true", "default": False}), ("--idle-timeout", {"type": float, "default": 60.0}),
+            ("--tick-sec", {"type": float, "default": 0.25}), ("--turn-timeout", {"type": float, "default": None}),
+            ("--kill-grace", {"type": float, "default": 3.0}))
+    add_sub("mcp", ("--agent", {"default": None}), ("--role", {"choices": ["coordinator", "worker"], "default": None}))
     return p
 
 
@@ -377,7 +412,7 @@ def _handle_kill(store: SwarmStore, swarm_dir: Path, name: str, force: bool, tim
 def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
     if args.review_for and not args.resolve_seat:
         raise ValueError("--review-for requires --resolve-seat")
-    repo_root = resolve_repo_root(args.repo)
+    repo_root = resolve_repo_root(getattr(args, "repo", None))
     if args.set_kv:
         u_path = user_config_path()
         cfg = validate_config(_deep_merge(default_config(), _normalize_layer(_read_layer(u_path)))) if u_path.exists() else default_config()
@@ -432,8 +467,10 @@ def _handle_config(args: argparse.Namespace, as_json: bool) -> int:
 
 def _dispatch(args: argparse.Namespace) -> int:
     cmd = str(args.subcommand)
-    as_json = bool(args.json_global or getattr(args, "json_sub", False))
-    swarm_id = args.swarm if args.swarm is not None else (_env("SWARM") or "default")
+    as_json = bool(getattr(args, "json_output", False))
+    arg_swarm = getattr(args, "swarm", None)
+    arg_repo = getattr(args, "repo", None)
+    swarm_id = arg_swarm if arg_swarm is not None else (_env("SWARM") or "default")
     validate_ident(swarm_id, "swarm")
     worker_mode = _is_worker_mode()
     if worker_mode and cmd in ("init", "list", "model", "title", "supervise", "config", "resume", "ui", "watch", "wait"):
@@ -443,8 +480,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _handle_config(args, as_json)
 
     if cmd == "models":
-        if args.repo is not None:
-            resolve_repo_root(args.repo)
+        if arg_repo is not None:
+            resolve_repo_root(arg_repo)
         runners = {"claude": {"guardrails": ["readonly", "edit", "unsafe"]},
                    **{k: {"guardrails": [m for m, f in t["permission_flags"].items() if f is not None]} for k, t in RUNNER_TEMPLATES.items()}}
         data = {"default_runner": "claude", "claude_models": list(CLAUDE_MODELS_ALL if args.all_models else CLAUDE_MODELS), "runners": runners}
@@ -453,7 +490,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             + "\n".join(f"runner {k}: {', '.join(v['guardrails'])}" for k, v in d["runners"].items()), flush=True))
         return 0
 
-    repo_root = resolve_repo_root(args.repo)
+    repo_root = resolve_repo_root(arg_repo)
     swarm_dir = resolve_hive_dir(repo_root, swarm_id)
 
     if cmd == "mcp":
@@ -464,7 +501,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             token = _env("WORKER_TOKEN")
             if not token:
                 raise PermissionError("Worker mode requires HIVE_WORKER_TOKEN for MCP server")
-            with _open_existing_store(swarm_dir) as st:
+            with _open_existing_store(swarm_dir, readonly=True) as st:
                 owner = st.verify_worker_token(token)
             env_agent = _env("AGENT") or owner
             if (agent is not None and agent != owner) or env_agent != owner:
@@ -515,7 +552,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if cmd == "ui":
         target_ui_dir = swarm_dir
-        if args.swarm is None and not _env("SWARM") and not (swarm_dir / "board.db").is_file():
+        if arg_swarm is None and not _env("SWARM") and not (swarm_dir / "board.db").is_file():
             swarm_root = repo_root.resolve() / ".hive"
             if swarm_root.is_dir() and not swarm_root.is_symlink():
                 found = [s for s in list_swarms(swarm_root)["swarms"] if s["status"] != "v1_unmigrated"]
@@ -525,7 +562,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         serve_ui(target_ui_dir, host=args.host, port=args.port, open_browser=bool(args.open_browser))
         return 0
 
-    with _open_existing_store(swarm_dir) as store:
+    with _open_existing_store(swarm_dir, readonly=(cmd in _READONLY_CMDS)) as store:
         caller, caller_row = _resolve_caller(store, token_override=(getattr(args, "token", None) or "") if cmd == "post" else "")
         caller_role = str(caller_row.get("role") or "builder") if caller_row is not None else "coordinator"
         if caller_row is not None:
@@ -705,13 +742,14 @@ def _dispatch(args: argparse.Namespace) -> int:
                 raise PermissionError(f"Worker role cannot execute `hivectl read --status` (role={caller_role!r})")
             if args.limit < 0:
                 raise ValueError("--limit must be >= 0")
+            eff_since = _resolve_since(args.since, args.after_seq)
             seq_list: list[int] | None = None
             if args.seqs is not None:
                 parts = [s.strip() for s in str(args.seqs).split(",")]
                 if not parts or any(not p or not p.isdigit() for p in parts):
                     raise ValueError(f"Invalid --seqs comma-separated integers: {args.seqs!r}")
                 seq_list = [int(p) for p in parts]
-            res = store.read_board(since=args.since, limit=args.limit, seqs=seq_list, status=bool(args.status))
+            res = store.read_board(since=eff_since, limit=args.limit, seqs=seq_list, status=bool(args.status))
             if args.status:
                 if caller_row is not None:
                     assert caller is not None
@@ -723,29 +761,33 @@ def _dispatch(args: argparse.Namespace) -> int:
                     }
                 _emit(res, as_json, lambda d: print(f"Swarm: {d['swarm_id']} (head_seq={d['head_seq']}) {_sanitize_human(d['title'])}\n" + "\n".join(f"  {w['name']}: {w['state']}" for w in d["workers"]), flush=True))
             else:
-                _emit(res, as_json, lambda d: print("\n".join(f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}" for m in d["messages"]), flush=True) if d["messages"] else None)
+                res = {**res, "next_since": _compute_next_since(res["messages"], eff_since, int(res["head_seq"]))}
+                _emit(res, as_json, _print_read_human)
             return 0
         if cmd == "wait":
             for_name = str(args.for_name).strip()
             if not for_name or for_name.startswith("@"):
                 raise ValueError("--for must be a valid non-empty agent name without leading '@'")
+            eff_since = _resolve_since(args.since, args.after_seq, required=True)
+            assert eff_since is not None
             timeout = (_finite_float(args.timeout, "--timeout", min_val=0.0) if args.timeout is not None
                        else _resolve_wait_timeout(repo_root, str(store.get_meta().get("default_runner") or "")))
             poll_sec = _finite_float(args.poll_sec, "--poll-sec", min_val=0.0, strict_gt=True)
             deadline, next_probe = time.monotonic() + timeout, 0.0
-            cursor, all_msgs = int(args.since), []
+            cursor, all_msgs = int(eff_since), []
             while True:
                 batch, head = _drain_since(store, cursor)
                 if batch:
                     all_msgs.extend(batch)
                     cursor = int(batch[-1]["seq"])
                 if any(m["sender"] != for_name and (not args.mentions_only or for_name in m["mentions"] or "all" in m["mentions"]) for m in all_msgs):
-                    _emit({"messages": all_msgs, "timed_out": False, "head_seq": head}, as_json,
-                          lambda d: print("\n".join(f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}" for m in d["messages"]), flush=True))
+                    _emit({"messages": all_msgs, "timed_out": False, "head_seq": head,
+                           "next_since": _compute_next_since(all_msgs, eff_since, head)}, as_json, _print_read_human)
                     return 0
                 now = time.monotonic()
                 if now >= deadline:
-                    _emit({"messages": [], "timed_out": True, "head_seq": head}, as_json, lambda _: None)
+                    _emit({"messages": [], "timed_out": True, "head_seq": head,
+                           "next_since": _compute_next_since([], eff_since, head)}, as_json, _print_read_human)
                     return 0
                 if not worker_mode and now >= next_probe:
                     if _has_pending_work(store):
@@ -754,15 +796,16 @@ def _dispatch(args: argparse.Namespace) -> int:
                 time.sleep(min(poll_sec, max(0.0, deadline - time.monotonic())))
         if cmd == "tail":
             poll_sec = _finite_float(args.poll_sec, "--poll-sec", min_val=0.0, strict_gt=True)
+            eff_since = _resolve_since(args.since, args.after_seq)
             p_msg = (lambda m: print(json.dumps(m), flush=True)) if as_json else (lambda m: print(f"[#{m['seq']}] {_sanitize_human(m['sender'])}: {_sanitize_human(m['body'])}", flush=True))
             try:
-                if args.since is None:
+                if eff_since is None:
                     init_res = store.read_board(limit=20)
                     init_msgs = init_res["messages"]
                     cursor = int(init_msgs[-1]["seq"]) if init_msgs else int(init_res["head_seq"])
                 else:
-                    init_msgs, _ = _drain_since(store, args.since)
-                    cursor = int(init_msgs[-1]["seq"]) if init_msgs else int(args.since)
+                    init_msgs, _ = _drain_since(store, eff_since)
+                    cursor = int(init_msgs[-1]["seq"]) if init_msgs else int(eff_since)
                 for m in init_msgs:
                     p_msg(m)
                 if not args.follow:

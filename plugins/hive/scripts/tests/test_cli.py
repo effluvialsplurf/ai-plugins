@@ -701,7 +701,7 @@ class TestCli(unittest.TestCase):
             mock_probe.assert_called_with(self.swarm_dir)
         self.assertEqual(code, 0, err)
         res_to = json.loads(out)
-        self.assertEqual(res_to, {"messages": [], "timed_out": True, "head_seq": 1})
+        self.assertEqual(res_to, {"messages": [], "timed_out": True, "head_seq": 1, "next_since": 1})
 
         # timeout == 0 polls once and returns immediately
         code, out, err = self._run_cli(
@@ -1530,6 +1530,60 @@ class TestCli(unittest.TestCase):
             c, out, err = self._run_cli(["--repo", str(self.repo), "kill", "mgr-a", "--cascade", "--force", "--json"])
             self.assertEqual(c, 0, err)
             self.assertEqual(json.loads(out)["state"], "killed")
+
+    def test_readonly_opens_dual_parent_parser_and_after_seq_cursor(self) -> None:
+        # Post-subcommand --swarm / --repo / --json and subcommand precedence over root flags
+        c, out, err = self._run_cli(["init", "--swarm", "demo", "--repo", str(self.repo), "--json"])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out)["swarm_id"], "demo")
+        self._run_cli(["add", "w1", "--brief", "hi", "--no-wake", "--swarm", "demo", "--repo", str(self.repo)])
+        for i in range(2, 6):
+            self._run_cli(["post", f"msg {i} @coordinator", "--no-wake", "--swarm", "demo", "--repo", str(self.repo)])
+
+        # Subcommand --swarm wins over root --swarm
+        c, out, err = self._run_cli(["--swarm", "wrong", "read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "3", "--json"])
+        self.assertEqual(c, 0, err)
+        data = json.loads(out)
+        self.assertEqual([m["seq"] for m in data["messages"]], [4, 5])
+        self.assertEqual(data["next_since"], 5)
+        self.assertEqual(data["head_seq"], 5)
+
+        # Human read & wait print cursor footer; empty read preserves since
+        c, out_h, err = self._run_cli(["read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "3"])
+        self.assertEqual(c, 0, err)
+        self.assertIn("# cursor: next_since=5 head_seq=5", out_h)
+        c, out_e, err = self._run_cli(["read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "5", "--json"])
+        self.assertEqual(c, 0, err)
+        self.assertEqual(json.loads(out_e)["next_since"], 5)
+
+        # Wait with --after-seq and mismatch/missing errors
+        c, out_w, err = self._run_cli(["wait", "--swarm", "demo", "--repo", str(self.repo), "--for", "coordinator", "--after-seq", "5", "--timeout", "0"])
+        self.assertEqual(c, 0, err)
+        self.assertIn("# cursor: next_since=5 head_seq=5", out_w)
+        self.assertEqual(self._run_cli(["read", "--swarm", "demo", "--repo", str(self.repo), "--since", "2", "--after-seq", "4"])[0], 1)
+        self.assertEqual(self._run_cli(["wait", "--swarm", "demo", "--repo", str(self.repo), "--for", "coordinator", "--timeout", "0"])[0], 1)
+        self.assertEqual(self._run_cli(["tail", "--swarm", "demo", "--repo", str(self.repo), "--since", "2", "--after-seq", "4"])[0], 1)
+
+        # Read-only commands open SwarmStore(..., readonly=True)
+        ro_calls: list[bool] = []
+        orig_init = SwarmStore.__init__
+
+        def _spy_init(st_self: SwarmStore, db_path: Path | str, readonly: bool = False, *a: object, **kw: object) -> None:
+            ro_calls.append(bool(readonly))
+            orig_init(st_self, db_path, readonly=readonly, *a, **kw)  # type: ignore[misc]
+
+        with patch.object(SwarmStore, "__init__", _spy_init):
+            for argv in (
+                ["status", "--swarm", "demo", "--repo", str(self.repo), "--json"],
+                ["read", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "4", "--json"],
+                ["wait", "--swarm", "demo", "--repo", str(self.repo), "--for", "coordinator", "--after-seq", "5", "--timeout", "0", "--json"],
+                ["tail", "--swarm", "demo", "--repo", str(self.repo), "--after-seq", "4"],
+                ["inspect", "w1", "--swarm", "demo", "--repo", str(self.repo), "--json"],
+            ):
+                ro_calls.clear()
+                c, _, err = self._run_cli(argv)
+                self.assertEqual(c, 0, f"{argv}: {err}")
+                self.assertTrue(ro_calls and all(ro_calls), f"Expected readonly=True for {argv}, got {ro_calls}")
 
 
 if __name__ == "__main__":
