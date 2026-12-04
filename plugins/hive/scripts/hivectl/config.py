@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import shlex
 import shutil
@@ -17,6 +18,8 @@ from typing import Any, Callable, Mapping, Optional, TextIO
 
 KNOWN_RUNNERS = ("claude", "codex", "gemini", "opencode", "custom")
 REVIEW_POLICIES = ("cross-vendor-if-available", "same-family-ok", "strict-cross-vendor")
+ORCHESTRATION_TOOLS = ("auto", "native_swarm", "hivectl", "subagents", "fresh")
+PRESETS = ("single-vendor", "claude-only")
 ROLES = ("orchestrator", "manager", "planner", "builder", "reviewer", "explorer")
 CONFIG_HINT = "run `hivectl config` to enable and configure runners"
 PREFLIGHT_BUDGET_SEC = 2.0
@@ -40,6 +43,7 @@ def default_config() -> dict[str, Any]:
 
     return {
         "version": 1, "default_runner": "claude", "review_policy": "cross-vendor-if-available",
+        "orchestration_tool": "auto",
         "runners": {"claude": {"enabled": True, "default_model": "sonnet"}},
         "roles": {
             "orchestrator": role("opus", 1800), "manager": role("sonnet", 1800),
@@ -49,6 +53,8 @@ def default_config() -> dict[str, Any]:
         "hive": {
             "default_timeout_sec": 1800, "stall_timeout_sec": 180,
             "wait_timeout_sec": {"claude": 300, "codex": 45, "default": 300}, "worktree_root": "",
+            "role_max_turns": {"manager": 100},
+            "capacity": {"ram_per_worker_gib": 1.5, "disk_per_worker_gib": 1.5, "override": None},
         },
     }
 
@@ -71,7 +77,11 @@ def _deep_merge(base: dict[str, Any], over: Mapping[str, Any]) -> dict[str, Any]
 
 
 def _pos_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0
+
+
+def _pos_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 1
 
 
 def validate_config(cfg: Any) -> dict[str, Any]:
@@ -82,6 +92,8 @@ def validate_config(cfg: Any) -> dict[str, Any]:
         raise ConfigError(f"unsupported config version: {version!r}")
     if cfg.get("review_policy") not in REVIEW_POLICIES:
         raise ConfigError(f"review_policy must be one of {', '.join(REVIEW_POLICIES)}")
+    if cfg.get("orchestration_tool", "auto") not in ORCHESTRATION_TOOLS:
+        raise ConfigError(f"orchestration_tool must be one of {', '.join(ORCHESTRATION_TOOLS)}")
     if cfg.get("default_runner") not in KNOWN_RUNNERS:
         raise ConfigError(f"default_runner must be one of {', '.join(KNOWN_RUNNERS)}")
     for key in ("runners", "roles", "hive"):
@@ -106,7 +118,44 @@ def validate_config(cfg: Any) -> dict[str, Any]:
     waits = sw.get("wait_timeout_sec", {})
     if not isinstance(waits, dict) or not all(_pos_number(v) for v in waits.values()):
         raise ConfigError("hive.wait_timeout_sec must map names to positive numbers")
+    if "role_max_turns" in sw:
+        rmt = sw["role_max_turns"]
+        if not isinstance(rmt, dict):
+            raise ConfigError("hive.role_max_turns must be an object")
+        for rname, turns in rmt.items():
+            if rname not in ROLES:
+                raise ConfigError(f"hive.role_max_turns.{rname} must be one of {', '.join(ROLES)}")
+            if not _pos_int(turns):
+                raise ConfigError(f"hive.role_max_turns.{rname} must be a positive integer")
+    if "capacity" in sw:
+        cap = sw["capacity"]
+        if not isinstance(cap, dict):
+            raise ConfigError("hive.capacity must be an object")
+        unknown = set(cap) - {"ram_per_worker_gib", "disk_per_worker_gib", "override"}
+        if unknown:
+            raise ConfigError(f"hive.capacity has unknown keys: {', '.join(sorted(unknown))}")
+        for k in ("ram_per_worker_gib", "disk_per_worker_gib"):
+            if k in cap and not _pos_number(cap[k]):
+                raise ConfigError(f"hive.capacity.{k} must be a finite positive number")
+        if "override" in cap and cap["override"] is not None and not _pos_int(cap["override"]):
+            raise ConfigError("hive.capacity.override must be null or a positive integer")
     return cfg
+
+
+def apply_preset(cfg: Mapping[str, Any], preset: str) -> dict[str, Any]:
+    """Apply a named config preset without mutating `cfg` (`BR-8`, `INV-9`)."""
+    if preset not in PRESETS:
+        raise ConfigError(f"unknown preset {preset!r} (known: {', '.join(PRESETS)})")
+    out = copy.deepcopy(dict(cfg))
+    validate_config(out)
+    out["review_policy"] = "same-family-ok"
+    default_runner = out["default_runner"]
+    runners = out["runners"]
+    runners.setdefault(default_runner, {})["enabled"] = True
+    for name, spec in runners.items():
+        if name != default_runner:
+            spec["enabled"] = False
+    return validate_config(out)
 
 
 def _normalize_layer(data: Mapping[str, Any]) -> dict[str, Any]:

@@ -289,5 +289,74 @@ class TestRenameCompat(Base):
             C.preflight_runner("custom", cfg, which=_which("newtool"), home=self.home)
 
 
+class TestHardeningConfig(Base):
+    def test_defaults_and_valid_overrides(self) -> None:
+        cfg = C.default_config()
+        self.assertEqual(cfg["orchestration_tool"], "auto")
+        self.assertEqual(cfg["hive"]["role_max_turns"], {"manager": 100})
+        self.assertEqual(
+            cfg["hive"]["capacity"],
+            {"ram_per_worker_gib": 1.5, "disk_per_worker_gib": 1.5, "override": None},
+        )
+        self.write_repo({
+            "orchestration_tool": "hivectl",
+            "hive": {
+                "role_max_turns": {"manager": 120, "builder": 40},
+                "capacity": {"ram_per_worker_gib": 2.0, "disk_per_worker_gib": 1.0, "override": 3},
+            },
+        })
+        loaded = C.load_config(self.repo, home=self.home)
+        self.assertEqual(loaded["orchestration_tool"], "hivectl")
+        self.assertEqual(loaded["hive"]["role_max_turns"], {"manager": 120, "builder": 40})
+        self.assertEqual(loaded["hive"]["capacity"]["override"], 3)
+
+    def test_invalid_hardening_fields_raise_config_error(self) -> None:
+        bad = [
+            {"orchestration_tool": "bogus"},
+            {"orchestration_tool": None},
+            {"hive": {"role_max_turns": []}},
+            {"hive": {"role_max_turns": {"unknown_role": 10}}},
+            {"hive": {"role_max_turns": {"manager": 0}}},
+            {"hive": {"role_max_turns": {"manager": True}}},
+            {"hive": {"role_max_turns": {"manager": 1.5}}},
+            {"hive": {"capacity": "bad"}},
+            {"hive": {"capacity": {"extra": 1}}},
+            {"hive": {"capacity": {"ram_per_worker_gib": 0}}},
+            {"hive": {"capacity": {"disk_per_worker_gib": -1}}},
+            {"hive": {"capacity": {"ram_per_worker_gib": True}}},
+            {"hive": {"capacity": {"override": 0}}},
+            {"hive": {"capacity": {"override": True}}},
+            {"hive": {"capacity": {"override": 2.5}}},
+            {"hive": {"capacity": {"override": "4"}}},
+        ]
+        for patch in bad:
+            with self.subTest(patch=patch):
+                self.write_repo(patch)
+                with self.assertRaises(C.ConfigError):
+                    C.load_config(self.repo, home=self.home)
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            cfg = C.default_config()
+            cfg["hive"]["capacity"]["ram_per_worker_gib"] = non_finite
+            with self.assertRaises(C.ConfigError):
+                C.validate_config(cfg)
+
+    def test_apply_preset_single_vendor_and_alias(self) -> None:
+        for preset in ("single-vendor", "claude-only"):
+            with self.subTest(preset=preset):
+                base = C.default_config()
+                base["default_runner"] = "codex"
+                base["runners"]["codex"] = {"enabled": True}
+                base["runners"]["gemini"] = {"enabled": True}
+                out = C.apply_preset(base, preset)
+                self.assertEqual(out["review_policy"], "same-family-ok")
+                self.assertTrue(out["runners"]["codex"]["enabled"])
+                self.assertFalse(out["runners"]["claude"]["enabled"])
+                self.assertFalse(out["runners"]["gemini"]["enabled"])
+                self.assertEqual(base["review_policy"], "cross-vendor-if-available")
+                self.assertTrue(base["runners"]["claude"]["enabled"])
+        with self.assertRaises(C.ConfigError):
+            C.apply_preset(C.default_config(), "unknown-preset")
+
+
 if __name__ == "__main__":
     unittest.main()
