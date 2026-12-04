@@ -180,8 +180,11 @@ class WorkspaceManager:
 
         repo_path = Path(repo_root).resolve()
         if mode == "inherit":
-            if branch is not None or detach:
-                raise ValueError("Cannot specify branch or detach with inherit workspace mode")
+            if detach:
+                raise ValueError("Cannot specify detach with inherit workspace mode")
+            if branch is not None:
+                _validate_user_branch(repo_path, branch)
+                return (repo_path, branch, False)
             return (repo_path, "", False)
 
         swarm_path = raw_swarm_dir.resolve()
@@ -319,3 +322,35 @@ class WorkspaceManager:
                     child.rmdir()
                     pruned += 1
         return pruned
+
+
+def count_hive_worktrees(repo_root: Path | str, *, worktree_root: Path | str | None = None) -> int:
+    """Count active Hive worktrees registered for `repo_root` safely (`BR-7`, `INV-8`)."""
+    repo_path = Path(repo_root).resolve()
+    if not repo_path.is_dir():
+        return 0
+    res = _run_git(repo_path, ["worktree", "list", "--porcelain"], check=False)
+    if res.returncode != 0:
+        return 0
+    hive_root = (repo_path / ".hive").resolve()
+    ext_root: Path | None = None
+    if worktree_root:
+        try:
+            ext_root = _resolve_worktree_root(repo_path, worktree_root)
+        except ValueError:
+            ext_root = None
+    found: set[Path] = set()
+    for line in res.stdout.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        raw = Path(line[len("worktree "):].strip())
+        if raw.is_symlink() or not raw.is_dir():
+            continue
+        p = raw.resolve()
+        if p == repo_path:
+            continue
+        if (_is_within(p, hive_root) and p.parent.name == "worktrees") or (
+            ext_root is not None and _is_within(p, ext_root)
+        ):
+            found.add(p)
+    return len(found)
