@@ -7,12 +7,15 @@ description: Use when delegating parallel side-work to background workers throug
 
 A minimalist local multi-agent swarm: spawn background workers (including depth=1 **Manager-Led Parallel Teams**), coordinate them over a shared SQLite WAL message board, capture `share`-worktree diffs automatically, and inspect live progress. Works out of the box with a single Claude subscription CLI (`default_runner: "claude"`) — no API keys and zero assumptions that a second runner (such as Codex) is installed or authenticated.
 
-## Shared Configuration & Preflight (`hivectl config`)
+## Coordinator Transport (MCP-First) & Shared Configuration (`hivectl config`)
 
-Runner availability, per-role models, and review policy live in shared 4-layer config (`CLI/MCP flags > <repo>/.ai-plugins.json > ~/.config/ai-plugins/config.json > Claude-only default`; legacy `"swarmctl"` keys normalize to `"hive"` per layer):
+Coordinators **prefer Hive MCP tools** (`swarm`, `post_message`, `read_board`, `swarm_wait`, `flag_review`) whenever the Hive MCP server is registered in the session, keeping the `hivectl` CLI as a full-parity fallback and as the lightweight transport inside spawned headless workers and managers (`--strict-mcp-config empty.json`).
 
-- Interactive setup or inspection: `hivectl config`, `hivectl config --show`, `hivectl config --non-interactive`, `hivectl config --set <dotted.key=val>`.
-- Seat resolution: `hivectl config --resolve-seat <role> [--review-for <builder_runner>]` resolves `(runner, model, same_family_fallback)` according to `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`).
+Runner availability, `orchestration_tool` (`auto|native_swarm|hivectl|subagents|fresh`), per-role models, host capacity tuning, and review policy live in shared 4-layer config (`CLI/MCP flags > <repo>/.ai-plugins.json > ~/.config/ai-plugins/config.json > Claude-only default`; legacy `"swarmctl"` keys normalize to `"hive"` per layer):
+
+- Interactive setup, presets, or inspection: `hivectl config`, `hivectl config --show`, `hivectl config --non-interactive`, `hivectl config --preset single-vendor`, `hivectl config --set <dotted.key=val>`.
+- Seat resolution: `hivectl config --resolve-seat <role> [--review-for <builder_runner>]` resolves `(runner, model, same_family_fallback)` according to `review_policy` (`cross-vendor-if-available`, `same-family-ok`, `strict-cross-vendor`). `--preset single-vendor` sets `review_policy: "same-family-ok"` and enables only `default_runner`.
+- **Host capacity & shared `[min..max]` load budget (`BR-7`):** `hivectl config` and `hivectl status` surface host CPU/RAM/disk `[min..max]` concurrency (`recommended` + `max_worktrees`) enforced across local repos via `~/.cache/ai-plugins/hive-admission.lock` and `known-swarms.json` (pass `--force-capacity` only as an explicit override). Coordinators must count concurrent native subagents + swarm workers together against this `[min..max]` host budget so parallel waves never over-commit the machine.
 - **Zero-unconfigured-runner guarantee:** `hivectl add` preflights the target runner (`enabled`, binary on `PATH`, local auth file) in `<2s` *before* creating a git worktree. Unconfigured runners fail fast with a `hivectl config` hint instead of hanging.
 
 ## Swarm Naming (Required)
@@ -32,7 +35,7 @@ For multi-slice epics, the `coordinator` can spawn `--role manager` workers (`co
 
 ## Automated Review Capture, Flags & Read-Only UI (`Review` Tab)
 
-- **Zero-token `share` capture:** The supervisor automatically captures commits, file stats, and bounded `.diff` artifacts (`<repo>/.hive/<id>/reviews/`, `0600`) for `share` worktrees on clean turn exit and post-reap/pre-`kill` (or CLI/MCP pre-`kill` when no supervisor is active). `inherit` workers are excluded, and captured diffs survive worktree cleanup.
+- **Zero-token `share` & `branch_fallback` capture:** The supervisor automatically captures commits, file stats, and bounded `.diff` artifacts (`<repo>/.hive/<id>/reviews/`, `0600`) for `share` worktrees on clean turn exit and post-reap/pre-`kill` (or CLI/MCP pre-`kill` when no supervisor is active), with `branch_fallback` (`base_sha..<branch>`) for `inherit --branch <b_name>` or empty `share` builders (`inherit` workers without `--branch` are excluded). Captured diffs survive worktree cleanup.
 - **Non-blocking `hivectl flag` / `flag_review`:** `reviewer` (own-team siblings), `manager` (own children), and `coordinator` (any worker) attach non-blocking review flags:
   `hivectl flag <worker> --severity <blocker|warn|note> --summary <text> [--file <path>] [--line-start N] [--line-end M] [--turn T]`
 - **Web UI `Review` tab (`hivectl ui`):** Exposes a 5th read-only `Review` tab (`mode=ro` SQLite, 0 mutating controls) grouping captured diffs by worker (role, manager, brief summary, commits) with a **Flagged Only** filter and on-demand diff loading.
@@ -43,16 +46,17 @@ For multi-slice epics, the `coordinator` can spawn `--role manager` workers (`co
 |---|---|
 | `swarm` | Manage swarms & workers. `action`: `list` (list repo swarms), `models` (list enabled runners), `add` (spawn with `swarm`, `title`, `role`, `review_for`, `branch`, `detach`, `timeout_sec`, `stall_timeout_sec`, `allow_write`, `allow_subagents`), `status`, `title`, `model`, `kill` (`cascade`), `inspect`, `resume`. |
 | `post_message` | Post to the board (`text`, optional `sender`, optional `swarm`); `@worker-name` or `@all` wakes the target. |
-| `read_board` | Read messages (`since`, `limit`, `seqs`, `status`, optional `swarm`). |
-| `swarm_wait` | Block until a message for you arrives (`since`, `timeout_sec`, optional `swarm`; per-host default from config, e.g. `300s` for Claude hosts, `45s` when capped, and probes/restarts dead supervisors). Returns `timed_out` and `head_seq`. |
+| `read_board` | Read messages (`since` or alias `after_seq`, strictly **exclusive** `seq > since`; `limit`, `seqs`, `status`, optional `swarm`). Returns `next_since` and `head_seq` — always pass `next_since` on the next call to avoid off-by-one skips. |
+| `swarm_wait` | Block until a message for you arrives (`since` or alias `after_seq`, strictly **exclusive**; `timeout_sec`, optional `swarm`; per-host default from config, e.g. `300s` for Claude hosts, `45s` when capped, and probes/restarts dead supervisors). Returns `timed_out`, `next_since`, and `head_seq`. |
 | `flag_review` | Attach a non-blocking team-scoped review flag (`worker`, `severity`, `summary`, optional `file`, `line_start`, `line_end`, `turn`). |
 
 ## CLI Subcommands
 
-`hivectl config | init | list | add | status | inspect | kill | flag | post | read | wait | tail | resume | ui | watch | models | model | title | mcp` (use `--repo <dir>` and `--swarm <slug>`; state lives in `<repo>/.hive/`, and unmigrated `.swarm/` fails closed with a `mv .swarm .hive` hint):
+`hivectl config | init | list | add | status | inspect | kill | flag | post | read | wait | tail | resume | ui | watch | models | model | title | mcp` (global `--repo <dir>`, `--swarm <slug>`, and `--json` work either before or after the subcommand; state lives in `<repo>/.hive/`, and unmigrated `.swarm/` fails closed with a `mv .swarm .hive` hint):
 
 - `hivectl init [--title <text>] [--runner <r>] [--model <m>] [--max-concurrent <n>] [--max-turns <n>] [--worktree-root <dir>]`
-- `hivectl add <name> --brief <text> [--workspace inherit|share] [--role orchestrator|manager|planner|builder|reviewer|explorer] [--review-for <runner>] [--runner <r>] [--model <m>] [--branch <b_name>] [--detach] [--timeout <sec>] [--stall-timeout <sec>] [--allow-write <rel_path>] [--allow-subagents]`
+- `hivectl add <name> --brief <text> [--workspace inherit|share] [--role orchestrator|manager|planner|builder|reviewer|explorer] [--review-for <runner>] [--runner <r>] [--model <m>] [--branch <b_name>] [--detach] [--timeout <sec>] [--stall-timeout <sec>] [--allow-write <rel_path>] [--allow-subagents] [--force-capacity]`
+- `hivectl read | wait | tail [--since <seq> | --after-seq <seq>]`: `--since` / `--after-seq` are strictly **exclusive** (`seq > since`, conflicting values error) and emit `next_since` + `head_seq` (`# cursor: next_since=<N> head_seq=<H>`); always feed `next_since` into the next `read`/`wait` (`--since 0` from start; `head_seq` only when seeding a live tail).
 - `hivectl kill <name> [--force] [--cascade] [--timeout <sec>]`
 - `hivectl inspect <name>`: Show per-turn token/cost totals (`turn_usage` / `worker_usage_totals`), session ID, and `transcript_seed` (omitted from `status` to save coordinator tokens).
 - `hivectl resume [--no-wake]`: Clear a 429 rate-limit pause (`meta.rate_limited_*`) and wake parked workers without burning `turn_count`.
