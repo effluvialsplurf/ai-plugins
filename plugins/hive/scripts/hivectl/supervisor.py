@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse, fcntl, json, logging, os, re, signal, stat, subprocess, sys, time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
@@ -17,9 +18,55 @@ logger = logging.getLogger(__name__)
 
 SUPERVISOR_VERSION = 2
 KEEP_TURN_LOGS = 20
+SUPERVISOR_LOG_MAX_BYTES = 1 << 20
+SUPERVISOR_LOG_BACKUPS = 3
 _LOG_CHUNK = 1 << 20
 _TICK_DRAIN_CAP = 256 << 10
 _TURN_LOG_RE = re.compile(r"\Aturn-([1-9][0-9]*)\.jsonl\Z")
+
+
+class _RedactingFormatter(logging.Formatter):
+    def __init__(self, tokens: set[str], fmt: str) -> None:
+        super().__init__(fmt)
+        self._tokens = tokens
+
+    def format(self, record: logging.LogRecord) -> str:
+        msg = super().format(record)
+        for tok in list(self._tokens):
+            if tok and tok in msg:
+                msg = msg.replace(tok, "[REDACTED]")
+        return msg
+
+
+class _SecureRotatingFileHandler(RotatingFileHandler):
+    def _open(self) -> Any:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.baseFilename, flags, 0o600)
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a", encoding=self.encoding or "utf-8")
+
+    def doRollover(self) -> None:
+        for i in range(1, self.backupCount + 1):
+            p = Path(f"{self.baseFilename}.{i}")
+            if p.is_symlink():
+                raise PermissionError(f"Refusing symlinked rotated log: {p}")
+        super().doRollover()
+        for i in range(1, self.backupCount + 1):
+            p = Path(f"{self.baseFilename}.{i}")
+            if p.is_file() and not p.is_symlink():
+                os.chmod(p, 0o600)
+
+
+def _attach_supervisor_log(sdir: Path) -> tuple[_SecureRotatingFileHandler, set[str]]:
+    tokens: set[str] = set()
+    h = _SecureRotatingFileHandler(
+        str(sdir / "supervisor.log"), maxBytes=SUPERVISOR_LOG_MAX_BYTES,
+        backupCount=SUPERVISOR_LOG_BACKUPS, encoding="utf-8",
+    )
+    h.setFormatter(_RedactingFormatter(tokens, "%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(h)
+    logger.setLevel(logging.INFO)
+    return h, tokens
 
 
 @dataclass
@@ -392,17 +439,98 @@ def ensure_supervisor(
     ]
     if turn_timeout_sec is not None:
         target_cmd += ["--turn-timeout", str(turn_timeout_sec)]
+    log_path = sdir / "supervisor.log"
+    if log_path.is_symlink():
+        raise PermissionError(f"Refusing symlinked supervisor log: {log_path}")
     trampoline = (
-        "import json, subprocess, sys; "
+        "import json, os, subprocess, sys; "
+        "fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0), 0o600); "
+        "os.fchmod(fd, 0o600); "
         "p = subprocess.Popen(json.loads(sys.argv[1]), stdin=subprocess.DEVNULL, "
-        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True); "
-        "p._child_created = False; print(p.pid)"
+        "stdout=fd, stderr=fd, start_new_session=True, close_fds=True); "
+        "os.close(fd); p._child_created = False; print(p.pid)"
     )
     res = subprocess.run(
-        [sys.executable, "-c", trampoline, json.dumps(target_cmd)],
+        [sys.executable, "-c", trampoline, json.dumps(target_cmd), str(log_path)],
         env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
     )
     return int(res.stdout.strip())
+
+
+def _reap_killing_worker(
+    store: SwarmStore, meta: dict[str, Any], sdir: Path, wm: WorkspaceManager, w: dict[str, Any],
+    *, active: dict[str, _ActiveTurn], orphan_killing_term_at: dict[str, float],
+    now: float, kill_grace_sec: float,
+) -> bool:
+    name = str(w["name"])
+    turn = active.get(name)
+    pid = turn.proc.pid if turn is not None else w["pid"]
+    if pid is not None and int(pid) > 0:
+        t_at = turn.term_sent_at if turn is not None else orphan_killing_term_at.get(name)
+        dead, new_t_at = _reap_pgid_step(int(pid), turn.proc if turn else None, t_at, now, kill_grace_sec)
+        if turn is not None:
+            turn.term_sent_at = new_t_at
+        else:
+            orphan_killing_term_at[name] = new_t_at
+        if not dead:
+            return False
+    if turn is not None:
+        active.pop(name, None)
+        _close_log(turn)
+        turn.adapter.cleanup_turn(turn.proc)
+    orphan_killing_term_at.pop(name, None)
+    force = bool(w.get("kill_force"))
+    if w["workspace_mode"] == "share":
+        _capture_review_best_effort(
+            store, meta["repo_root"], sdir, name, _kill_turn_no(store, name, int(w["turn_count"]))
+        )
+        try:
+            wm.remove(meta["repo_root"], w["workspace_path"], w["branch_name"], "share", force=force,
+                      branch_owned=bool(w["branch_owned"]), worktree_root=meta["worktree_root"] or None)
+        except (RuntimeError, ValueError, OSError) as exc:
+            logger.warning("dirty worktree preserved for %s (force=%s): %s", name, force, exc)
+            _alert(store, "dirty-worktree", f"worker {name} preserved dirty worktree at {w['workspace_path']}: {exc}")
+    store.mark_killed(name)
+    logger.info("reaped killing worker %s (mode=%s, force=%s)", name, w["workspace_mode"], force)
+    return True
+
+
+def reap_killing_once(
+    swarm_dir: Path | str, store: SwarmStore | None = None, wm: WorkspaceManager | None = None,
+    *, kill_grace_sec: float = 0.0,
+) -> list[str]:
+    """Reap dead `killing` workers strictly under `supervisor.lock` (`INV-5`); returns [] if lock is held."""
+    sdir = Path(swarm_dir).resolve()
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_f = os.fdopen(os.open(sdir / "supervisor.lock", os.O_RDWR | os.O_CREAT, 0o600), "r+b")
+    try:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        owned = store is None
+        st = SwarmStore(sdir / "board.db") if owned else store
+        assert st is not None
+        mgr = wm or WorkspaceManager()
+        reaped: list[str] = []
+        try:
+            meta = st.get_meta()
+            now = time.monotonic()
+            for w in st.list_workers(include_killed=False):
+                if w["state"] != "killing":
+                    continue
+                if _reap_killing_worker(
+                    st, meta, sdir, mgr, w, active={}, orphan_killing_term_at={},
+                    now=now, kill_grace_sec=kill_grace_sec,
+                ):
+                    reaped.append(str(w["name"]))
+            return reaped
+        finally:
+            if owned:
+                st.close()
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_f.close()
 
 
 def run_supervisor_loop(
@@ -423,13 +551,16 @@ def run_supervisor_loop(
         stamp = f"{os.getpid()} v{SUPERVISOR_VERSION}\n".encode("utf-8")
         os.pwrite(lock_f.fileno(), stamp, 0)
         os.ftruncate(lock_f.fileno(), len(stamp))
-        store, wm = SwarmStore(sdir / "board.db"), (workspace_manager or WorkspaceManager())
-        with store._write_tx() as conn:
-            conn.execute("UPDATE meta SET supervisor_version = ?", (SUPERVISOR_VERSION,))
+        log_handler, log_tokens = _attach_supervisor_log(sdir)
+        store: SwarmStore | None = None
         active: dict[str, _ActiveTurn] = {}
         orphan_killing_term_at: dict[str, float] = {}
         idle_since, ticks = None, 0
         try:
+            store, wm = SwarmStore(sdir / "board.db"), (workspace_manager or WorkspaceManager())
+            with store._write_tx() as conn:
+                conn.execute("UPDATE meta SET supervisor_version = ?", (SUPERVISOR_VERSION,))
+            logger.info("supervisor started pid=%d swarm_dir=%s", os.getpid(), sdir)
             while True:
                 now, meta = clock(), store.get_meta()
                 workers_by_name = {w["name"]: w for w in store.list_workers(include_killed=False)}
@@ -437,32 +568,11 @@ def run_supervisor_loop(
                 for name, w in list(workers_by_name.items()):
                     if w["state"] != "killing":
                         continue
-                    turn = active.get(name)
-                    pid = turn.proc.pid if turn is not None else w["pid"]
-                    if pid is not None and int(pid) > 0:
-                        t_at = turn.term_sent_at if turn is not None else orphan_killing_term_at.get(name)
-                        dead, new_t_at = _reap_pgid_step(int(pid), turn.proc if turn else None, t_at, now, kill_grace_sec)
-                        if turn is not None:
-                            turn.term_sent_at = new_t_at
-                        else:
-                            orphan_killing_term_at[name] = new_t_at
-                        if not dead:
-                            continue
-                    if turn is not None:
-                        active.pop(name, None)
-                        _close_log(turn)
-                        turn.adapter.cleanup_turn(turn.proc)
-                    orphan_killing_term_at.pop(name, None)
-                    if w["workspace_mode"] == "share":
-                        _capture_review_best_effort(
-                            store, meta["repo_root"], sdir, name, _kill_turn_no(store, name, int(w["turn_count"]))
-                        )
-                        try:
-                            wm.remove(meta["repo_root"], w["workspace_path"], w["branch_name"], "share", force=False,
-                                      branch_owned=bool(w["branch_owned"]), worktree_root=meta["worktree_root"] or None)
-                        except (RuntimeError, ValueError, OSError) as exc:
-                            _alert(store, "dirty-worktree", f"worker {name} preserved dirty worktree at {w['workspace_path']}: {exc}")
-                    store.mark_killed(name)
+                    _reap_killing_worker(
+                        store, meta, sdir, wm, w, active=active,
+                        orphan_killing_term_at=orphan_killing_term_at,
+                        now=now, kill_grace_sec=kill_grace_sec,
+                    )
 
                 for name, w in list(workers_by_name.items()):
                     if w["state"] == "working" and name not in active and not _is_pid_alive(w["pid"]):
@@ -512,6 +622,8 @@ def run_supervisor_loop(
 
                 for w in store.claim_runnable_workers():
                     w_name, dmax, tok = w["name"], int(w["delivered_max_seq"]), str(w["worker_token"])
+                    if tok:
+                        log_tokens.add(tok)
                     _capture_base_sha_if_missing(store, w)
                     proc: subprocess.Popen[bytes] | None = None
                     adapter: BaseAdapter | None = None
@@ -550,6 +662,7 @@ def run_supervisor_loop(
                         if (t_bad := active.pop(w_name, None)) is not None:
                             _close_log(t_bad)
                         err_s = (str(exc).replace(tok, "[REDACTED]") if tok else str(exc))[:500]
+                        logger.warning("spawn failed for worker %s: %s", w_name, err_s)
                         store.mark_stopped(w_name, dmax, error=err_s)
                         _alert(store, "circuit-breaker", f"worker {w_name} halted: spawn failed: {err_s[:200]}", tok)
 
@@ -575,11 +688,17 @@ def run_supervisor_loop(
                 if max_ticks is not None and ticks >= max_ticks:
                     return 0
                 sleep(tick_sec)
+        except Exception:
+            logger.exception("supervisor loop failed for %s", sdir)
+            raise
         finally:
             for turn in list(active.values()):
                 _close_log(turn)
                 turn.adapter.cleanup_turn(turn.proc)
-            store.close()
+            if store is not None:
+                store.close()
+            logger.removeHandler(log_handler)
+            log_handler.close()
     finally:
         lock_f.close()
 

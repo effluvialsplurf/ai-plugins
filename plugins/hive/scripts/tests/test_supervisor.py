@@ -28,7 +28,14 @@ from hivectl import (
     get_adapter,
     run_supervisor_loop,
 )
-from hivectl.supervisor import _is_pgid_alive, _is_pid_alive, _reap_pgid_step
+from hivectl.supervisor import (
+    _SecureRotatingFileHandler,
+    _is_pgid_alive,
+    _is_pid_alive,
+    _reap_pgid_step,
+    logger as sup_logger,
+    reap_killing_once,
+)
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -1001,6 +1008,100 @@ class TestSupervisor(unittest.TestCase):
         insp_per = self.store.inspect_worker("w-per")
         self.assertEqual([round(t["cost_usd"], 4) for t in insp_per["turn_usage"]], [1.00, 0.50])
         self.assertAlmostEqual(insp_per["usage_totals"]["cost_usd"], 1.50, places=6)
+
+    def test_supervisor_log_0600_rotation_redaction_and_symlink_refusal(self) -> None:
+        self.store.init_swarm("default", str(self.root))
+        w = self.store.add_worker("w-tok", "task")
+        tok = w["worker_token"]
+
+        class FailAdapter(ClaudeAdapter):
+            def start_turn(self, req: TurnRequest) -> subprocess.Popen:
+                raise OSError(f"boom secret={tok}")
+
+        run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, adapter_factory=lambda r: FailAdapter())
+        log_path = self.swarm_dir / "supervisor.log"
+        self.assertTrue(log_path.is_file())
+        self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
+        log_txt = log_path.read_text(encoding="utf-8")
+        self.assertIn("supervisor started", log_txt)
+        self.assertIn("[REDACTED]", log_txt)
+        self.assertNotIn(tok, log_txt)
+
+        # Rotation preserves 0600 on backups
+        rot_log = self.root / "rot.log"
+        h = _SecureRotatingFileHandler(str(rot_log), maxBytes=64, backupCount=2, encoding="utf-8")
+        try:
+            for i in range(6):
+                h.emit(sup_logger.makeRecord("t", 20, "", 0, f"line-{i}-" + "x" * 40, (), None))
+        finally:
+            h.close()
+        self.assertEqual(stat.S_IMODE(rot_log.stat().st_mode), 0o600)
+        self.assertTrue((self.root / "rot.log.1").is_file())
+        self.assertEqual(stat.S_IMODE((self.root / "rot.log.1").stat().st_mode), 0o600)
+
+        # Symlinked supervisor.log refused in both ensure_supervisor and run_supervisor_loop
+        victim = self.root / "victim.log"
+        victim.write_text("safe", encoding="utf-8")
+        log_path.unlink()
+        log_path.symlink_to(victim)
+        with self.assertRaises(PermissionError):
+            ensure_supervisor(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01)
+        with self.assertRaises(OSError):
+            run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "safe")
+
+    def test_cuj5_edge5_kill_force_reaper_inherit_protection_and_reap_killing_once(self) -> None:
+        _git(self.root, "init", "-b", "main")
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.root, "add", "a.txt")
+        _git(self.root, "commit", "-m", "init")
+        self.store.init_swarm("default", str(self.root), max_concurrent=4)
+        wm = WorkspaceManager()
+
+        wt_dirty, br_dirty, own_dirty = wm.create_v2(self.root, self.swarm_dir, "w-force", "share", swarm_id="default")
+        (wt_dirty / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        self.store.add_worker(
+            "w-force", "dirty share", workspace_mode="share", workspace_path=str(wt_dirty),
+            branch_name=br_dirty, branch_owned=int(own_dirty),
+        )
+        self.store.add_worker("w-inh", "inherit worker", workspace_mode="inherit", workspace_path=str(self.root))
+        self.store.mark_killing("w-force", force=True)
+        self.store.mark_killing("w-inh", force=True)
+
+        remove_calls: list[tuple[str, bool]] = []
+        orig_remove = wm.remove
+
+        def spy_remove(*a: object, **kw: object) -> None:
+            remove_calls.append((str(a[3]), bool(kw.get("force"))))
+            orig_remove(*a, **kw)  # type: ignore[arg-type]
+
+        with mock.patch.object(wm, "remove", side_effect=spy_remove):
+            run_supervisor_loop(self.swarm_dir, idle_timeout_sec=0.02, tick_sec=0.01, workspace_manager=wm)
+
+        self.assertFalse(wt_dirty.exists())
+        self.assertEqual(self.store.get_worker("w-force")["state"], "killed")  # type: ignore[index]
+        self.assertEqual(self.store.get_worker("w-inh")["state"], "killed")  # type: ignore[index]
+        self.assertEqual(remove_calls, [("share", True)])
+
+        # EDGE-5: dead PID in killing reaped once under supervisor.lock; skipped when lock held
+        dead_p = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_p.wait(timeout=5.0)
+        wt_dead, br_dead, own_dead = wm.create_v2(self.root, self.swarm_dir, "w-dead", "share", swarm_id="default")
+        self.store.add_worker(
+            "w-dead", "dead pid", workspace_mode="share", workspace_path=str(wt_dead),
+            branch_name=br_dead, branch_owned=int(own_dead),
+        )
+        with self.store._write_tx() as conn:
+            conn.execute("UPDATE workers SET state = 'killing', pid = ?, kill_force = 1 WHERE name = 'w-dead'", (dead_p.pid,))
+        with open(self.swarm_dir / "supervisor.lock", "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(reap_killing_once(self.swarm_dir, self.store, wm), [])
+            self.assertEqual(self.store.get_worker("w-dead")["state"], "killing")  # type: ignore[index]
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        self.assertEqual(reap_killing_once(self.swarm_dir, self.store, wm), ["w-dead"])
+        self.assertEqual(self.store.get_worker("w-dead")["state"], "killed")  # type: ignore[index]
+        self.assertFalse(wt_dead.exists())
+        self.assertEqual(reap_killing_once(self.swarm_dir, self.store, wm), [])
 
 
 if __name__ == "__main__":
