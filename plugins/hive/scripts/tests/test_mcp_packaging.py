@@ -283,7 +283,7 @@ class TestMcpProtocolEdge5(_Base):
     def test_swarm_wait_timeout_absent_db(self) -> None:
         self.wake_mock.reset_mock()
         r = self.one(call(1, "swarm_wait", {"since": 7, "timeout_sec": 0.2}))
-        self.assertEqual(payload(r), {"messages": [], "timed_out": True, "head_seq": 7})
+        self.assertEqual(payload(r), {"messages": [], "timed_out": True, "head_seq": 7, "next_since": 7})
         self.assertFalse((self.repo / ".hive").exists())
         self.wake_mock.assert_not_called()
 
@@ -291,7 +291,7 @@ class TestMcpProtocolEdge5(_Base):
         out = run_direct(self.sdir, [call(1, "swarm", {"action": "status"}), call(2, "read_board", {}), call(3, "read_board", {"status": True}),
                                      call(4, "swarm", {"action": "kill", "name": "x"})])
         self.assertEqual(payload(out[0]), {"swarm_id": "default", "title": "", "head_seq": 0, "workers": []})
-        self.assertEqual(payload(out[1]), {"messages": [], "head_seq": 0})
+        self.assertEqual(payload(out[1]), {"messages": [], "head_seq": 0, "next_since": 0})
         self.assertEqual(payload(out[2])["workers"], [])
         self.assertEqual(out[3]["error"]["code"], -32602)
         self.assertFalse((self.repo / ".hive").exists())
@@ -1019,6 +1019,50 @@ class TestPackagingCUJ6(unittest.TestCase):
         r = self.run_install("--bin-dir", str(self.bin), "--only", "hive")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assert_home_clean()
+
+
+class TestMcpAuditHardening(_Base):
+    def test_readonly_store_opens_for_ro_mcp_operations(self) -> None:
+        self.init_store()
+        with SwarmStore(self.sdir / "board.db") as st:
+            st.post_message("coordinator", "hello")
+        seen_readonly: list[bool] = []
+        orig_init = SwarmStore.__init__
+
+        def spy_init(st_self, db_path, readonly=False, busy_timeout_ms=15000, **kw):
+            seen_readonly.append(bool(readonly))
+            return orig_init(st_self, db_path, readonly=readonly, busy_timeout_ms=busy_timeout_ms, **kw)
+
+        with mock.patch.object(SwarmStore, "__init__", spy_init):
+            out = run_direct(self.sdir, [
+                call(1, "read_board", {}),
+                call(2, "swarm", {"action": "status"}),
+                call(3, "swarm_wait", {"since": 99, "timeout_sec": 0.05}),
+            ])
+        self.assertEqual([o["result"]["isError"] for o in out], [False, False, False])
+        self.assertTrue(seen_readonly)
+        self.assertTrue(all(seen_readonly), f"expected all readonly=True, got {seen_readonly}")
+
+    def test_after_seq_next_since_and_mismatch_error(self) -> None:
+        self.init_store()
+        with SwarmStore(self.sdir / "board.db") as st:
+            for i in range(1, 6):
+                st.post_message("human", f"m{i}")
+        out = run_direct(self.sdir, [
+            call(1, "read_board", {"after_seq": 3}),
+            call(2, "read_board", {"after_seq": 5}),
+            call(3, "read_board", {}),
+            call(4, "swarm_wait", {"after_seq": 3, "mentions_only": False, "timeout_sec": 0.2}),
+            call(5, "read_board", {"since": 2, "after_seq": 4}),
+            call(6, "swarm_wait", {"since": 2, "after_seq": 4, "timeout_sec": 0.1}),
+            call(7, "swarm_wait", {"timeout_sec": 0.1}),
+        ])
+        r1, r2, r3, w4 = payload(out[0]), payload(out[1]), payload(out[2]), payload(out[3])
+        self.assertEqual(([m["seq"] for m in r1["messages"]], r1["next_since"], r1["head_seq"]), ([4, 5], 5, 5))
+        self.assertEqual((r2["messages"], r2["next_since"], r2["head_seq"]), ([], 5, 5))
+        self.assertEqual((len(r3["messages"]), r3["next_since"], r3["head_seq"]), (5, 5, 5))
+        self.assertEqual(([m["seq"] for m in w4["messages"]], w4["next_since"], w4["head_seq"]), ([4, 5], 5, 5))
+        self.assertEqual([out[4]["error"]["code"], out[5]["error"]["code"], out[6]["error"]["code"]], [-32602, -32602, -32602])
 
 
 if __name__ == "__main__":

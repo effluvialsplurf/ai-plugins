@@ -124,7 +124,7 @@ def _resolve_identity(raw_dir: Path, agent_name: str | None, role: str) -> tuple
             raise PermissionError("Worker mode requires HIVE_WORKER_TOKEN for MCP server")
         if not db.is_file():
             raise FileNotFoundError(f"Swarm store not initialized at {db}")
-        with SwarmStore(db) as st:
+        with SwarmStore(db, readonly=True) as st:
             owner = st.verify_worker_token(token)
         env_agent = _env("AGENT")
         if (agent_name and agent_name != owner) or (env_agent and env_agent != owner):
@@ -134,7 +134,7 @@ def _resolve_identity(raw_dir: Path, agent_name: str | None, role: str) -> tuple
     if agent != "coordinator":
         validate_ident(agent, "worker")
         if db.is_file():
-            with SwarmStore(db) as st:
+            with SwarmStore(db, readonly=True) as st:
                 if st.get_worker(agent) is not None:
                     raise PermissionError(f"Coordinator agent name {agent!r} collides with an existing worker")
     return "coordinator", agent, None
@@ -208,12 +208,12 @@ _TOOLS: dict[str, dict[str, Any]] = {
     },
     "read_board": {
         "name": "read_board", "description": "Read messages from the shared board (or swarm status, coordinator/manager). Coordinators may pass swarm='<slug>' to target a named swarm.",
-        "inputSchema": _obj({"since": _I0, "limit": _I0, "seqs": {"type": "array", "items": _I0}, "status": _B, "swarm": _S}, []),
+        "inputSchema": _obj({"since": _I0, "after_seq": _I0, "limit": _I0, "seqs": {"type": "array", "items": _I0}, "status": _B, "swarm": _S}, []),
     },
     "swarm_wait": {
         "name": "swarm_wait", "description": "Block until a message mentioning the agent arrives or timeout (coordinator only). Pass swarm='<slug>' to target a named swarm.",
-        "inputSchema": _obj({"since": _I0, "mentions_only": _B, "for_agent": _S, "swarm": _S,
-                             "timeout_sec": {"type": "number", "minimum": 0, "maximum": 300}}, ["since"]),
+        "inputSchema": _obj({"since": _I0, "after_seq": _I0, "mentions_only": _B, "for_agent": _S, "swarm": _S,
+                             "timeout_sec": {"type": "number", "minimum": 0, "maximum": 300}}, []),
     },
     "flag_review": {
         "name": "flag_review",
@@ -232,7 +232,7 @@ def _refresh_worker_role(ctx: _Ctx) -> str:
     db = ctx.swarm_dir / "board.db"
     if not db.is_file():
         raise PermissionError("Swarm store missing")
-    with SwarmStore(db) as st:
+    with SwarmStore(db, readonly=True) as st:
         st.verify_worker_token(ctx.token or "", expected_name=ctx.agent)
         w = st.get_worker(ctx.agent)
     if w is None or w["state"] == "killed":
@@ -268,7 +268,7 @@ def _with_swarm(ctx: _Ctx, a: dict[str, Any]) -> _Ctx:
 
 
 # ------------------------------------------------------------------ store use
-def _open(ctx: _Ctx, create: bool = False, title: str | None = None) -> SwarmStore | None:
+def _open(ctx: _Ctx, create: bool = False, title: str | None = None, *, readonly: bool = False) -> SwarmStore | None:
     db = ctx.swarm_dir / "board.db"
     if create:
         wt_root = ""
@@ -282,7 +282,7 @@ def _open(ctx: _Ctx, create: bool = False, title: str | None = None) -> SwarmSto
             if not is_new and title is not None:
                 st.set_title(title)
         return SwarmStore(db)
-    return SwarmStore(db) if db.is_file() else None
+    return SwarmStore(db, readonly=readonly) if db.is_file() else None
 
 
 def _kill_worker(ctx: _Ctx, store: SwarmStore, name: str, force: bool, timeout: float, cascade: bool = False) -> dict[str, Any]:
@@ -461,7 +461,7 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
     if action == "list":
         return _list_repo_swarms(ctx.repo_root, ctx.swarm_id)
     if action == "status":
-        st = _open(ctx)
+        st = _open(ctx, readonly=True)
         if st is None:
             return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []}
         with st:
@@ -471,7 +471,7 @@ def _t_swarm(ctx: _Ctx, a: dict[str, Any]) -> Any:
         return res
     if action == "inspect":
         name = _str_arg(a.get("name"), "name")
-        st = _open(ctx)
+        st = _open(ctx, readonly=True)
         if st is None:
             raise ValueError(f"Unknown worker: {name!r}")
         with st:
@@ -639,10 +639,29 @@ def _t_post(ctx: _Ctx, a: dict[str, Any]) -> Any:
     return msg
 
 
-def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
-    _check_keys(a, {"since", "limit", "seqs", "status", "swarm"}, set())
-    ctx = _with_swarm(ctx, a)
+def _resolve_since(a: dict[str, Any], *, required: bool) -> int | None:
     since = _int_arg(a["since"], "since") if a.get("since") is not None else None
+    after_seq = _int_arg(a["after_seq"], "after_seq") if a.get("after_seq") is not None else None
+    if since is not None and after_seq is not None and since != after_seq:
+        raise ValueError(f"Conflicting 'since' ({since}) and 'after_seq' ({after_seq})")
+    eff = since if since is not None else after_seq
+    if required and eff is None:
+        raise ValueError("Missing required argument: 'since' or 'after_seq'")
+    return eff
+
+
+def _next_since(messages: list[dict[str, Any]], since: int | None, head_seq: int) -> int:
+    if messages:
+        return int(messages[-1]["seq"])
+    if since is not None:
+        return int(since)
+    return int(head_seq)
+
+
+def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
+    _check_keys(a, {"since", "after_seq", "limit", "seqs", "status", "swarm"}, set())
+    ctx = _with_swarm(ctx, a)
+    since = _resolve_since(a, required=False)
     limit = _int_arg(a["limit"], "limit") if "limit" in a else 20
     seqs = None
     if a.get("seqs") is not None:
@@ -652,13 +671,18 @@ def _t_read(ctx: _Ctx, a: dict[str, Any]) -> Any:
     status = _bool_arg(a.get("status", False), "status")
     if ctx.role == "worker" and status and ctx.worker_role != "manager":
         raise PermissionError("Worker role cannot read swarm status")
-    st = _open(ctx)
+    st = _open(ctx, readonly=True)
     if st is None:
-        return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []} if status else {"messages": [], "head_seq": 0}
+        if status:
+            return {"swarm_id": ctx.swarm_id, "title": "", "head_seq": 0, "workers": []}
+        return {"messages": [], "head_seq": 0, "next_since": _next_since([], since, 0)}
     with st:
         res = st.read_board(since=since, limit=limit, seqs=seqs, status=status)
-    if status and ctx.role == "worker":
-        res["workers"] = [w for w in res["workers"] if w["name"] == ctx.agent or w.get("parent_worker") == ctx.agent]
+    if status:
+        if ctx.role == "worker":
+            res["workers"] = [w for w in res["workers"] if w["name"] == ctx.agent or w.get("parent_worker") == ctx.agent]
+    else:
+        res["next_since"] = _next_since(res["messages"], since, int(res["head_seq"]))
     return res
 
 
@@ -670,7 +694,7 @@ def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
     meta_runner = ""
     if db.is_file():
         try:
-            with SwarmStore(db) as st:
+            with SwarmStore(db, readonly=True) as st:
                 meta_runner = str(st.get_meta().get("default_runner") or "")
         except (sqlite3.OperationalError, RuntimeError):
             pass
@@ -693,9 +717,10 @@ def _resolve_wait_timeout(ctx: _Ctx, db: Path) -> float:
 
 
 def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
-    _check_keys(a, {"since", "mentions_only", "for_agent", "timeout_sec", "swarm"}, {"since"})
+    _check_keys(a, {"since", "after_seq", "mentions_only", "for_agent", "timeout_sec", "swarm"}, set())
     ctx = _with_swarm(ctx, a)
-    since = _int_arg(a["since"], "since")
+    since = _resolve_since(a, required=True)
+    assert since is not None
     mentions_only = _bool_arg(a.get("mentions_only", True), "mentions_only")
     for_agent = _str_arg(a["for_agent"], "for_agent").strip() if a.get("for_agent") is not None else ctx.agent
     if not for_agent or for_agent.startswith("@"):
@@ -709,7 +734,7 @@ def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
         has_work = False
         if db.is_file():
             try:
-                with SwarmStore(db) as st:
+                with SwarmStore(db, readonly=True) as st:
                     batch, head = _drain_since(st, cursor)
                     has_work = _has_pending_work(st)
                 if batch:
@@ -718,10 +743,10 @@ def _t_wait(ctx: _Ctx, a: dict[str, Any]) -> Any:
             except (sqlite3.OperationalError, RuntimeError):
                 pass
         if any(m["sender"] != for_agent and (not mentions_only or for_agent in m["mentions"] or "all" in m["mentions"]) for m in all_msgs):
-            return {"messages": all_msgs, "timed_out": False, "head_seq": head}
+            return {"messages": all_msgs, "timed_out": False, "head_seq": head, "next_since": _next_since(all_msgs, since, head)}
         now = time.monotonic()
         if now >= deadline:
-            return {"messages": [], "timed_out": True, "head_seq": head}
+            return {"messages": [], "timed_out": True, "head_seq": head, "next_since": _next_since([], since, head)}
         if now >= next_probe:
             if has_work:
                 _wake(ctx.swarm_dir)
