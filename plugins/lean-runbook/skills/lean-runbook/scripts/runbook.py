@@ -75,6 +75,10 @@ def repo_root_for(cwd: str | None) -> Path:
     return base
 
 
+VALID_ORCHESTRATION_TOOLS = frozenset({"auto", "native_swarm", "hivectl", "subagents", "fresh"})
+VALID_REVIEW_POLICIES = frozenset({"cross-vendor-if-available", "same-family-ok", "strict-cross-vendor"})
+
+
 def repo_hash(repo: Path) -> str:
     return hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:16]
 
@@ -91,17 +95,21 @@ def state_path_for(repo: Path) -> Path:
     return data_root() / "repos" / repo_hash(repo) / "state.json"
 
 
+def _unlink_ignore_missing(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def sync_active_gate(repo: Path, state: dict[str, Any] | None) -> None:
     gates_dir = active_gates_dir()
     gates_dir.mkdir(parents=True, exist_ok=True)
     sentinel = gates_dir / repo_hash(repo)
-    if isinstance(state, dict) and gate_is_closed(state):
+    if isinstance(state, dict) and bool(state.get("active", True)):
         sentinel.write_text("", encoding="utf-8")
     else:
-        try:
-            sentinel.unlink()
-        except FileNotFoundError:
-            pass
+        _unlink_ignore_missing(sentinel)
 
 
 def ensure_active_index() -> None:
@@ -118,7 +126,7 @@ def ensure_active_index() -> None:
                 st = json.loads(state_file.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if isinstance(st, dict) and gate_is_closed(st):
+            if isinstance(st, dict) and bool(st.get("active", True)):
                 (gates_dir / state_file.parent.name).write_text("", encoding="utf-8")
     fd, tmp = tempfile.mkstemp(dir=str(root), prefix=".active-index-", suffix=".tmp")
     try:
@@ -144,6 +152,17 @@ def load_state(repo: Path) -> dict[str, Any] | None:
 def save_state(repo: Path, state: dict[str, Any]) -> None:
     p = state_path_for(repo)
     p.parent.mkdir(parents=True, exist_ok=True)
+    is_active = bool(state.get("active", True))
+    if is_active:
+        try:
+            ensure_active_index()
+            sync_active_gate(repo, state)
+        except OSError:
+            try:
+                _unlink_ignore_missing(active_index_marker())
+            except OSError:
+                pass
+            raise
     fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".state-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -154,8 +173,9 @@ def save_state(repo: Path, state: dict[str, Any]) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
-    ensure_active_index()
-    sync_active_gate(repo, state)
+    if not is_active:
+        ensure_active_index()
+        sync_active_gate(repo, state)
 
 
 def current_stage(state: dict[str, Any]) -> tuple[int, str]:
@@ -813,6 +833,10 @@ def decide_cmd(state: dict[str, Any], cmd: str) -> Decision:
 
 
 def load_ai_plugins_prefs(repo: Path) -> dict[str, str]:
+    allow = {
+        "orchestration_tool": VALID_ORCHESTRATION_TOOLS,
+        "review_policy": VALID_REVIEW_POLICIES,
+    }
     prefs: dict[str, str] = {}
     for cfg_path in (Path.home() / ".config" / "ai-plugins" / "config.json", repo / ".ai-plugins.json"):
         if not cfg_path.is_file():
@@ -822,9 +846,9 @@ def load_ai_plugins_prefs(repo: Path) -> dict[str, str]:
         except Exception:
             continue
         if isinstance(data, dict):
-            for key in ("orchestration_tool", "review_policy"):
+            for key, valid_values in allow.items():
                 val = data.get(key)
-                if isinstance(val, str) and val.strip():
+                if isinstance(val, str) and val.strip() in valid_values:
                     prefs[key] = val.strip()
     return prefs
 
@@ -872,7 +896,11 @@ def tool_action(harness: str, payload: dict[str, Any]) -> tuple[str, Any, Any, b
 
 def hook_main(event: str, harness: str) -> int:
     try:
-        ensure_active_index()
+        if event != "session-start" or (data_root() / "repos").is_dir():
+            try:
+                ensure_active_index()
+            except OSError:
+                pass
         payload = read_hook_stdin()
         if harness == "auto":  # protocol is chosen by payload keys
             harness = "claude" if {"tool_input", "hook_event_name"} & payload.keys() else "antigravity" if {"toolCall", "workspacePaths"} & payload.keys() else "unknown"
